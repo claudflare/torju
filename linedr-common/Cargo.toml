@@ -1,0 +1,18 @@
+[package]
+name = "linedr-common"
+description = "Types shared between the LinEDR eBPF programs and the userspace agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Implements aya::Pod, for the userspace side only.
+user = ["dep:aya"]
+
+[dependencies]
+aya = { workspace = true, optional = true }
+
+[lints]
+workspace = true

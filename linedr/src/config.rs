@@ -1,0 +1,142 @@
+//! The configuration file format.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_PATH: &str = "/etc/linedr/config.toml";
+
+/// What to do when a rule matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    /// Let the program run without reporting it.
+    Allow,
+    /// Let the program run and report it.
+    Alert,
+    /// Prevent the program from running and report it.
+    Block,
+}
+
+/// How a built-in protection behaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Off,
+    Alert,
+    Block,
+}
+
+impl Mode {
+    pub fn action(self) -> Option<Action> {
+        match self {
+            Self::Off => None,
+            Self::Alert => Some(Action::Alert),
+            Self::Block => Some(Action::Block),
+        }
+    }
+}
+
+// Unknown fields are errors everywhere: a typo must not silently disable a rule.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub builtin: Builtin,
+    #[serde(rename = "rule")]
+    pub rules: Vec<Rule>,
+}
+
+/// Protections that are active without any configuration.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Builtin {
+    /// Programs in `/tmp`, `/var/tmp` and `/dev/shm`.
+    pub world_writable_dirs: Mode,
+    /// Programs that only exist in memory, created with `memfd_create(2)`.
+    pub memfd: Mode,
+    /// Programs whose path cannot be resolved, for example because it is
+    /// longer than `PATH_MAX`.
+    pub unresolvable_path: Mode,
+    /// Executables that may run programs from memory when started by root.
+    /// Container runtimes do this to protect themselves (CVE-2019-5736).
+    pub trusted_memfd_callers: Vec<PathBuf>,
+}
+
+impl Default for Builtin {
+    fn default() -> Self {
+        Self {
+            world_writable_dirs: Mode::Block,
+            memfd: Mode::Block,
+            unresolvable_path: Mode::Block,
+            trusted_memfd_callers: [
+                "/usr/bin/runc",
+                "/usr/sbin/runc",
+                "/usr/local/bin/runc",
+                "/usr/local/sbin/runc",
+                "/usr/bin/crun",
+            ]
+            .map(PathBuf::from)
+            .to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub name: String,
+    /// Absolute path of a program or, with a trailing `/`, of a directory and
+    /// everything below it.
+    pub path: String,
+    pub action: Action,
+}
+
+impl Config {
+    /// Loads `path`, or the default file when `None`. Only the default file
+    /// may be missing, in which case the built-in protections apply.
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let file = path.unwrap_or(Path::new(DEFAULT_PATH));
+        match std::fs::read_to_string(file) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("invalid config {}", file.display()))
+            }
+            Err(error) if path.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
+            Err(error) => {
+                Err(error).with_context(|| format!("cannot read config {}", file.display()))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn empty_config_blocks_by_default() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.builtin.world_writable_dirs, Mode::Block);
+        assert_eq!(config.builtin.memfd, Mode::Block);
+        assert_eq!(config.builtin.unresolvable_path, Mode::Block);
+    }
+
+    #[test]
+    fn typos_are_rejected() {
+        assert!(toml::from_str::<Config>("[builtin]\nmemdf = \"off\"").is_err());
+        assert!(toml::from_str::<Config>("[[rules]]\nname = \"x\"").is_err());
+        assert!(toml::from_str::<Config>("[builtin]\nmemfd = \"blok\"").is_err());
+    }
+
+    #[test]
+    fn shipped_config_matches_the_defaults() {
+        let shipped: Config = toml::from_str(include_str!("../../dist/config.toml")).unwrap();
+        assert_eq!(
+            format!("{shipped:?}"),
+            format!("{:?}", Config::default()),
+            "dist/config.toml must document the built-in defaults"
+        );
+    }
+}

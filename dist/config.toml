@@ -1,0 +1,40 @@
+# LinEDR configuration. Everything here is optional: the values below are the
+# defaults. Check changes with `linedr check`, then restart the service.
+
+[builtin]
+# Each protection can be "block", "alert" (report only) or "off".
+
+# Programs in /tmp, /var/tmp and /dev/shm.
+world-writable-dirs = "block"
+
+# Programs that only exist in memory (memfd_create), a common way to run
+# malware without leaving a file behind.
+memfd = "block"
+
+# Programs whose path the kernel cannot resolve, such as paths over 4096 bytes.
+unresolvable-path = "block"
+
+# Programs allowed to run others from memory when started by root. Container
+# runtimes need this. Rootless containers are not covered: if you use them and
+# they fail to start, set memfd to "alert".
+trusted-memfd-callers = [
+    "/usr/bin/runc",
+    "/usr/sbin/runc",
+    "/usr/local/bin/runc",
+    "/usr/local/sbin/runc",
+    "/usr/bin/crun",
+]
+
+# Your own rules. A path ending in "/" covers a directory and everything below
+# it; any other path is a single program. When several rules match, the longest
+# path wins. Actions: "block", "alert" or "allow".
+#
+# [[rule]]
+# name = "no-exec-from-uploads"
+# path = "/var/www/uploads/"
+# action = "block"
+#
+# [[rule]]
+# name = "ci-builds"
+# path = "/tmp/ci/"
+# action = "allow"

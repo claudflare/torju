@@ -1,0 +1,22 @@
+[package]
+name = "linedr-ebpf"
+description = "LinEDR eBPF programs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# The kernel only gives GPL-compatible programs access to the LSM hooks.
+license = "GPL-2.0-only OR MIT"
+publish = false
+
+[dependencies]
+aya-ebpf.workspace = true
+linedr-common.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "linedr-ebpf"
+path = "src/main.rs"
+test = false
+bench = false

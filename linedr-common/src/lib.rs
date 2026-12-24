@@ -1,0 +1,81 @@
+//! Types shared between the eBPF programs and the userspace agent.
+//!
+//! Everything here crosses the kernel/userspace boundary as raw bytes, so all
+//! structs are `repr(C)` and must not contain implicit padding.
+#![no_std]
+
+/// Size of the buffer a path is resolved into. Equal to the kernel's `PATH_MAX`.
+pub const PATH_CAPACITY: usize = 4096;
+
+/// Bytes of a path that take part in rule matching. This is the largest key
+/// the kernel accepts for an LPM trie, and so the longest possible rule.
+pub const RULE_PATH_LEN: usize = 256;
+
+/// Bytes of the path copied into an event. Longer paths are truncated, and
+/// [`ExecEvent::path_len`] still holds the real length.
+pub const EVENT_PATH_LEN: usize = 1024;
+
+pub const COMM_LEN: usize = 16;
+
+/// Let the execution through silently.
+pub const ACTION_ALLOW: u32 = 0;
+/// Let the execution through and report it.
+pub const ACTION_ALERT: u32 = 1;
+/// Deny the execution with `EPERM` and report it.
+pub const ACTION_BLOCK: u32 = 2;
+
+/// The rule does not apply to callers marked in the `TRUSTED_CALLERS` map.
+pub const FLAG_EXEMPT_TRUSTED_CALLERS: u32 = 1;
+
+/// Rule id reported when the kernel could not resolve the program's path.
+pub const RULE_UNRESOLVABLE_PATH: u32 = u32::MAX;
+
+/// Value stored in the rules trie.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RuleValue {
+    /// Index of the rule in the userspace rule table.
+    pub rule_id: u32,
+    /// One of the `ACTION_*` constants.
+    pub action: u32,
+    /// Bitmask of the `FLAG_*` constants.
+    pub flags: u32,
+}
+
+/// Reported to userspace for each execution matching an alert or block rule.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ExecEvent {
+    pub pid: u32,
+    pub ppid: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub rule_id: u32,
+    pub action: u32,
+    /// Length of the full path, without the terminating NUL.
+    pub path_len: u32,
+    pub comm: [u8; COMM_LEN],
+    pub parent_comm: [u8; COMM_LEN],
+    /// NUL-terminated, possibly truncated path.
+    pub path: [u8; EVENT_PATH_LEN],
+}
+
+#[cfg(feature = "user")]
+mod pod {
+    // SAFETY: a repr(C) struct made only of integers, without padding.
+    unsafe impl aya::Pod for super::RuleValue {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_structs_have_no_padding() {
+        assert_eq!(size_of::<RuleValue>(), 3 * 4);
+        assert_eq!(
+            size_of::<ExecEvent>(),
+            7 * 4 + 2 * COMM_LEN + EVENT_PATH_LEN
+        );
+    }
+}

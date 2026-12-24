@@ -1,0 +1,40 @@
+[workspace]
+resolver = "3"
+members = ["linedr", "linedr-common", "linedr-ebpf"]
+# linedr-ebpf targets the BPF virtual machine; linedr's build script compiles it.
+default-members = ["linedr", "linedr-common"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+aya = "0.16"
+aya-build = "0.2"
+aya-ebpf = "0.3"
+clap = { version = "4", features = ["derive"] }
+jiff = { version = "0.2", default-features = false, features = ["std"] }
+linedr-common = { path = "linedr-common" }
+rustix = { version = "1", features = ["event"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+signal-hook = "0.3"
+toml = "0.9"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+
+[profile.release.package.linedr-ebpf]
+debug = 2
+codegen-units = 1

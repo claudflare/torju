@@ -1,0 +1,234 @@
+//! Looks up structure field offsets in the running kernel's type information.
+//!
+//! This is a minimal reader for the [BTF format]: it only decodes what is
+//! needed to find the offset of a named member, including members that sit in
+//! anonymous structs or unions.
+//!
+//! [BTF format]: https://docs.kernel.org/bpf/btf.html
+
+use std::path::Path;
+
+use anyhow::{Context as _, Result, bail, ensure};
+
+const VMLINUX: &str = "/sys/kernel/btf/vmlinux";
+
+const MAGIC: u16 = 0xeb9f;
+
+const KIND_INT: u32 = 1;
+const KIND_ARRAY: u32 = 3;
+const KIND_STRUCT: u32 = 4;
+const KIND_UNION: u32 = 5;
+const KIND_ENUM: u32 = 6;
+const KIND_FUNC_PROTO: u32 = 13;
+const KIND_VAR: u32 = 14;
+const KIND_DATASEC: u32 = 15;
+const KIND_DECL_TAG: u32 = 17;
+const KIND_ENUM64: u32 = 19;
+
+/// Anonymous members nest a few levels at most. This stops malformed input
+/// from recursing forever.
+const MAX_DEPTH: u32 = 16;
+
+/// Offsets passed to the eBPF program: global variable, structure, member.
+const OFFSETS: &[(&str, &str, &str)] = &[
+    ("OFF_BPRM_FILE", "linux_binprm", "file"),
+    ("OFF_FILE_PATH", "file", "f_path"),
+    ("OFF_FILE_INODE", "file", "f_inode"),
+    ("OFF_TASK_MM", "task_struct", "mm"),
+    ("OFF_MM_EXE_FILE", "mm_struct", "exe_file"),
+    ("OFF_TASK_PARENT", "task_struct", "real_parent"),
+    ("OFF_TASK_TGID", "task_struct", "tgid"),
+    ("OFF_TASK_COMM", "task_struct", "comm"),
+];
+
+/// Resolves every offset the eBPF program needs, by global variable name.
+pub fn kernel_offsets() -> Result<Vec<(&'static str, u64)>> {
+    let data = std::fs::read(Path::new(VMLINUX)).with_context(|| {
+        format!("cannot read {VMLINUX}; the kernel must be built with CONFIG_DEBUG_INFO_BTF=y")
+    })?;
+    let btf = Btf::parse(&data).context("cannot parse the kernel's BTF")?;
+    OFFSETS
+        .iter()
+        .map(|&(global, structure, member)| Ok((global, btf.offset_of(structure, member)?)))
+        .collect()
+}
+
+struct Btf<'a> {
+    strings: &'a [u8],
+    /// Indexed by type id. Entry 0 is the implicit `void`.
+    types: Vec<Type<'a>>,
+}
+
+#[derive(Clone, Copy)]
+struct Type<'a> {
+    name_off: u32,
+    kind: u32,
+    /// Whether member offsets also encode a bitfield size.
+    kind_flag: bool,
+    /// Data that follows the common header, such as the member list.
+    extra: &'a [u8],
+}
+
+impl<'a> Btf<'a> {
+    fn parse(data: &'a [u8]) -> Result<Self> {
+        let magic = data.get(..2).context("truncated header")?;
+        ensure!(
+            u16::from_ne_bytes([magic[0], magic[1]]) == MAGIC,
+            "bad magic number"
+        );
+        let header_len = u32_at(data, 4)? as usize;
+        let section = |offset_at: usize| -> Result<&'a [u8]> {
+            let start = header_len
+                .checked_add(u32_at(data, offset_at)? as usize)
+                .context("section offset overflows")?;
+            let end = start
+                .checked_add(u32_at(data, offset_at + 4)? as usize)
+                .context("section length overflows")?;
+            data.get(start..end).context("section out of bounds")
+        };
+        let mut rest = section(8)?;
+        let strings = section(16)?;
+
+        let mut types = vec![Type {
+            name_off: 0,
+            kind: 0,
+            kind_flag: false,
+            extra: &[],
+        }];
+        while !rest.is_empty() {
+            let info = u32_at(rest, 4)?;
+            let vlen = (info & 0xffff) as usize;
+            let kind = (info >> 24) & 0x1f;
+            let extra_len = match kind {
+                KIND_INT | KIND_VAR | KIND_DECL_TAG => 4,
+                KIND_ARRAY => 12,
+                KIND_STRUCT | KIND_UNION | KIND_DATASEC | KIND_ENUM64 => 12 * vlen,
+                KIND_ENUM | KIND_FUNC_PROTO => 8 * vlen,
+                // PTR, FWD, TYPEDEF, VOLATILE, CONST, RESTRICT, FUNC, FLOAT, TYPE_TAG
+                2 | 7..=12 | 16 | 18 => 0,
+                _ => bail!("unknown type kind {kind}"),
+            };
+            types.push(Type {
+                name_off: u32_at(rest, 0)?,
+                kind,
+                kind_flag: info >> 31 == 1,
+                extra: rest.get(12..12 + extra_len).context("truncated type")?,
+            });
+            rest = &rest[12 + extra_len..];
+        }
+        Ok(Self { strings, types })
+    }
+
+    /// Byte offset of `member` in `struct structure`.
+    fn offset_of(&self, structure: &str, member: &str) -> Result<u64> {
+        // A name can appear more than once, so take the first with this member.
+        for ty in &self.types {
+            if ty.kind == KIND_STRUCT
+                && self.name(ty.name_off) == structure.as_bytes()
+                && let Some(bits) = self.find_member(ty, member.as_bytes(), MAX_DEPTH)?
+            {
+                ensure!(bits % 8 == 0, "{structure}.{member} is a bitfield");
+                return Ok(bits / 8);
+            }
+        }
+        bail!("this kernel has no field {structure}.{member}");
+    }
+
+    /// Offset of the member in bits.
+    fn find_member(&self, ty: &Type<'_>, member: &[u8], depth: u32) -> Result<Option<u64>> {
+        if depth == 0 {
+            return Ok(None);
+        }
+        for raw in ty.extra.as_chunks::<12>().0 {
+            let name_off = u32_at(raw, 0)?;
+            let offset = u32_at(raw, 8)?;
+            let offset = u64::from(if ty.kind_flag {
+                offset & 0x00ff_ffff
+            } else {
+                offset
+            });
+            let name = self.name(name_off);
+            if name == member {
+                return Ok(Some(offset));
+            }
+            if name.is_empty()
+                && let Some(inner) = self.types.get(u32_at(raw, 4)? as usize)
+                && matches!(inner.kind, KIND_STRUCT | KIND_UNION)
+                && let Some(inner_offset) = self.find_member(inner, member, depth - 1)?
+            {
+                return Ok(Some(offset + inner_offset));
+            }
+        }
+        Ok(None)
+    }
+
+    fn name(&self, offset: u32) -> &'a [u8] {
+        let tail = self.strings.get(offset as usize..).unwrap_or_default();
+        tail.split(|&b| b == 0).next().unwrap_or_default()
+    }
+}
+
+fn u32_at(data: &[u8], at: usize) -> Result<u32> {
+    let bytes = data
+        .get(at..)
+        .and_then(|tail| tail.first_chunk::<4>())
+        .context("unexpected end of data")?;
+    Ok(u32::from_ne_bytes(*bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Encodes:
+    /// `struct s { int a; union { int b; struct { int pad; int c; }; }; int bits:3; }`
+    fn sample() -> Vec<u8> {
+        let strings = b"\0int\0s\0a\0b\0c\0pad\0bits\0";
+        let mut types: Vec<u32> = Vec::new();
+        let kind = |kind: u32, vlen: u32| (kind << 24) | vlen;
+        // 1: int
+        types.extend([1, kind(KIND_INT, 0), 4, 32]);
+        // 2: anonymous struct { int pad; int c; }
+        types.extend([0, kind(KIND_STRUCT, 2), 8, 13, 1, 0, 11, 1, 32]);
+        // 3: anonymous union { int b; <2>; }
+        types.extend([0, kind(KIND_UNION, 2), 8, 9, 1, 0, 0, 2, 0]);
+        // 4: struct s, with kind_flag set
+        types.extend([5, kind(KIND_STRUCT, 3) | 1 << 31, 16]);
+        types.extend([7, 1, 0, 0, 3, 32, 17, 1, (3 << 24) | 97]);
+
+        let types: Vec<u8> = types.iter().flat_map(|v| v.to_ne_bytes()).collect();
+        let mut data = MAGIC.to_ne_bytes().to_vec();
+        data.extend([1, 0]);
+        let header = [24, 0, types.len(), types.len(), strings.len()];
+        data.extend(header.iter().flat_map(|&v| (v as u32).to_ne_bytes()));
+        data.extend(types);
+        data.extend(strings);
+        data
+    }
+
+    #[test]
+    fn finds_direct_and_nested_members() {
+        let data = sample();
+        let btf = Btf::parse(&data).unwrap();
+        assert_eq!(btf.offset_of("s", "a").unwrap(), 0);
+        assert_eq!(btf.offset_of("s", "b").unwrap(), 4);
+        assert_eq!(btf.offset_of("s", "c").unwrap(), 8);
+    }
+
+    #[test]
+    fn rejects_unknown_names_and_bitfields() {
+        let data = sample();
+        let btf = Btf::parse(&data).unwrap();
+        assert!(btf.offset_of("s", "missing").is_err());
+        assert!(btf.offset_of("missing", "a").is_err());
+        assert!(btf.offset_of("s", "bits").is_err());
+    }
+
+    #[test]
+    fn truncated_input_never_panics() {
+        let data = sample();
+        for len in 0..data.len() {
+            assert!(Btf::parse(&data[..len]).is_err());
+        }
+    }
+}

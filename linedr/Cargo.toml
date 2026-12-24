@@ -1,0 +1,27 @@
+[package]
+name = "linedr"
+description = "A light eBPF-based EDR for Linux that blocks by default"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+anyhow.workspace = true
+aya.workspace = true
+clap.workspace = true
+jiff.workspace = true
+linedr-common = { workspace = true, features = ["user"] }
+rustix.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+toml.workspace = true
+
+[build-dependencies]
+anyhow.workspace = true
+aya-build.workspace = true
+
+[lints]
+workspace = true
