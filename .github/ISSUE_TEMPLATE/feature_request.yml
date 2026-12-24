@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest a protection or an improvement
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Which attack or problem should this address?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What do you suggest?
+  - type: textarea
+    id: false-positives
+    attributes:
+      label: Which legitimate programs could it affect?

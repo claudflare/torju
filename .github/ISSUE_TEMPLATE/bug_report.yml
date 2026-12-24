@@ -1,0 +1,34 @@
+name: Bug report
+description: Something is wrongly blocked, not blocked, or does not work
+body:
+  - type: markdown
+    attributes:
+      value: >
+        If you found a way around a protection that is not listed in the threat
+        model, please report it privately from the Security tab instead.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Output of `linedr --version; uname -a; cat /sys/kernel/security/lsm`
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Configuration and events
+      description: Your config file and related events. Remove anything private.
+      render: text

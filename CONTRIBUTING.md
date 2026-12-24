@@ -1,0 +1,63 @@
+# Contributing to LinEDR
+
+Thank you for your interest! Bug reports, bypasses and ideas are as welcome as
+code. For anything larger than a small fix, please open an issue first so that
+we can agree on the approach. Please report vulnerabilities
+[privately](SECURITY.md).
+
+## Principles
+
+1. **Never break the host.** A false positive that stops a server from working
+   is as serious as a missed attack. New built-in rules need a strong case.
+2. **Decide in the kernel.** Blocking must not depend on the agent keeping up.
+3. **Fail closed, visibly.** When a check cannot be made, block and report it.
+4. **Be honest about gaps.** Document known bypasses in the
+   [threat model](docs/threat-model.md) and test them.
+5. **Stay light.** Every dependency and every instruction in the hook has a
+   cost. Justify both.
+
+## Setup
+
+Follow the build steps in the [README](README.md#build-and-install). The
+end-to-end tests also need KVM and
+[virtme-ng](https://github.com/arighi/virtme-ng), plus `runc`, `busybox-static`
+and `python3`. On Debian:
+
+```sh
+sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3
+```
+
+## Before you open a pull request
+
+```sh
+cargo fmt --all --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+tests/vm/run.sh              # KERNEL=v6.1 tests another kernel version
+```
+
+The VM tests boot a disposable machine, so that a faulty rule cannot affect
+yours. Please do not test blocking rules directly on a machine you depend on.
+
+## Rules
+
+- **Tests.** A change to what gets blocked needs a VM scenario that fails
+  without it. For a `denied` scenario, add a control that shows the same action
+  works without the agent.
+- **Unsafe code.** Every `unsafe` block has a `SAFETY:` comment saying why it is
+  sound, not what it does.
+- **Commits.** Use [Conventional Commits](https://www.conventionalcommits.org)
+  (`feat:`, `fix:`, `docs:`, `test:`, `ci:`, `refactor:`, `chore:`). One logical
+  change per commit, with the reason in the body.
+- **Branches.** `main` always builds and passes the tests. Changes go through
+  pull requests, including the maintainers' own.
+- **Changelog.** Add user-visible changes to the `Unreleased` section of
+  [CHANGELOG.md](CHANGELOG.md).
+- **Versions.** [Semantic Versioning](https://semver.org). The configuration
+  format and the JSON fields are the public interface. Before 1.0, minor
+  versions may change them.
+
+## License
+
+Contributions are licensed under the same terms as the crate they change, as
+described in the [README](README.md#license).

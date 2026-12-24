@@ -1,0 +1,16 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is
+based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
+project follows [Semantic Versioning](https://semver.org).
+
+## [Unreleased]
+
+### Added
+
+- Block programs in `/tmp`, `/var/tmp` and `/dev/shm`, programs that only exist
+  in memory, and programs whose path cannot be resolved.
+- Custom rules to block, allow or report programs by path.
+- Events as JSON lines on standard output.
+- `linedr check` to validate a configuration.
+- A hardened systemd service.
