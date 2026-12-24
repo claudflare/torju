@@ -91,7 +91,7 @@ mod tests {
     }
 
     fn json(event: &ExecEvent) -> String {
-        let policy = Policy::compile(&Config::default()).unwrap();
+        let policy = Policy::compile(&Config::default());
         serde_json::to_string(&Record::new(event, &policy)).unwrap()
     }
 

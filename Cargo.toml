@@ -17,8 +17,9 @@ aya-build = "0.2"
 aya-ebpf = "0.3"
 clap = { version = "4", features = ["derive"] }
 jiff = { version = "0.2", default-features = false, features = ["std"] }
+libc = "0.2"
 linedr-common = { path = "linedr-common" }
-rustix = { version = "1", features = ["event"] }
+rustix = { version = "1", features = ["event", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 signal-hook = "0.3"

@@ -6,21 +6,26 @@ mod kernel;
 
 use aya_ebpf::{
     Global,
-    btf_maps::InodeStorage,
     helpers::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
         bpf_probe_read_kernel_str_bytes,
     },
-    macros::{btf_map, lsm, map},
+    macros::{lsm, map},
     maps::{Array, HashMap, LpmTrie, PerCpuArray, RingBuf, lpm_trie::Key},
     programs::LsmContext,
 };
 use linedr_common::{
-    ACTION_ALERT, ACTION_ALLOW, ACTION_BLOCK, COMM_LEN, ExecEvent, FLAG_EXEMPT_TRUSTED_CALLERS,
-    PATH_CAPACITY, RULE_PATH_LEN, RULE_UNRESOLVABLE_PATH, RuleValue,
+    ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, COMM_LEN, ExecEvent, FLAG_EXEMPT_TRUSTED_CALLERS,
+    InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_UNRESOLVABLE_PATH, RuleValue,
 };
 
 const EPERM: i32 = 1;
+
+const NO_RULE: RuleValue = RuleValue {
+    rule_id: 0,
+    action: ACTION_NONE,
+    flags: 0,
+};
 
 /// A path laid out so that its first bytes are also a ready-made trie key.
 #[repr(C)]
@@ -33,14 +38,26 @@ struct Scratch {
 #[map]
 static RULES: LpmTrie<[u8; RULE_PATH_LEN], RuleValue> = LpmTrie::with_max_entries(1024, 0);
 
-/// Marks executables whose processes are exempt from
-/// `FLAG_EXEMPT_TRUSTED_CALLERS` rules.
+/// Directories covered by a rule in `RULES`.
 ///
-/// The mark is attached to the inode. A path could be spoofed from a mount
-/// namespace, and device numbers seen by userspace differ from the kernel's on
-/// overlayfs and btrfs.
-#[btf_map]
-static TRUSTED_CALLERS: InodeStorage<u32> = InodeStorage::new();
+/// A path depends on the root directory and mounts of the calling process,
+/// which any user can change in a user namespace. The directories that contain a
+/// program do not.
+#[map]
+static DIRECTORIES: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024, 0);
+
+/// Executables whose processes are exempt from `FLAG_EXEMPT_TRUSTED_CALLERS`
+/// rules.
+#[map]
+static TRUSTED_CALLERS: HashMap<InodeAddress, u32> = HashMap::with_max_entries(64, 0);
+
+/// Where `file_fcntl` stores the inode address the agent asked for.
+#[map]
+static IDENTIFIED_INODE: Array<InodeAddress> = Array::with_max_entries(1, 0);
+
+/// Secret chosen by the agent, so that only it can use `file_fcntl`.
+#[unsafe(no_mangle)]
+static IDENTIFY_COOKIE: Global<u64> = Global::new(0);
 
 /// Path buffers, keyed by thread.
 ///
@@ -104,31 +121,65 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
         return rule;
     };
 
+    // SAFETY: the first argument of this hook is the `struct linux_binprm *`.
+    let file = unsafe { kernel::program_file(ctx.arg(0)) };
     // SAFETY: `scratch` is a live map value that only this thread uses.
-    let resolved = unsafe { kernel::program_path(ctx.arg(0), &raw mut (*scratch).path) };
-    let Some(path_len) = resolved else {
+    let path_len = unsafe { kernel::file_path(file, &raw mut (*scratch).path) };
+    let Some(path_len) = path_len else {
         let rule = unresolvable();
         report(&rule, None);
         return rule;
     };
 
+    let mut rule = NO_RULE;
     // SAFETY: as above. `Scratch` starts with the same layout as the key.
-    let rule = unsafe {
+    unsafe {
         (*scratch).prefix_len = (RULE_PATH_LEN * 8) as u32;
-        RULES.get(&*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>())
-    };
-    let Some(&rule) = rule else {
-        return allow();
-    };
-    if rule.action == ACTION_ALLOW {
+        if let Some(by_path) = RULES.get(&*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>()) {
+            rule = *by_path;
+        }
+    }
+    // The strictest of the two applies, so that a misleading path can neither
+    // avoid a block rule nor benefit from an allow rule.
+    let complete = kernel::visit_ancestors(file, |inode| {
+        // SAFETY: values never change, the agent only adds and removes entries.
+        let Some(by_directory) = (unsafe { DIRECTORIES.get(&inode) }) else {
+            return false;
+        };
+        if by_directory.action > rule.action {
+            rule = *by_directory;
+        }
+        true
+    });
+    if !complete || kernel::is_unmounted(file) {
+        rule = unresolvable();
+    }
+
+    if rule.action < ACTION_ALERT {
         return rule;
     }
     if rule.flags & FLAG_EXEMPT_TRUSTED_CALLERS != 0 && caller_is_trusted() {
-        return allow();
+        return NO_RULE;
     }
 
     report(&rule, Some((scratch, path_len)));
     rule
+}
+
+/// Tells the agent the address of an inode it has open.
+///
+/// The agent attaches this only while it needs it, and then calls `fcntl` with
+/// the cookie as the argument.
+#[lsm(hook = "file_fcntl")]
+pub fn file_fcntl(ctx: LsmContext) -> i32 {
+    let argument: u64 = ctx.arg(2);
+    if argument == IDENTIFY_COOKIE.load()
+        && let Some(slot) = IDENTIFIED_INODE.get_ptr_mut(0)
+    {
+        // SAFETY: valid map value, only read by the agent after its own call.
+        unsafe { *slot = kernel::file_inode(ctx.arg(0)).unwrap_or(0) };
+    }
+    ctx.arg(3)
 }
 
 /// Whether the calling process is root and runs one of the `TRUSTED_CALLERS`.
@@ -141,14 +192,14 @@ fn caller_is_trusted() -> bool {
         return false;
     }
     match kernel::current_executable() {
-        Some(inode) => !TRUSTED_CALLERS.get_ptr_mut(inode).is_null(),
+        Some(inode) => TRUSTED_CALLERS.get_ptr(&inode).is_some(),
         None => false,
     }
 }
 
 #[inline(always)]
 fn report(rule: &RuleValue, path: Option<(*mut Scratch, u32)>) {
-    if rule.action != ACTION_BLOCK && rule.action != ACTION_ALERT {
+    if rule.action < ACTION_ALERT {
         return;
     }
     let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else {
@@ -185,15 +236,6 @@ fn report(rule: &RuleValue, path: Option<(*mut Scratch, u32)>) {
         }
     }
     entry.submit(0);
-}
-
-#[inline(always)]
-fn allow() -> RuleValue {
-    RuleValue {
-        rule_id: 0,
-        action: ACTION_ALLOW,
-        flags: 0,
-    }
 }
 
 #[inline(always)]

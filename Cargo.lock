@@ -365,6 +365,7 @@ dependencies = [
  "aya-build",
  "clap",
  "jiff",
+ "libc",
  "linedr-common",
  "rustix",
  "serde",

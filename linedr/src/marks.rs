@@ -1,0 +1,259 @@
+//! Tells the kernel side which files and directories have a special role.
+
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    os::fd::{AsRawFd as _, OwnedFd},
+    path::Path,
+};
+
+use anyhow::{Context as _, Result, ensure};
+use aya::{
+    Ebpf, Pod,
+    maps::{self, Array, MapData},
+    programs::{Lsm, lsm::LsmLinkId},
+};
+use linedr_common::{ACTION_BLOCK, InodeAddress, RuleValue};
+use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, Stat, fstat, open, openat2};
+
+use crate::{
+    config::Config,
+    output::Output,
+    policy::{self, Policy},
+};
+
+const IDENTIFY_HOOK: &str = "file_fcntl";
+
+/// Device and inode number, as `stat` returns them.
+type FileId = (u64, u64);
+
+/// Files to mark, with their value.
+type Wanted<V> = HashMap<FileId, (OwnedFd, V)>;
+
+/// A map keyed by inode address, and the files it has entries for.
+struct Marks<V: Pod> {
+    map: maps::HashMap<MapData, InodeAddress, V>,
+    marked: HashMap<FileId, Mark<V>>,
+}
+
+struct Mark<V> {
+    /// Must stay open for as long as the map has an entry for `inode`: this is
+    /// what prevents the kernel from using the address for another inode.
+    _file: OwnedFd,
+    inode: InodeAddress,
+    value: V,
+}
+
+impl<V: Pod + PartialEq> Marks<V> {
+    fn new(ebpf: &mut Ebpf, name: &str) -> Result<Self> {
+        let map = ebpf
+            .take_map(name)
+            .with_context(|| format!("no {name} map"))?;
+        Ok(Self {
+            map: maps::HashMap::try_from(map)?,
+            marked: HashMap::new(),
+        })
+    }
+
+    /// Makes `wanted` the only marked files. They may have been replaced since
+    /// the last call, for example by a package upgrade.
+    fn set(&mut self, mut wanted: Wanted<V>, ebpf: &mut Ebpf, cookie: u64) -> Result<()> {
+        let map = &mut self.map;
+        self.marked.retain(|id, mark| {
+            let keep = wanted
+                .get(id)
+                .is_some_and(|(_, value)| *value == mark.value);
+            if keep {
+                wanted.remove(id);
+                return true;
+            }
+            // If this failed, closing the file would leave a dangling address.
+            map.remove(&mark.inode).is_err()
+        });
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        let mut identifier = Identifier::attach(ebpf, cookie)?;
+        for (id, (file, value)) in wanted {
+            let inode = identifier.inode(&file)?;
+            self.map
+                .insert(&inode, &value, 0)
+                .context("cannot store an inode")?;
+            let mark = Mark {
+                _file: file,
+                inode,
+                value,
+            };
+            self.marked.insert(id, mark);
+        }
+        Ok(())
+    }
+}
+
+/// Finds the kernel address of inodes, with the help of the `file_fcntl`
+/// program. It is only attached for the lifetime of this value.
+struct Identifier<'a> {
+    ebpf: &'a mut Ebpf,
+    link: Option<LsmLinkId>,
+    cookie: u64,
+}
+
+impl<'a> Identifier<'a> {
+    fn attach(ebpf: &'a mut Ebpf, cookie: u64) -> Result<Self> {
+        let link = program(ebpf)?
+            .attach()
+            .context("cannot attach the program that identifies inodes")?;
+        Ok(Self {
+            ebpf,
+            link: Some(link),
+            cookie,
+        })
+    }
+
+    fn inode(&mut self, file: &OwnedFd) -> Result<InodeAddress> {
+        let map = self
+            .ebpf
+            .map_mut("IDENTIFIED_INODE")
+            .context("no IDENTIFIED_INODE map")?;
+        let mut identified: Array<_, InodeAddress> = Array::try_from(map)?;
+        identified.set(0, &0, 0)?;
+        // SAFETY: F_GETFD ignores its argument, which only the program reads.
+        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD, self.cookie) };
+        if result < 0 {
+            return Err(io::Error::last_os_error()).context("cannot identify an inode");
+        }
+        let inode = identified.get(&0, 0)?;
+        ensure!(inode != 0, "the kernel did not identify an inode");
+        Ok(inode)
+    }
+}
+
+impl Drop for Identifier<'_> {
+    fn drop(&mut self) {
+        if let Some(link) = self.link.take()
+            && let Ok(program) = program(self.ebpf)
+        {
+            let _ = program.detach(link);
+        }
+    }
+}
+
+fn program(ebpf: &mut Ebpf) -> Result<&mut Lsm> {
+    Ok(ebpf
+        .program_mut(IDENTIFY_HOOK)
+        .context("no file_fcntl program")?
+        .try_into()?)
+}
+
+/// Marks on the directories covered by a rule, and on trusted memfd callers.
+pub struct AllMarks {
+    directories: Marks<RuleValue>,
+    callers: Marks<u32>,
+    /// Directories that contain an essential program, and so are never blocked.
+    essential: HashSet<FileId>,
+    /// Paths already reported, to do it only once.
+    reported: HashSet<String>,
+    cookie: u64,
+}
+
+impl AllMarks {
+    /// `cookie` is the value given to the `IDENTIFY_COOKIE` global.
+    pub fn new(ebpf: &mut Ebpf, cookie: u64) -> Result<Self> {
+        let essential = policy::essential_programs()
+            .flat_map(|program| {
+                let parents = program.ancestors().skip(1);
+                parents.filter_map(directory_id).collect::<Vec<_>>()
+            })
+            .collect();
+        Ok(Self {
+            directories: Marks::new(ebpf, "DIRECTORIES")?,
+            callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
+            essential,
+            reported: HashSet::new(),
+            cookie,
+        })
+    }
+
+    /// Updates the marks to match the files currently on disk.
+    pub fn refresh(
+        &mut self,
+        ebpf: &mut Ebpf,
+        config: &Config,
+        policy: &Policy,
+        output: &mut Output,
+    ) -> Result<()> {
+        let mut directories: Wanted<RuleValue> = HashMap::new();
+        for (path, value) in policy.directories() {
+            let Some((id, file)) = open_directory(path) else {
+                continue;
+            };
+            if value.action == ACTION_BLOCK && self.essential.contains(&id) {
+                self.report(output, path, "contains essential programs, not blocking it");
+                continue;
+            }
+            // The same directory can have several paths. Apply the strictest rule.
+            if directories
+                .get(&id)
+                .is_none_or(|(_, other)| other.action < value.action)
+            {
+                directories.insert(id, (file, value));
+            }
+        }
+        self.directories.set(directories, ebpf, self.cookie)?;
+
+        let mut callers = HashMap::new();
+        for path in &config.builtin.trusted_memfd_callers {
+            match open_caller(path) {
+                Some((id, file, true)) => {
+                    callers.insert(id, (file, 1));
+                }
+                Some((_, _, false)) => {
+                    let path = path.to_string_lossy();
+                    self.report(
+                        output,
+                        &path,
+                        "is not trusted, others than root can modify it",
+                    );
+                }
+                None => {}
+            }
+        }
+        self.callers.set(callers, ebpf, self.cookie)
+    }
+
+    fn report(&mut self, output: &mut Output, path: &str, text: &str) {
+        if self.reported.insert(path.to_owned()) {
+            output.log(format_args!("{path} {text}"));
+        }
+    }
+}
+
+/// Opens a directory without following symbolic links: the policy also has an
+/// entry for the resolved path. `O_PATH` needs no read permission.
+fn open_directory(path: &str) -> Option<(FileId, OwnedFd)> {
+    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let file = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?;
+    let stat = fstat(&file).ok()?;
+    Some((file_id(&stat), file))
+}
+
+/// Opens a program, and tells whether only root can modify it.
+fn open_caller(path: &Path) -> Option<(FileId, OwnedFd, bool)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let file = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?;
+    let stat = fstat(&file).ok()?;
+    let trusted = FileType::from_raw_mode(stat.st_mode).is_file()
+        && stat.st_uid == 0
+        && stat.st_mode & 0o022 == 0;
+    Some((file_id(&stat), file, trusted))
+}
+
+fn directory_id(path: &Path) -> Option<FileId> {
+    rustix::fs::stat(path).ok().map(|stat| file_id(&stat))
+}
+
+fn file_id(stat: &Stat) -> FileId {
+    (stat.st_dev, stat.st_ino)
+}

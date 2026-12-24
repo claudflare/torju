@@ -8,10 +8,10 @@
 
 use aya_ebpf::{
     Global,
-    bindings::{inode, path},
-    helpers::{bpf_d_path, bpf_get_current_task, bpf_get_current_task_btf, bpf_probe_read_kernel},
+    bindings::path,
+    helpers::{bpf_d_path, bpf_get_current_task, bpf_probe_read_kernel},
 };
-use linedr_common::{COMM_LEN, PATH_CAPACITY};
+use linedr_common::{COMM_LEN, InodeAddress, MAX_DIRECTORY_DEPTH, PATH_CAPACITY};
 
 macro_rules! offsets {
     ($($name:ident),* $(,)?) => {
@@ -26,6 +26,12 @@ offsets!(
     OFF_BPRM_FILE,
     OFF_FILE_PATH,
     OFF_FILE_INODE,
+    OFF_PATH_DENTRY,
+    OFF_PATH_MNT,
+    OFF_MOUNT_MNT,
+    OFF_MOUNT_NS,
+    OFF_DENTRY_INODE,
+    OFF_DENTRY_PARENT,
     OFF_TASK_MM,
     OFF_MM_EXE_FILE,
     OFF_TASK_PARENT,
@@ -33,17 +39,31 @@ offsets!(
     OFF_TASK_COMM,
 );
 
-/// Writes the path of the program being executed to `buf`, NUL-terminated.
-/// Returns its length without the NUL, or `None` if it cannot be resolved.
+/// The `struct file` of the program being executed.
 ///
 /// # Safety
 ///
-/// `bprm` must be the hook's `struct linux_binprm *` argument, and `buf` must
-/// be writable.
+/// `bprm` must be the hook's `struct linux_binprm *` argument.
 #[inline(always)]
-pub unsafe fn program_path(bprm: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> Option<u32> {
-    // SAFETY: `bprm` is valid, and always has a file.
-    let file = unsafe { follow(bprm, &OFF_BPRM_FILE) };
+pub unsafe fn program_file(bprm: *const u8) -> *const u8 {
+    // SAFETY: `bprm` is valid, and always has a file. This is a direct load
+    // rather than bpf_probe_read_kernel, so that the verifier knows the result
+    // is a `struct file *`, as bpf_d_path requires.
+    unsafe {
+        bprm.add(OFF_BPRM_FILE.load() as usize)
+            .cast::<*const u8>()
+            .read_volatile()
+    }
+}
+
+/// Writes the path of `file` to `buf`, NUL-terminated. Returns its length
+/// without the NUL, or `None` if it cannot be resolved.
+///
+/// # Safety
+///
+/// `file` must come from [`program_file`], and `buf` must be writable.
+#[inline(always)]
+pub unsafe fn file_path(file: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> Option<u32> {
     // SAFETY: the verifier checks that this is a `struct path *`.
     let len = unsafe {
         bpf_d_path(
@@ -52,20 +72,76 @@ pub unsafe fn program_path(bprm: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> Op
             PATH_CAPACITY as u32,
         )
     };
-    // The returned length includes the NUL.
-    if len > 1 { Some(len as u32 - 1) } else { None }
+    // SAFETY: `buf` is valid.
+    if len > 1 && unsafe { (*buf)[0] } == b'/' {
+        // The returned length includes the NUL.
+        Some(len as u32 - 1)
+    } else {
+        None
+    }
+}
+
+/// Calls `visit` with the inode of `file` and of each directory above it, up to
+/// the root of its filesystem, until it returns `true`. Returns `false` if the
+/// walk could not be completed.
+///
+/// Unlike a path, this does not depend on the caller's root directory or on
+/// where the filesystem is mounted.
+#[inline(always)]
+pub fn visit_ancestors(file: *const u8, mut visit: impl FnMut(InodeAddress) -> bool) -> bool {
+    // The hook runs in an RCU read-side critical section, so the dentries are
+    // not freed during the walk.
+    let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
+    let Some(mut dentry) = field::<*const u8>(path, &OFF_PATH_DENTRY) else {
+        return false;
+    };
+    for _ in 0..MAX_DIRECTORY_DEPTH {
+        let Some(inode) = field(dentry, &OFF_DENTRY_INODE) else {
+            return false;
+        };
+        if visit(inode) {
+            return true;
+        }
+        let Some(parent) = field(dentry, &OFF_DENTRY_PARENT) else {
+            return false;
+        };
+        if parent == dentry {
+            return true;
+        }
+        dentry = parent;
+    }
+    false
+}
+
+/// Whether `file` is on a filesystem that was unmounted while in use. Its path
+/// then starts at the root of that filesystem, and so says nothing about where
+/// the file was.
+#[inline(always)]
+pub fn is_unmounted(file: *const u8) -> bool {
+    let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
+    let Some(vfsmount) = field::<*const u8>(path, &OFF_PATH_MNT) else {
+        return true;
+    };
+    // `struct vfsmount` is embedded in `struct mount`.
+    let mount = vfsmount.wrapping_sub(OFF_MOUNT_MNT.load() as usize);
+    match field::<u64>(mount, &OFF_MOUNT_NS) {
+        Some(namespace) => namespace == 0,
+        None => true,
+    }
+}
+
+/// Inode of an open file.
+#[inline(always)]
+pub fn file_inode(file: *const u8) -> Option<InodeAddress> {
+    field(file, &OFF_FILE_INODE)
 }
 
 /// Inode of the file the current process was started from.
 #[inline(always)]
-pub fn current_executable() -> Option<*mut inode> {
-    // SAFETY: the verifier checks every access. Kernel threads have no `mm`.
-    unsafe {
-        let mm = non_null(follow(bpf_get_current_task_btf().cast(), &OFF_TASK_MM))?;
-        let exe = non_null(follow(mm, &OFF_MM_EXE_FILE))?;
-        let inode = non_null(follow(exe, &OFF_FILE_INODE))?;
-        Some(inode.cast_mut().cast())
-    }
+pub fn current_executable() -> Option<InodeAddress> {
+    let mm = field(current_task(), &OFF_TASK_MM)?;
+    let exe = field(mm, &OFF_MM_EXE_FILE)?;
+    file_inode(exe)
 }
 
 /// Pid and command name of the current process's parent, or zeros.
@@ -84,29 +160,6 @@ pub fn parent() -> (u32, [u8; COMM_LEN]) {
 fn current_task() -> *const u8 {
     // SAFETY: no preconditions.
     unsafe { bpf_get_current_task() as *const u8 }
-}
-
-/// Loads the pointer at `offset` from `base`.
-///
-/// Unlike [`field`], this is a direct load. The verifier then knows the type of
-/// the result, which helpers such as `bpf_d_path` require.
-///
-/// # Safety
-///
-/// `base` must be a pointer whose type the verifier knows.
-#[inline(always)]
-unsafe fn follow(base: *const u8, offset: &Global<u64>) -> *const u8 {
-    // SAFETY: guaranteed by the caller.
-    unsafe {
-        base.add(offset.load() as usize)
-            .cast::<*const u8>()
-            .read_volatile()
-    }
-}
-
-#[inline(always)]
-fn non_null(ptr: *const u8) -> Option<*const u8> {
-    if ptr.is_null() { None } else { Some(ptr) }
 }
 
 /// Reads the field at `offset` from `base`.

@@ -1,48 +1,60 @@
 //! Loads the eBPF program and reports what it sees until told to stop.
 
 use std::{
-    collections::HashMap,
     fs::File,
-    io::Write as _,
-    os::unix::fs::MetadataExt as _,
-    path::{Path, PathBuf},
+    io::Read as _,
+    os::unix::net::UnixDatagram,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, bail};
 use aya::{
     Btf, Ebpf, EbpfLoader,
-    maps::{InodeStorage, LpmTrie, MapData, PerCpuArray, RingBuf, lpm_trie::Key},
+    maps::{LpmTrie, MapData, PerCpuArray, RingBuf, lpm_trie::Key},
     programs::Lsm,
 };
 use linedr_common::{RULE_PATH_LEN, RuleValue};
 use rustix::event::{PollFd, PollFlags, poll};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 
-use crate::{btf, config::Config, event, policy::Policy};
+use crate::{btf, config::Config, event, marks::AllMarks, output::Output, policy::Policy};
 
 const HOOK: &str = "bprm_check_security";
 
 const ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
 
-/// How often housekeeping runs when there are no events.
+/// How often housekeeping runs.
 const TICK: Duration = Duration::from_secs(2);
 
+/// Events handled before housekeeping runs again. Without a limit, a user who
+/// causes a steady stream of events could keep the agent from doing it.
+const MAX_EVENTS_PER_TURN: usize = 1024;
+
 pub fn run(config: &Config, policy: &Policy) -> Result<()> {
-    check_bpf_lsm_is_active()?;
+    let mut output = Output::new().context("cannot start the output thread")?;
+    check_bpf_lsm_is_active(&mut output)?;
+    for finding in policy.findings() {
+        output.log(format_args!("{finding}"));
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
-    for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
+    for signal in [SIGINT, SIGTERM] {
         signal_hook::flag::register(signal, Arc::clone(&stop))
             .context("cannot install signal handlers")?;
     }
+    // Closing the terminal must not end the protection. The flag is not used:
+    // handling the signal is enough to ignore it.
+    signal_hook::flag::register(SIGHUP, Arc::default())
+        .context("cannot install signal handlers")?;
 
-    let mut ebpf = load(policy)?;
-    let mut callers = TrustedCallers::new(&mut ebpf, &config.builtin.trusted_memfd_callers)?;
-    callers.refresh();
+    let cookie = random().context("cannot get random data")?;
+    let mut ebpf = load(policy, cookie)?;
+    let mut marks = AllMarks::new(&mut ebpf, cookie)?;
+    marks.refresh(&mut ebpf, config, policy, &mut output)?;
     let mut events = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
     let dropped: PerCpuArray<_, u64> = PerCpuArray::try_from(
         ebpf.take_map("DROPPED_EVENTS")
@@ -55,31 +67,42 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
         .context("no LSM program")?
         .try_into()?;
     program.attach().context("cannot attach the LSM program")?;
-    log(format_args!("protection active"));
+    output.log(format_args!("protection active"));
+    if let Err(error) = notify_systemd() {
+        output.log(format_args!("cannot notify systemd: {error}"));
+    }
 
     let mut reported_drops = 0;
+    let mut last_refresh = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        wait_for_events(&events)?;
-        print_events(&mut events, policy);
+        wait_for_events(&events, &mut output);
+        forward_events(&mut events, policy, &mut output);
 
-        let drops = dropped.get(&0, 0).map_or(0, |cpus| cpus.iter().sum());
+        let in_kernel: u64 = dropped.get(&0, 0).map_or(0, |cpus| cpus.iter().sum());
+        let drops = in_kernel + output.dropped();
         if drops > reported_drops {
-            log(format_args!(
+            output.log(format_args!(
                 "{} events were lost, blocking is not affected",
                 drops - reported_drops
             ));
             reported_drops = drops;
         }
-        callers.refresh();
+        if last_refresh.elapsed() >= TICK {
+            if let Err(error) = marks.refresh(&mut ebpf, config, policy, &mut output) {
+                output.log(format_args!("cannot follow changed files: {error:#}"));
+            }
+            last_refresh = Instant::now();
+        }
     }
-    // Dropping `ebpf` detaches the program.
-    log(format_args!("stopped, protection is no longer active"));
+    // Detach the program before saying so.
+    drop(ebpf);
+    output.log(format_args!("stopped, protection is no longer active"));
     Ok(())
 }
 
-fn check_bpf_lsm_is_active() -> Result<()> {
+fn check_bpf_lsm_is_active(output: &mut Output) -> Result<()> {
     let Ok(active) = std::fs::read_to_string(ACTIVE_LSMS) else {
-        log(format_args!(
+        output.log(format_args!(
             "cannot read {ACTIVE_LSMS}, assuming that the BPF LSM is active"
         ));
         return Ok(());
@@ -94,11 +117,18 @@ fn check_bpf_lsm_is_active() -> Result<()> {
     Ok(())
 }
 
-fn load(policy: &Policy) -> Result<Ebpf> {
+fn random() -> std::io::Result<u64> {
+    let mut bytes = [0; 8];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
     let offsets = btf::kernel_offsets()?;
     let unresolvable_path_action = policy.unresolvable_path_action();
     let mut loader = EbpfLoader::new();
     loader.override_global("UNRESOLVABLE_PATH_ACTION", &unresolvable_path_action, true);
+    loader.override_global("IDENTIFY_COOKIE", &cookie, true);
     for (name, offset) in &offsets {
         loader.override_global(name, offset, true);
     }
@@ -107,7 +137,7 @@ fn load(policy: &Policy) -> Result<Ebpf> {
             env!("OUT_DIR"),
             "/linedr-ebpf"
         )))
-        .context("cannot create the eBPF maps, is linedr running as root?")?;
+        .context("cannot create the eBPF maps, is linedr root and the BPF LSM active?")?;
 
     let mut rules: LpmTrie<_, [u8; RULE_PATH_LEN], RuleValue> =
         LpmTrie::try_from(ebpf.map_mut("RULES").context("no RULES map")?)?;
@@ -120,98 +150,49 @@ fn load(policy: &Policy) -> Result<Ebpf> {
     }
 
     let btf = Btf::from_sys_fs().context("cannot load the kernel's BTF")?;
-    let program: &mut Lsm = ebpf
-        .program_mut(HOOK)
-        .context("no LSM program")?
-        .try_into()?;
-    program
-        .load(HOOK, &btf)
-        .context("the kernel rejected the LSM program")?;
+    for (name, program) in ebpf.programs_mut() {
+        let program: &mut Lsm = program.try_into()?;
+        program
+            .load(name, &btf)
+            .with_context(|| format!("the kernel rejected the {name} program"))?;
+    }
     Ok(ebpf)
 }
 
-fn wait_for_events(events: &RingBuf<MapData>) -> Result<()> {
+/// Tells systemd that the machine is now protected, see `sd_notify(3)`. Until
+/// then, `systemctl start` waits, and it fails if the agent exits.
+fn notify_systemd() -> std::io::Result<()> {
+    let Some(socket) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    UnixDatagram::unbound()?.send_to(b"READY=1", socket)?;
+    Ok(())
+}
+
+fn wait_for_events(events: &RingBuf<MapData>, output: &mut Output) {
+    let timeout = TICK.try_into().ok();
     let mut fds = [PollFd::new(events, PollFlags::IN)];
-    match poll(&mut fds, Some(&TICK.try_into()?)) {
+    match poll(&mut fds, timeout.as_ref()) {
         // Interrupted by a signal: the caller checks whether to stop.
-        Ok(_) | Err(rustix::io::Errno::INTR) => Ok(()),
-        Err(error) => Err(error).context("cannot wait for events"),
+        Ok(_) | Err(rustix::io::Errno::INTR) => {}
+        Err(error) => {
+            // Events may be late, but blocking still works, so carry on.
+            output.log(format_args!("cannot wait for events: {error}"));
+            std::thread::sleep(TICK);
+        }
     }
 }
 
-fn print_events(events: &mut RingBuf<MapData>, policy: &Policy) {
-    let mut stdout = std::io::stdout().lock();
-    while let Some(item) = events.next() {
-        let Some(event) = event::decode(&item) else {
-            log(format_args!("ignored a malformed event"));
-            continue;
+fn forward_events(events: &mut RingBuf<MapData>, policy: &Policy, output: &mut Output) {
+    for _ in 0..MAX_EVENTS_PER_TURN {
+        let Some(item) = events.next() else {
+            return;
         };
-        let record = event::Record::new(&event, policy);
-        // Losing the log output must not stop the agent, since that would also
-        // stop the protection.
-        let result = serde_json::to_writer(&mut stdout, &record)
-            .map_err(std::io::Error::from)
-            .and_then(|()| writeln!(stdout));
-        if let Err(error) = result {
-            log(format_args!("cannot write event: {error}"));
+        let json = event::decode(&item)
+            .and_then(|event| serde_json::to_string(&event::Record::new(&event, policy)).ok());
+        match json {
+            Some(json) => output.event(json),
+            None => output.log(format_args!("ignored a malformed event")),
         }
     }
-}
-
-/// Keeps the kernel's `TRUSTED_CALLERS` map in line with the files on disk,
-/// which are replaced when a package is upgraded.
-struct TrustedCallers<'a> {
-    map: InodeStorage<MapData, u32>,
-    paths: &'a [PathBuf],
-    /// Marked files by device and inode. They must stay open, because the
-    /// kernel drops the mark when it evicts the inode from memory.
-    marked: HashMap<(u64, u64), File>,
-}
-
-impl<'a> TrustedCallers<'a> {
-    fn new(ebpf: &mut Ebpf, paths: &'a [PathBuf]) -> Result<Self> {
-        let map = ebpf
-            .take_map("TRUSTED_CALLERS")
-            .context("no TRUSTED_CALLERS map")?;
-        Ok(Self {
-            map: InodeStorage::try_from(map)?,
-            paths,
-            marked: HashMap::new(),
-        })
-    }
-
-    fn refresh(&mut self) {
-        let mut previous = std::mem::take(&mut self.marked);
-        for (id, file) in self.paths.iter().filter_map(|path| open_trusted(path)) {
-            if self.marked.contains_key(&id) {
-                continue;
-            }
-            if let Some(file) = previous.remove(&id) {
-                self.marked.insert(id, file);
-            } else if let Err(error) = self.map.insert(&file, &1, 0) {
-                log(format_args!("cannot trust a memfd caller: {error}"));
-            } else {
-                self.marked.insert(id, file);
-            }
-        }
-        for stale in previous.values() {
-            let _ = self.map.remove(stale);
-        }
-    }
-}
-
-/// Opens the program at `path`, if only root can modify it.
-fn open_trusted(path: &Path) -> Option<((u64, u64), File)> {
-    let file = File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-        return None;
-    }
-    Some(((metadata.dev(), metadata.ino()), file))
-}
-
-/// Writes a message to stderr. Unlike `eprintln!`, this does not panic when
-/// stderr is closed, which would end the protection.
-fn log(message: std::fmt::Arguments<'_>) {
-    let _ = writeln!(std::io::stderr(), "linedr: {message}");
 }

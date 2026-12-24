@@ -12,6 +12,7 @@ anyhow.workspace = true
 aya.workspace = true
 clap.workspace = true
 jiff.workspace = true
+libc.workspace = true
 linedr-common = { workspace = true, features = ["user"] }
 rustix.workspace = true
 serde.workspace = true

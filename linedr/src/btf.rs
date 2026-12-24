@@ -25,15 +25,21 @@ const KIND_DATASEC: u32 = 15;
 const KIND_DECL_TAG: u32 = 17;
 const KIND_ENUM64: u32 = 19;
 
-/// Anonymous members nest a few levels at most. This stops malformed input
-/// from recursing forever.
-const MAX_DEPTH: u32 = 16;
+/// Anonymous types to visit when looking for a member. Real structures need far
+/// fewer. This stops malformed input from recursing forever.
+const MAX_VISITS: u32 = 1000;
 
 /// Offsets passed to the eBPF program: global variable, structure, member.
 const OFFSETS: &[(&str, &str, &str)] = &[
     ("OFF_BPRM_FILE", "linux_binprm", "file"),
     ("OFF_FILE_PATH", "file", "f_path"),
     ("OFF_FILE_INODE", "file", "f_inode"),
+    ("OFF_PATH_DENTRY", "path", "dentry"),
+    ("OFF_PATH_MNT", "path", "mnt"),
+    ("OFF_MOUNT_MNT", "mount", "mnt"),
+    ("OFF_MOUNT_NS", "mount", "mnt_ns"),
+    ("OFF_DENTRY_INODE", "dentry", "d_inode"),
+    ("OFF_DENTRY_PARENT", "dentry", "d_parent"),
     ("OFF_TASK_MM", "task_struct", "mm"),
     ("OFF_MM_EXE_FILE", "mm_struct", "exe_file"),
     ("OFF_TASK_PARENT", "task_struct", "real_parent"),
@@ -121,13 +127,13 @@ impl<'a> Btf<'a> {
 
     /// Byte offset of `member` in `struct structure`.
     fn offset_of(&self, structure: &str, member: &str) -> Result<u64> {
+        let mut visits = MAX_VISITS;
         // A name can appear more than once, so take the first with this member.
         for ty in &self.types {
             if ty.kind == KIND_STRUCT
                 && self.name(ty.name_off) == structure.as_bytes()
-                && let Some(bits) = self.find_member(ty, member.as_bytes(), MAX_DEPTH)?
+                && let Some(bits) = self.find_member(ty, member.as_bytes(), &mut visits)?
             {
-                ensure!(bits % 8 == 0, "{structure}.{member} is a bitfield");
                 return Ok(bits / 8);
             }
         }
@@ -135,26 +141,26 @@ impl<'a> Btf<'a> {
     }
 
     /// Offset of the member in bits.
-    fn find_member(&self, ty: &Type<'_>, member: &[u8], depth: u32) -> Result<Option<u64>> {
-        if depth == 0 {
-            return Ok(None);
-        }
+    fn find_member(&self, ty: &Type<'_>, member: &[u8], visits: &mut u32) -> Result<Option<u64>> {
+        *visits = visits.checked_sub(1).context("types nest too deeply")?;
         for raw in ty.extra.as_chunks::<12>().0 {
             let name_off = u32_at(raw, 0)?;
             let offset = u32_at(raw, 8)?;
-            let offset = u64::from(if ty.kind_flag {
-                offset & 0x00ff_ffff
+            let (bitfield_size, offset) = if ty.kind_flag {
+                (offset >> 24, offset & 0x00ff_ffff)
             } else {
-                offset
-            });
+                (0, offset)
+            };
+            let offset = u64::from(offset);
             let name = self.name(name_off);
             if name == member {
+                ensure!(bitfield_size == 0 && offset % 8 == 0, "it is a bitfield");
                 return Ok(Some(offset));
             }
             if name.is_empty()
                 && let Some(inner) = self.types.get(u32_at(raw, 4)? as usize)
                 && matches!(inner.kind, KIND_STRUCT | KIND_UNION)
-                && let Some(inner_offset) = self.find_member(inner, member, depth - 1)?
+                && let Some(inner_offset) = self.find_member(inner, member, visits)?
             {
                 return Ok(Some(offset + inner_offset));
             }
@@ -194,8 +200,12 @@ mod tests {
         types.extend([0, kind(KIND_UNION, 2), 8, 9, 1, 0, 0, 2, 0]);
         // 4: struct s, with kind_flag set
         types.extend([5, kind(KIND_STRUCT, 3) | 1 << 31, 16]);
-        types.extend([7, 1, 0, 0, 3, 32, 17, 1, (3 << 24) | 97]);
+        types.extend([7, 1, 0, 0, 3, 32, 17, 1, (3 << 24) | 96]);
 
+        encode(&types, strings)
+    }
+
+    fn encode(types: &[u32], strings: &[u8]) -> Vec<u8> {
         let types: Vec<u8> = types.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let mut data = MAGIC.to_ne_bytes().to_vec();
         data.extend([1, 0]);
@@ -222,6 +232,18 @@ mod tests {
         assert!(btf.offset_of("s", "missing").is_err());
         assert!(btf.offset_of("missing", "a").is_err());
         assert!(btf.offset_of("s", "bits").is_err());
+    }
+
+    #[test]
+    fn self_referencing_types_end() {
+        let strings = b"\0s\0";
+        // struct s with 4 anonymous members of type s
+        let mut types = vec![1, (KIND_STRUCT << 24) | 4, 0];
+        for _ in 0..4 {
+            types.extend([0, 1, 0]);
+        }
+        let data = encode(&types, strings);
+        assert!(Btf::parse(&data).unwrap().offset_of("s", "x").is_err());
     }
 
     #[test]

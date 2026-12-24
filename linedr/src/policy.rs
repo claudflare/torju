@@ -1,8 +1,11 @@
 //! Turns the configuration into the rule table enforced by the kernel side.
 
 use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
+    collections::{BTreeMap, VecDeque},
+    ffi::OsString,
+    fmt, fs, io,
+    os::unix::fs::MetadataExt as _,
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -21,42 +24,90 @@ const WORLD_WRITABLE_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
 /// The kernel names every memfd `/memfd:<name> (deleted)`.
 const MEMFD_PREFIX: &str = "/memfd:";
 
-/// Programs without which the machine could not be used or repaired. A policy
-/// that blocks any of them is refused.
+const WORLD_WRITABLE_DIRS_RULE: &str = "world-writable-dirs";
+const MEMFD_RULE: &str = "memfd";
+const UNRESOLVABLE_PATH_RULE: &str = "unresolvable-path";
+
+/// Same limit as the kernel.
+const MAX_SYMLINKS: u32 = 40;
+
+/// Programs without which the machine could not be used or repaired. Rules
+/// never block them.
 const ESSENTIAL_PROGRAMS: &[&str] = &[
     "/sbin/init",
     "/lib/systemd/systemd",
+    "/lib/systemd/systemd-executor",
     "/bin/sh",
     "/bin/bash",
     "/bin/login",
     "/bin/su",
+    "/sbin/agetty",
     "/usr/bin/sudo",
+    "/usr/bin/systemctl",
     "/usr/sbin/sshd",
+    "/usr/lib/openssh/sshd-session",
+    "/usr/lib/openssh/sshd-auth",
+    "/usr/libexec/openssh/sshd-session",
+    "/usr/libexec/openssh/sshd-auth",
     "/lib64/ld-linux-x86-64.so.2",
     "/lib/ld-linux-aarch64.so.1",
 ];
 
+/// Something in the configuration that needs attention.
+///
+/// `linedr run` reports these but still starts. What a rule's path refers to
+/// can change at any time, possibly because of an attacker, and one unusable
+/// rule must not disable all the others.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Finding {
+    /// A rule does not do what it says. `linedr check` fails.
+    Problem(String),
+    /// A rule works, but may be a mistake.
+    Note(String),
+}
+
+impl fmt::Display for Finding {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Problem(text) => write!(f, "problem: {text}"),
+            Self::Note(text) => write!(f, "note: {text}"),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub struct Policy {
     rules: Vec<CompiledRule>,
     /// Rule index by pattern. See [`pattern`] for the encoding.
     patterns: BTreeMap<Vec<u8>, usize>,
     unresolvable_path: Action,
+    findings: Vec<Finding>,
 }
 
+#[derive(Debug)]
 struct CompiledRule {
     name: String,
     action: Action,
     flags: u32,
 }
 
+/// What the policy needs to know about the machine.
+struct Host {
+    essential_programs: Vec<PathBuf>,
+    /// Symbolic links are only followed if they belong to this user.
+    trusted_uid: u32,
+}
+
 impl Policy {
-    pub fn compile(config: &Config) -> Result<Self> {
-        let agent = std::env::current_exe().ok();
-        let essential = ESSENTIAL_PROGRAMS.iter().map(PathBuf::from).chain(agent);
-        Self::compile_with(config, essential)
+    pub fn compile(config: &Config) -> Self {
+        let host = Host {
+            essential_programs: ESSENTIAL_PROGRAMS.iter().map(PathBuf::from).collect(),
+            trusted_uid: 0,
+        };
+        Self::compile_for(config, &host)
     }
 
-    fn compile_with(config: &Config, essential: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+    fn compile_for(config: &Config, host: &Host) -> Self {
         let mut policy = Self {
             rules: Vec::new(),
             patterns: BTreeMap::new(),
@@ -65,109 +116,223 @@ impl Policy {
                 .unresolvable_path
                 .action()
                 .unwrap_or(Action::Allow),
+            findings: Vec::new(),
         };
 
         for rule in &config.rules {
-            policy
-                .add_user_rule(&rule.name, &rule.path, rule.action)
-                .with_context(|| format!("rule \"{}\"", rule.name))?;
+            if let Err(error) = policy.add_user_rule(&rule.name, &rule.path, rule.action, host) {
+                policy.problem(&rule.name, format_args!("ignored, {error:#}"));
+            }
         }
         // Added last, so that a user rule for the same path takes precedence.
         if let Some(action) = config.builtin.world_writable_dirs.action() {
-            policy.add_builtin("world-writable-dirs", action, 0, WORLD_WRITABLE_DIRS);
+            policy.add_builtin(
+                WORLD_WRITABLE_DIRS_RULE,
+                action,
+                0,
+                WORLD_WRITABLE_DIRS,
+                host,
+            );
         }
         if let Some(action) = config.builtin.memfd.action() {
             let flags = FLAG_EXEMPT_TRUSTED_CALLERS;
-            policy.add_builtin("memfd", action, flags, &[MEMFD_PREFIX]);
+            policy.add_builtin(MEMFD_RULE, action, flags, &[MEMFD_PREFIX], host);
         }
-
-        ensure!(
-            policy.patterns.len() <= MAX_PATTERNS,
-            "too many rules: {} paths, at most {MAX_PATTERNS} are supported",
-            policy.patterns.len()
-        );
-        for program in essential {
-            let Ok(program) = program.canonicalize() else {
-                continue;
-            };
-            if let Some(rule) = policy.find(program.as_os_str().as_encoded_bytes())
-                && rule.action == Action::Block
-            {
-                bail!(
-                    "rule \"{}\" would block {}, which could make this machine unusable",
-                    rule.name,
-                    program.display()
-                );
+        for caller in &config.builtin.trusted_memfd_callers {
+            if !caller.is_absolute() {
+                let text = format!("trusted-memfd-callers: {caller:?} is not an absolute path");
+                policy.findings.push(Finding::Problem(text));
             }
         }
-        Ok(policy)
+        policy.spare_essential_programs(host);
+        policy
     }
 
-    fn add_user_rule(&mut self, name: &str, path: &str, action: Action) -> Result<()> {
+    fn problem(&mut self, rule: &str, text: impl fmt::Display) {
+        let text = format!("rule \"{rule}\": {text}");
+        self.findings.push(Finding::Problem(text));
+    }
+
+    fn note(&mut self, rule: &str, text: impl fmt::Display) {
+        let text = format!("rule \"{rule}\": {text}");
+        self.findings.push(Finding::Note(text));
+    }
+
+    fn add_user_rule(&mut self, name: &str, path: &str, action: Action, host: &Host) -> Result<()> {
         ensure!(!name.is_empty(), "the name is empty");
+        ensure!(
+            ![WORLD_WRITABLE_DIRS_RULE, MEMFD_RULE, UNRESOLVABLE_PATH_RULE].contains(&name),
+            "the name is reserved for a built-in protection"
+        );
         ensure!(
             self.rules.iter().all(|rule| rule.name != name),
             "the name is already used"
         );
         validate(path)?;
+        let literal = pattern(path)?;
+        ensure!(
+            self.patterns.len() + 2 + WORLD_WRITABLE_DIRS.len() * 2 < MAX_PATTERNS,
+            "there are too many rules"
+        );
+        if let Some(&other) = self.patterns.get(&literal) {
+            bail!(
+                "{path} is already covered by rule \"{}\"",
+                self.rules[other].name
+            );
+        }
 
-        let rule = self.rules.len();
+        let index = self.rules.len();
         self.rules.push(CompiledRule {
             name: name.to_owned(),
             action,
             flags: 0,
         });
+        self.patterns.insert(literal, index);
+
         // The kernel sees resolved paths, so a rule for a symbolic link must
         // also cover its target.
-        for path in std::iter::once(path.to_owned()).chain(resolve(path)) {
-            let previous = self.patterns.insert(pattern(&path)?, rule);
-            if let Some(previous) = previous
-                && previous != rule
-            {
-                bail!(
-                    "{path} is already covered by rule \"{}\"",
-                    self.rules[previous].name
-                );
+        let resolved = match resolve(path, host.trusted_uid) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                self.problem(name, format_args!("cannot resolve {path}: {error:#}"));
+                return Ok(());
             }
+        };
+        match pattern(&resolved.path) {
+            Ok(alias) => {
+                let owner = *self.patterns.entry(alias).or_insert(index);
+                if owner != index {
+                    let other = self.rules[owner].name.clone();
+                    let target = &resolved.path;
+                    self.problem(
+                        name,
+                        format_args!("{target} is already covered by rule \"{other}\""),
+                    );
+                }
+            }
+            Err(error) => self.problem(name, error),
         }
+        self.inspect(name, action, &resolved);
         Ok(())
     }
 
-    fn add_builtin(&mut self, name: &str, action: Action, flags: u32, prefixes: &[&str]) {
-        let rule = self.rules.len();
+    /// Reports likely mistakes in a rule.
+    fn inspect(&mut self, name: &str, action: Action, resolved: &Resolved) {
+        let path = &resolved.path;
+        if let Some(parent) = &resolved.missing_below {
+            self.note(name, format_args!("{path} does not exist"));
+            let world_writable = fs::metadata(parent).is_ok_and(|m| m.mode() & 0o002 != 0);
+            if action == Action::Allow && world_writable {
+                self.note(
+                    name,
+                    format_args!("any user can create it and run programs from it"),
+                );
+            }
+            return;
+        }
+        let Ok(metadata) = fs::metadata(path.trim_end_matches('/')) else {
+            return;
+        };
+        match (metadata.is_dir(), path.ends_with('/')) {
+            (true, false) => self.problem(
+                name,
+                format_args!("{path} is a directory, write \"{path}/\" to match its content"),
+            ),
+            (false, true) if path != "/" => self.problem(
+                name,
+                format_args!("{path} is not a directory, remove the trailing \"/\""),
+            ),
+            _ => {}
+        }
+    }
+
+    fn add_builtin(
+        &mut self,
+        name: &str,
+        action: Action,
+        flags: u32,
+        prefixes: &[&str],
+        host: &Host,
+    ) {
+        let index = self.rules.len();
         self.rules.push(CompiledRule {
             name: name.to_owned(),
             action,
             flags,
         });
         for prefix in prefixes {
-            for path in std::iter::once((*prefix).to_owned()).chain(resolve(prefix)) {
-                self.patterns.entry(path.into_bytes()).or_insert(rule);
+            self.patterns
+                .entry(prefix.as_bytes().to_vec())
+                .or_insert(index);
+            if let Ok(resolved) = resolve(prefix, host.trusted_uid)
+                && resolved.path.ends_with('/')
+                && let Ok(alias) = pattern(&resolved.path)
+            {
+                self.patterns.entry(alias).or_insert(index);
+            }
+        }
+    }
+
+    /// Removes the patterns that would block an essential program.
+    fn spare_essential_programs(&mut self, host: &Host) {
+        for program in &host.essential_programs {
+            let Ok(program) = program.canonicalize() else {
+                continue;
+            };
+            while let Some((pattern, index)) = self.find(program.as_os_str().as_encoded_bytes())
+                && self.rules[index].action == Action::Block
+            {
+                self.patterns.remove(&pattern);
+                let path = display(&pattern);
+                self.problem(
+                    &self.rules[index].name.clone(),
+                    format_args!(
+                        "{path} is ignored, because blocking {} could make this machine unusable",
+                        program.display()
+                    ),
+                );
             }
         }
     }
 
     /// Patterns and values for the kernel's `RULES` map.
     pub fn kernel_rules(&self) -> impl Iterator<Item = (&[u8], RuleValue)> {
-        self.patterns.iter().map(|(pattern, &index)| {
-            let rule = &self.rules[index];
-            let value = RuleValue {
-                rule_id: index as u32,
-                action: kernel_action(rule.action),
-                flags: rule.flags,
-            };
-            (pattern.as_slice(), value)
-        })
+        self.patterns
+            .iter()
+            .map(|(pattern, &index)| (pattern.as_slice(), self.kernel_value(index)))
+    }
+
+    /// Directories covered by a rule, for the kernel's `DIRECTORIES` map.
+    pub fn directories(&self) -> impl Iterator<Item = (&str, RuleValue)> {
+        self.patterns
+            .iter()
+            .filter(|(pattern, _)| pattern.ends_with(b"/"))
+            .filter_map(|(pattern, &index)| {
+                Some((std::str::from_utf8(pattern).ok()?, self.kernel_value(index)))
+            })
+    }
+
+    fn kernel_value(&self, index: usize) -> RuleValue {
+        let rule = &self.rules[index];
+        RuleValue {
+            rule_id: index as u32,
+            action: kernel_action(rule.action),
+            flags: rule.flags,
+        }
     }
 
     pub fn unresolvable_path_action(&self) -> u32 {
         kernel_action(self.unresolvable_path)
     }
 
+    pub fn findings(&self) -> &[Finding] {
+        &self.findings
+    }
+
     /// Name of a rule id reported by the kernel side.
     pub fn rule_name(&self, id: u32) -> &str {
         if id == RULE_UNRESOLVABLE_PATH {
-            return "unresolvable-path";
+            return UNRESOLVABLE_PATH_RULE;
         }
         self.rules
             .get(id as usize)
@@ -178,25 +343,27 @@ impl Policy {
     pub fn describe(&self) -> impl Iterator<Item = (String, Action, &str)> {
         self.patterns.iter().map(|(pattern, &index)| {
             let rule = &self.rules[index];
-            let path = pattern.strip_suffix(b"\0").unwrap_or(pattern);
-            (
-                String::from_utf8_lossy(path).into_owned(),
-                rule.action,
-                rule.name.as_str(),
-            )
+            (display(pattern), rule.action, rule.name.as_str())
         })
     }
 
-    /// Finds the rule for a path the way the kernel's trie does.
-    fn find(&self, path: &[u8]) -> Option<&CompiledRule> {
+    /// Finds the pattern for a path the way the kernel's trie does.
+    fn find(&self, path: &[u8]) -> Option<(Vec<u8>, usize)> {
         let mut path = path.to_vec();
         path.push(0);
         self.patterns
             .iter()
             .filter(|(pattern, _)| path.starts_with(pattern))
             .max_by_key(|(pattern, _)| pattern.len())
-            .map(|(_, &index)| &self.rules[index])
+            .map(|(pattern, &index)| (pattern.clone(), index))
     }
+}
+
+/// Canonical paths of the programs that rules never block.
+pub fn essential_programs() -> impl Iterator<Item = PathBuf> {
+    ESSENTIAL_PROGRAMS
+        .iter()
+        .filter_map(|program| Path::new(program).canonicalize().ok())
 }
 
 fn kernel_action(action: Action) -> u32 {
@@ -223,38 +390,124 @@ fn pattern(path: &str) -> Result<Vec<u8>> {
     Ok(pattern)
 }
 
+fn display(pattern: &[u8]) -> String {
+    String::from_utf8_lossy(pattern.strip_suffix(b"\0").unwrap_or(pattern)).into_owned()
+}
+
 fn validate(path: &str) -> Result<()> {
     ensure!(path.starts_with('/'), "{path:?} is not an absolute path");
     ensure!(!path.contains('\0'), "{path:?} contains a NUL byte");
     ensure!(
+        path.trim() == path,
+        "{path:?} starts or ends with white space"
+    );
+    ensure!(
+        !path.contains(['*', '?']),
+        "{path:?} contains a wildcard, which is not supported"
+    );
+    ensure!(
+        !path.starts_with(MEMFD_PREFIX),
+        "use the memfd protection for programs in memory"
+    );
+    ensure!(
         !path.contains("//") && !path.split('/').any(|part| part == "." || part == ".."),
         "{path:?} must not contain \"//\", \".\" or \"..\""
     );
-    if let Ok(metadata) = std::fs::metadata(path.trim_end_matches('/')) {
-        match (metadata.is_dir(), path.ends_with('/')) {
-            (true, false) => bail!("{path} is a directory, write \"{path}/\" to match its content"),
-            (false, true) => bail!("{path} is not a directory, remove the trailing \"/\""),
-            _ => {}
-        }
-    }
     Ok(())
 }
 
-/// Resolves symbolic links, keeping the trailing `/` of directories.
-fn resolve(path: &str) -> Option<String> {
-    let mut resolved = Path::new(path).canonicalize().ok()?.into_os_string();
-    if path.ends_with('/') && resolved != "/" {
-        resolved.push("/");
+struct Resolved {
+    path: String,
+    /// Deepest existing directory, if the path does not exist.
+    missing_below: Option<PathBuf>,
+}
+
+/// Resolves the symbolic links in `path`, as far as it exists, keeping the
+/// trailing `/` of directories.
+///
+/// Links that do not belong to `trusted_uid` are refused. Otherwise their owner
+/// could make a rule apply to a directory of their choice.
+fn resolve(path: &str, trusted_uid: u32) -> Result<Resolved> {
+    let mut resolved = PathBuf::from("/");
+    let mut missing_below = None;
+    let mut links = 0;
+    let mut pending: VecDeque<OsString> = names(Path::new(path)).collect();
+
+    while let Some(name) = pending.pop_front() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let next = resolved.join(&name);
+        if missing_below.is_some() {
+            resolved = next;
+            continue;
+        }
+        match fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.is_symlink() => {
+                ensure!(
+                    metadata.uid() == trusted_uid,
+                    "{} is a symbolic link that does not belong to root",
+                    next.display()
+                );
+                links += 1;
+                ensure!(links <= MAX_SYMLINKS, "too many symbolic links");
+                let target = fs::read_link(&next)?;
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                for name in names(&target).collect::<Vec<_>>().into_iter().rev() {
+                    pending.push_front(name);
+                }
+            }
+            Ok(_) => resolved = next,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing_below = Some(resolved);
+                resolved = next;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot access {}", next.display()));
+            }
+        }
     }
-    resolved.into_string().ok()
+
+    if path.ends_with('/') && resolved != Path::new("/") {
+        resolved.as_mut_os_string().push("/");
+    }
+    let path = resolved
+        .into_os_string()
+        .into_string()
+        .map_err(|path| anyhow::anyhow!("{path:?} is not valid UTF-8"))?;
+    Ok(Resolved {
+        path,
+        missing_below,
+    })
+}
+
+/// Names in a path, including `..` but not `/` or `.`.
+fn names(path: &Path) -> impl Iterator<Item = OsString> {
+    path.components().filter_map(|component| match component {
+        Component::Normal(name) => Some(name.to_owned()),
+        Component::ParentDir => Some("..".into()),
+        _ => None,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn compile(config: &str) -> Result<Policy> {
-        Policy::compile_with(&toml::from_str(config).unwrap(), [])
+    fn compile(config: &str) -> Policy {
+        compile_with(config, &[])
+    }
+
+    fn compile_with(config: &str, essential: &[&str]) -> Policy {
+        let host = Host {
+            essential_programs: essential.iter().map(PathBuf::from).collect(),
+            // The test creates its own links.
+            trusted_uid: fs::metadata("/proc/self").unwrap().uid(),
+        };
+        Policy::compile_for(&toml::from_str(config).unwrap(), &host)
     }
 
     fn rule(name: &str, path: &str, action: &str) -> String {
@@ -262,14 +515,41 @@ mod tests {
     }
 
     fn matched<'a>(policy: &'a Policy, path: &str) -> Option<(&'a str, Action)> {
-        policy
-            .find(path.as_bytes())
-            .map(|rule| (rule.name.as_str(), rule.action))
+        policy.find(path.as_bytes()).map(|(_, index)| {
+            let rule = &policy.rules[index];
+            (rule.name.as_str(), rule.action)
+        })
+    }
+
+    fn problems(policy: &Policy) -> usize {
+        let is_problem = |f: &&Finding| matches!(f, Finding::Problem(_));
+        policy.findings.iter().filter(is_problem).count()
+    }
+
+    /// A directory that is removed when dropped.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("linedr-{name}-{}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir.canonicalize().unwrap())
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 
     #[test]
     fn defaults_block_temporary_directories_and_memfd() {
-        let policy = compile("").unwrap();
+        let policy = compile("");
         for path in ["/tmp/x", "/tmp/a/b", "/var/tmp/x", "/dev/shm/x"] {
             assert_eq!(
                 matched(&policy, path),
@@ -284,11 +564,12 @@ mod tests {
         for path in ["/usr/bin/ls", "/tmpfoo/x", "/home/u/tmp/x"] {
             assert_eq!(matched(&policy, path), None, "{path}");
         }
+        assert_eq!(policy.findings, []);
     }
 
     #[test]
     fn longest_prefix_wins() {
-        let policy = compile(&rule("ci", "/tmp/linedr-test-ci/", "allow")).unwrap();
+        let policy = compile(&rule("ci", "/tmp/linedr-test-ci/", "allow"));
         assert_eq!(
             matched(&policy, "/tmp/linedr-test-ci/build"),
             Some(("ci", Action::Allow))
@@ -301,7 +582,7 @@ mod tests {
 
     #[test]
     fn user_rules_override_builtins_for_the_same_path() {
-        let policy = compile(&rule("lenient", "/var/tmp/", "alert")).unwrap();
+        let policy = compile(&rule("lenient", "/var/tmp/", "alert"));
         assert_eq!(
             matched(&policy, "/var/tmp/x"),
             Some(("lenient", Action::Alert))
@@ -314,59 +595,106 @@ mod tests {
 
     #[test]
     fn program_rules_match_exactly() {
-        let policy = compile(&rule("nc", "/opt/linedr-test/nc", "block")).unwrap();
+        let policy = compile(&rule("nc", "/opt/linedr-test/nc", "block"));
         assert!(matched(&policy, "/opt/linedr-test/nc").is_some());
         assert!(matched(&policy, "/opt/linedr-test/ncat").is_none());
     }
 
     #[test]
-    fn symbolic_links_also_cover_their_target() {
-        let dir = std::env::temp_dir().join(format!("linedr-policy-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let dir = dir.canonicalize().unwrap();
-        let (target, link) = (dir.join("target"), dir.join("link"));
-        std::fs::write(&target, "").unwrap();
-        std::os::unix::fs::symlink(&target, &link).unwrap();
+    fn rules_cover_the_target_of_symbolic_links() {
+        let dir = TempDir::new("links");
+        fs::create_dir(dir.path("target")).unwrap();
+        std::os::unix::fs::symlink("target", dir.path("link")).unwrap();
 
-        let policy = compile(&rule("link", link.to_str().unwrap(), "alert"));
-        std::fs::remove_dir_all(&dir).unwrap();
+        // The last part does not exist yet.
+        let policy = compile(&rule("r", &dir.path("link/app/"), "alert"));
         assert_eq!(
-            matched(&policy.unwrap(), target.to_str().unwrap()),
-            Some(("link", Action::Alert))
+            matched(&policy, &dir.path("target/app/x")),
+            Some(("r", Action::Alert))
+        );
+        assert_eq!(problems(&policy), 0);
+    }
+
+    #[test]
+    fn links_of_other_users_are_not_followed() {
+        let dir = TempDir::new("foreign");
+        std::os::unix::fs::symlink("/usr", dir.path("link")).unwrap();
+        let uid = fs::metadata(&dir.0).unwrap().uid();
+        assert!(resolve(&dir.path("link/"), uid).is_ok());
+        assert!(resolve(&dir.path("link/"), uid + 1).is_err());
+    }
+
+    #[test]
+    fn link_loops_end() {
+        let dir = TempDir::new("loop");
+        std::os::unix::fs::symlink("loop", dir.path("loop")).unwrap();
+        assert_eq!(
+            problems(&compile(&rule("r", &dir.path("loop"), "block"))),
+            1
         );
     }
 
     #[test]
-    fn invalid_rules_are_rejected() {
+    fn invalid_rules_are_skipped_and_reported() {
+        let long = format!("/{}", "a".repeat(RULE_PATH_LEN));
         for path in [
             "",
             "tmp/x",
             "/a//b",
             "/a/../b",
             "/a/./b",
-            "/usr",
-            "/etc/passwd/",
+            "/home/*/bin/",
+            "/a ",
+            "/memfd:",
+            &long,
         ] {
-            assert!(compile(&rule("r", path, "block")).is_err(), "{path:?}");
+            let config = rule("bad", path, "block") + &rule("good", "/opt/good", "block");
+            let policy = compile(&config);
+            assert_eq!(problems(&policy), 1, "{path:?}");
+            assert!(matched(&policy, "/opt/good").is_some(), "{path:?}");
+            assert!(matched(&policy, "/tmp/x").is_some(), "{path:?}");
         }
-        let long = format!("/{}", "a".repeat(RULE_PATH_LEN));
-        assert!(compile(&rule("r", &long, "block")).is_err());
-
-        let same_name = rule("r", "/opt/a", "block") + &rule("r", "/opt/b", "block");
-        assert!(compile(&same_name).is_err());
-        let same_path = rule("a", "/opt/a", "block") + &rule("b", "/opt/a", "allow");
-        assert!(compile(&same_path).is_err());
+        for (first, second) in [
+            (("r", "/opt/a"), ("r", "/opt/b")),
+            (("a", "/opt/a"), ("b", "/opt/a")),
+            (("a", "/opt/a"), ("memfd", "/opt/b")),
+        ] {
+            let config = rule(first.0, first.1, "block") + &rule(second.0, second.1, "allow");
+            assert_eq!(problems(&compile(&config)), 1, "{second:?}");
+        }
     }
 
     #[test]
-    fn policies_that_block_essential_programs_are_rejected() {
-        let essential = || [PathBuf::from("/bin/sh")];
-        let compile =
-            |config: String| Policy::compile_with(&toml::from_str(&config).unwrap(), essential());
-        assert!(compile(rule("r", "/", "block")).is_err());
-        assert!(compile(rule("r", "/usr/", "block")).is_err());
-        assert!(compile(rule("r", "/bin/sh", "block")).is_err());
-        assert!(compile(rule("r", "/usr/", "alert")).is_ok());
-        assert!(compile(String::new()).is_ok());
+    fn a_directory_replaced_by_a_file_does_not_disable_the_rule() {
+        let dir = TempDir::new("replaced");
+        fs::write(dir.path("up"), "").unwrap();
+        let policy = compile(&rule("up", &dir.path("up/"), "alert"));
+        assert_eq!(problems(&policy), 1);
+        assert_eq!(
+            matched(&policy, &dir.path("up/x")),
+            Some(("up", Action::Alert))
+        );
+    }
+
+    #[test]
+    fn essential_programs_are_never_blocked() {
+        for path in ["/", "/usr/", "/bin/sh"] {
+            let policy = compile_with(&rule("r", path, "block"), &["/bin/sh"]);
+            let sh = Path::new("/bin/sh").canonicalize().unwrap();
+            assert_eq!(matched(&policy, sh.to_str().unwrap()), None, "{path}");
+            assert!(problems(&policy) > 0, "{path}");
+            assert!(matched(&policy, "/tmp/x").is_some(), "{path}");
+        }
+        assert_eq!(
+            problems(&compile_with(&rule("r", "/usr/", "alert"), &["/bin/sh"])),
+            0
+        );
+    }
+
+    #[test]
+    fn risky_allow_rules_are_noted() {
+        let policy = compile(&rule("ci", "/tmp/linedr-test-missing/", "allow"));
+        assert_eq!(policy.findings.len(), 2, "{:?}", policy.findings);
+        assert_eq!(problems(&policy), 0);
     }
 }

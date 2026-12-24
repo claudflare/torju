@@ -2,16 +2,19 @@
 Description=LinEDR endpoint protection
 Documentation=file:///etc/linedr/config.toml
 After=local-fs.target
+# Never give up on restarting: nothing is blocked while the agent is not running.
+StartLimitIntervalSec=0
 
 [Service]
+# The agent reports that it is ready once blocking is active.
+Type=notify
 ExecStart=/usr/local/sbin/linedr run
-# Nothing is blocked while the agent is not running, so always bring it back.
 Restart=always
 RestartSec=1
 OOMScoreAdjust=-900
 
-# The agent needs root to be trusted by the kernel, but very little else.
-CapabilityBoundingSet=CAP_BPF CAP_PERFMON
+# CAP_DAC_READ_SEARCH lets the agent look up the paths of rules anywhere.
+CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=read-only

@@ -4,14 +4,19 @@ mod agent;
 mod btf;
 mod config;
 mod event;
+mod marks;
+mod output;
 mod policy;
 
-use std::path::PathBuf;
+use std::{io::Write as _, path::PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
 
-use crate::{config::Config, policy::Policy};
+use crate::{
+    config::Config,
+    policy::{Finding, Policy},
+};
 
 #[derive(Parser)]
 #[command(
@@ -37,17 +42,26 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(cli.config.as_deref())?;
-    let policy = Policy::compile(&config)?;
+    let policy = Policy::compile(&config);
     match cli.command {
         Command::Run => agent::run(&config, &policy),
-        Command::Check => {
-            for (path, action, name) in policy.describe() {
-                println!(
-                    "{:<6} {path}  ({name})",
-                    format!("{action:?}").to_lowercase()
-                );
-            }
-            Ok(())
-        }
+        Command::Check => check(&policy),
     }
+}
+
+fn check(policy: &Policy) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    for (path, action, name) in policy.describe() {
+        let action = format!("{action:?}").to_lowercase();
+        writeln!(stdout, "{action:<6} {path}  ({name})")?;
+    }
+    for finding in policy.findings() {
+        eprintln!("{finding}");
+    }
+    let is_problem = |finding: &Finding| matches!(finding, Finding::Problem(_));
+    ensure!(
+        !policy.findings().iter().any(is_problem),
+        "the configuration has problems"
+    );
+    Ok(())
 }

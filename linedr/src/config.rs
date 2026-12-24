@@ -55,8 +55,8 @@ pub struct Builtin {
     pub world_writable_dirs: Mode,
     /// Programs that only exist in memory, created with `memfd_create(2)`.
     pub memfd: Mode,
-    /// Programs whose path cannot be resolved, for example because it is
-    /// longer than `PATH_MAX`.
+    /// Programs whose location cannot be determined, for example because the
+    /// path is longer than `PATH_MAX`.
     pub unresolvable_path: Mode,
     /// Executables that may run programs from memory when started by root.
     /// Container runtimes do this to protect themselves (CVE-2019-5736).
@@ -102,6 +102,7 @@ impl Config {
                 toml::from_str(&text).with_context(|| format!("invalid config {}", file.display()))
             }
             Err(error) if path.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("linedr: {DEFAULT_PATH} does not exist, using the defaults");
                 Ok(Self::default())
             }
             Err(error) => {

@@ -1,17 +1,20 @@
 # LinEDR configuration. Everything here is optional: the values below are the
-# defaults. Check changes with `linedr check`, then restart the service.
+# defaults. Check changes with `sudo linedr check`, then restart the service.
 
 [builtin]
 # Each protection can be "block", "alert" (report only) or "off".
 
-# Programs in /tmp, /var/tmp and /dev/shm.
+# Programs in /tmp, /var/tmp and /dev/shm. This also affects installers, build
+# tools and containers that run programs from their temporary directory. Use
+# "alert" first if you are not sure.
 world-writable-dirs = "block"
 
 # Programs that only exist in memory (memfd_create), a common way to run
 # malware without leaving a file behind.
 memfd = "block"
 
-# Programs whose path the kernel cannot resolve, such as paths over 4096 bytes.
+# Programs whose location cannot be determined: paths over 4096 bytes, more than
+# 128 directory levels, or filesystems that were unmounted while in use.
 unresolvable-path = "block"
 
 # Programs allowed to run others from memory when started by root. Container
@@ -27,7 +30,8 @@ trusted-memfd-callers = [
 
 # Your own rules. A path ending in "/" covers a directory and everything below
 # it; any other path is a single program. When several rules match, the longest
-# path wins. Actions: "block", "alert" or "allow".
+# path wins. Actions: "block", "alert" or "allow". A filesystem that contains
+# the directory of a rule cannot be unmounted while the service runs.
 #
 # [[rule]]
 # name = "no-exec-from-uploads"
@@ -35,6 +39,6 @@ trusted-memfd-callers = [
 # action = "block"
 #
 # [[rule]]
-# name = "ci-builds"
-# path = "/tmp/ci/"
+# name = "upload-converters"
+# path = "/var/www/uploads/bin/"
 # action = "allow"
