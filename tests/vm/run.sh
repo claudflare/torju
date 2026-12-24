@@ -14,11 +14,11 @@ kernel=${KERNEL:-/boot/vmlinuz-$(uname -r)}
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
-guest="bash $PWD/tests/vm/scenarios.sh $PWD/target/release/linedr"
+guest="bash $PWD/tests/vm/scenarios.sh ${CARGO_TARGET_DIR:-$PWD/target}/release/linedr"
 vm=(vng --run "$kernel" --user root --cpus 4 --memory 2G
     --append "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" -- "$guest")
 
-# vng insists on a terminal, which CI and editors do not provide: `script`
+# The time limit includes downloading a kernel. vng insists on a terminal, which CI and editors do not provide: `script`
 # creates one. The exit status is not that of the guest, so look for a marker.
-timeout 120 script -qec "$(printf '%q ' "${vm[@]}")" /dev/null </dev/null 2>&1 | tr -d '\r' | tee "$log"
+timeout 600 script -qec "$(printf '%q ' "${vm[@]}")" /dev/null </dev/null 2>&1 | tr -d '\r' | tee "$log"
 grep -q '^ALL SCENARIOS PASSED' "$log"

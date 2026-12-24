@@ -4,7 +4,9 @@ Each one replaces this process with /usr/bin/true, so the exit status is 0 if
 the execution went through and 1 if it was denied.
 """
 
+import ctypes
 import os
+import subprocess
 import sys
 
 TRUE = "/usr/bin/true"
@@ -42,6 +44,29 @@ def long_path(directory):
         f.write(read_true())
     os.chmod("x", 0o755)
     os.execve("./x", ["x"], {})
+
+
+def detached_mount(directory):
+    """Run a file through a copy of a mount that is not attached anywhere."""
+    open_tree, at_fdcwd, clone, cloexec = 428, -100, 1, os.O_CLOEXEC
+    libc = ctypes.CDLL(None, use_errno=True)
+    fd = libc.syscall(open_tree, at_fdcwd, directory.encode(), clone | cloexec)
+    if fd < 0:
+        sys.exit("open_tree failed")
+    os.execve(f"/proc/self/fd/{fd}/x", ["x"], {})
+
+
+def unmounted(directory):
+    """Run a file from a filesystem that was unmounted while in use."""
+    path = os.path.join(directory, "m")
+    os.makedirs(path, exist_ok=True)
+    subprocess.run(["mount", "-t", "tmpfs", "tmpfs", path], check=True)
+    with open(path + "/x", "wb") as f:
+        f.write(read_true())
+    os.chmod(path + "/x", 0o755)
+    fd = os.open(path + "/x", os.O_RDONLY)
+    subprocess.run(["umount", "-l", path], check=True)
+    os.execve(fd, ["x"], {})
 
 
 try:
