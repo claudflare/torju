@@ -4,7 +4,7 @@ set -euo pipefail
 
 rustup toolchain install stable --profile minimal --component clippy,rustfmt
 rustup default stable
-rustup toolchain install "$EBPF_TOOLCHAIN" --profile minimal --component rust-src
+rustup toolchain install "$EBPF_TOOLCHAIN" --profile minimal --component rust-src,clippy
 
 archive=bpf-linker-x86_64-unknown-linux-musl.tar.zst
 cd "$(mktemp -d)"

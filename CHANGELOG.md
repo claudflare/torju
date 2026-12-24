@@ -9,7 +9,7 @@ project follows [Semantic Versioning](https://semver.org).
 ### Added
 
 - Block programs in `/tmp`, `/var/tmp` and `/dev/shm`, programs that only exist
-  in memory, and programs whose path cannot be resolved.
+  in memory, and programs whose location cannot be determined.
 - Custom rules to block, allow or report programs by path.
 - Events as JSON lines on standard output.
 - `linedr check` to validate a configuration.

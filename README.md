@@ -4,9 +4,9 @@ A light eBPF-based EDR for Linux servers that **blocks by default**, written in
 Rust with [aya](https://aya-rs.dev).
 
 Many attacks on a server end the same way: the attacker exploits a service,
-drops a program somewhere writable, and runs it. LinEDR refuses to run it. The
-decision is made inside the kernel, before the program starts, rather than by
-killing it afterwards.
+drops a program in a temporary directory or in memory, and runs it. LinEDR
+refuses to run it. The decision is made inside the kernel, before the program
+starts, rather than by killing it afterwards.
 
 > [!WARNING]
 > LinEDR is at an early stage. It raises the cost of an attack, but there are
@@ -19,12 +19,16 @@ Without any configuration, LinEDR blocks and reports the execution of:
 
 | Protection | Blocks |
 | --- | --- |
-| `world-writable-dirs` | Programs and scripts in `/tmp`, `/var/tmp` and `/dev/shm` |
-| `memfd` | Programs that only exist in memory, except those started by container runtimes |
-| `unresolvable-path` | Programs whose path the kernel cannot resolve, such as paths over 4096 bytes |
+| `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm` |
+| `memfd` | Programs that only exist in memory, except when started by a container runtime running as root |
+| `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
 
 You can add rules for your own paths, and switch each protection to alert-only
 or off.
+
+Mounting `/tmp` with `noexec` is a good idea too. LinEDR adds coverage for
+programs in memory, exceptions for specific directories, protection of
+directories that are not separate filesystems, and a record of each attempt.
 
 ## Requirements
 
@@ -32,11 +36,13 @@ or off.
   tests have passed on 6.1, 6.12 and 6.18, on x86-64.
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
   `lsm=` kernel parameter and reboot. LinEDR prints the exact value to use.
+  Debian 13 needs no change.
 
 ## Build and install
 
-You need [rustup](https://rustup.rs) and
-[bpf-linker](https://github.com/aya-rs/bpf-linker#installation).
+You need [rustup](https://rustup.rs) with stable Rust 1.98 or newer, and
+[bpf-linker](https://github.com/aya-rs/bpf-linker#installation). In a clone of
+this repository:
 
 ```sh
 rustup toolchain install nightly-2026-12-24 --profile minimal --component rust-src
@@ -53,33 +59,37 @@ To see it work:
 ```console
 $ cp /usr/bin/true /tmp/dropped && /tmp/dropped
 bash: /tmp/dropped: Operation not permitted
-$ journalctl -u linedr -o cat -n 1
-{"time":"2026-12-25T09:30:00.000Z","event":"exec","action":"block","rule":"world-writable-dirs","path":"/tmp/dropped","path_truncated":false,"pid":4242,"comm":"bash","ppid":4200,"parent_comm":"sshd","uid":1000,"gid":1000}
+$ sudo journalctl -u linedr -o cat -n 1
+{"time":"2026-12-25T09:30:00.000Z","event":"exec","action":"block","rule":"world-writable-dirs","path":"/tmp/dropped","path_truncated":false,"pid":4242,"comm":"bash","ppid":4200,"parent_comm":"bash","uid":1000,"gid":1000}
 ```
 
-If something you need is blocked, `sudo systemctl stop linedr` lifts every
+Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
+and container builds that run scripts from their own `/tmp`. To see what would
+be affected on your server, start with `world-writable-dirs = "alert"`. If
+something you need is blocked, `sudo systemctl stop linedr` lifts every
 restriction immediately.
 
 ## Configuration
 
 [`dist/config.toml`](dist/config.toml) documents every option. For example, to
-let a CI runner build in one directory and protect an upload directory:
+protect an upload directory, except for one that holds trusted tools:
 
 ```toml
-[[rule]]
-name = "ci-builds"
-path = "/tmp/ci/"
-action = "allow"
-
 [[rule]]
 name = "no-exec-from-uploads"
 path = "/var/www/uploads/"
 action = "block"
+
+[[rule]]
+name = "upload-converters"
+path = "/var/www/uploads/bin/"
+action = "allow"
 ```
 
-The longest matching path wins. `linedr check` validates the file and prints the
-resulting rules. LinEDR refuses rules that would block essential programs such
-as the shell or the init system. Restart the service to apply changes.
+The longest matching path wins. `sudo linedr check` validates the file and
+prints the resulting rules. LinEDR ignores rules that would block essential
+programs such as the shell or the init system. Restart the service to apply
+changes.
 
 ## Documentation
 
@@ -91,7 +101,7 @@ as the shell or the init system. Restart the service to apply changes.
 ## Roadmap
 
 1. **Program execution**: path rules, memfd *(done)*
-2. **Close the known gaps**: code loaded with `mmap`, bind mounts, interpreters
+2. **Close the known gaps**: the dynamic loader, libraries, interpreters
 3. **Process ancestry**: stop a web server or database from starting a shell
 4. **Sensitive files**: SSH keys, `/etc/shadow`, cron and systemd units
 5. **Outbound connections**: reverse shells and command-and-control traffic
@@ -101,7 +111,9 @@ as the shell or the init system. Restart the service to apply changes.
 [Falco](https://falco.org) and [Tracee](https://github.com/aquasecurity/tracee)
 focus on detection, [Tetragon](https://tetragon.io) on observability and
 enforcement with a Kubernetes focus, and [Kunai](https://github.com/kunai-project/kunai)
-on threat-hunting telemetry. LinEDR aims to be a small tool that protects a
+on threat-hunting telemetry. [Shirudo](https://github.com/shirudo-dev/shirudo)
+deploys shields written for specific vulnerabilities until a patch is installed.
+LinEDR aims to be a small tool that protects a
 single server as soon as it is installed.
 
 ## License

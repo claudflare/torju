@@ -20,7 +20,7 @@ when one is closed.
 | --- | --- | --- |
 | Interpreters given a script | ✓ | `sh /tmp/script`, `python3 -c '...'` |
 | The dynamic loader given a program | ✓ | `/lib64/ld-linux-x86-64.so.2 /tmp/x` |
-| Bind mounts made in a user namespace | ✓ | `unshare -rm sh -c 'mount --bind /tmp /mnt; /mnt/x'` |
+| New filesystems in a user namespace | ✓ | `unshare -rm sh -c 'mount -t tmpfs x /mnt; cp /tmp/x /mnt; /mnt/x'` |
 | Shared libraries in blocked directories | | `LD_PRELOAD=/tmp/x.so ls` |
 | Other writable directories | | `~/x`, `/run/lock/x`; add rules for those that matter to you |
 
@@ -35,3 +35,7 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   rule for `/tmp/` therefore covers the container's own `/tmp`.
 - Rootless container runtimes that run themselves from a memfd are blocked by
   the `memfd` protection, because they do not run as root.
+- A directory created or replaced while the agent runs is recognised by its path
+  at once, but by its identity only after up to two seconds.
+- The agent keeps the directories of rules open, so a filesystem that contains
+  one cannot be unmounted while it runs, except with `umount --lazy`.

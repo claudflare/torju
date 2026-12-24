@@ -21,7 +21,7 @@ we can agree on the approach. Please report vulnerabilities
 Follow the build steps in the [README](README.md#build-and-install). The
 end-to-end tests also need KVM and
 [virtme-ng](https://github.com/arighi/virtme-ng), plus `runc`, `busybox-static`
-and `python3`. On Debian:
+and `python3`. On Debian 13 or newer:
 
 ```sh
 sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3
@@ -32,6 +32,7 @@ sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3
 ```sh
 cargo fmt --all --check
 cargo clippy --all-targets -- -D warnings
+.github/clippy-ebpf.sh
 cargo test
 tests/vm/run.sh              # KERNEL=v6.1 tests another kernel version
 ```

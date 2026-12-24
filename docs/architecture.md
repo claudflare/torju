@@ -4,7 +4,7 @@
               userspace                    │               kernel
                                            │
  config.toml ─► policy ─► rule table ──────┼─► RULES (LPM trie)
-                                           │        │
+                 └► open directories ──────┼─► DIRECTORIES (hash map)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EPERM
@@ -41,6 +41,26 @@ access whatever the number of rules, and "the longest path wins" gives simple
 semantics for exceptions. Directory rules end with `/`. Program rules include
 the terminating NUL byte, which makes them exact matches.
 
+### Check the real directories too
+
+A path is relative to the root directory and mounts of the calling process, and
+any user can change those in a user namespace. After `unshare -r chroot /tmp`,
+the kernel calls `/tmp/x` just `/x`. So the program also walks up the directories
+that really contain the file, looking for one that has a rule. The strictest of
+the two results applies: a misleading path can neither avoid a block rule nor
+benefit from an allow rule. The path is still needed for containers, whose
+`/tmp` is a different directory.
+
+Directories are recognised by the address of their inode in the kernel. Device
+and inode numbers would not work, because on overlayfs and btrfs those returned
+by `stat` are not the ones used internally. The agent learns the address through
+a second program, `file_fcntl`, attached only for that purpose. It then keeps the
+directory open, so that the kernel cannot reuse the address. Every two seconds,
+it checks whether the directory was replaced.
+
+BPF inode storage would be a more natural fit, but recent kernels do not let a
+program use it on inodes reached by walking up directories.
+
 ### One path buffer per thread
 
 A path does not fit on the 512-byte BPF stack. The usual answer is a per-CPU
@@ -57,21 +77,24 @@ them in the running kernel's BTF and stores them in read-only globals. The
 verifier treats these as constants, so it still checks the type of every
 access.
 
-### Trusted callers are marked by inode
+### Trusted memfd callers
 
-`runc` protects itself from CVE-2019-5736 by running a copy of itself from a
-memfd, which the `memfd` protection would block. The exemption applies when the
-caller is root in the initial user namespace *and* runs a trusted executable:
+Some versions of `runc` protect themselves from CVE-2019-5736 by running a copy
+of themselves from a memfd, which the `memfd` protection would block. The
+exemption applies when the caller is root in the initial user namespace *and*
+runs a trusted executable, recognised by inode address like directories are.
+Root is required because any user can start a trusted executable and influence
+it, for example with `LD_PRELOAD`.
 
-- A path could be spoofed from a mount namespace, or with `chroot`.
-- Device and inode numbers from `stat` do not match the kernel's on overlayfs
-  and btrfs.
+### Fail closed in the kernel, keep going in the agent
 
-So the agent marks the inode itself, through a BPF inode storage map. It checks
-every two seconds whether a package upgrade has replaced the file.
+If the location of a program cannot be determined, the `unresolvable-path`
+protection applies, which blocks by default. This covers paths and directory
+trees that are too long to check, and filesystems that were unmounted while in
+use, whose files have no real path any more.
 
-### Fail closed
-
-If the path cannot be resolved or no buffer is available, the `unresolvable-path`
-protection applies, which blocks by default. Otherwise, an attacker could avoid
-the check by using a path longer than the buffer.
+The agent does the opposite: a rule it cannot use is reported and skipped, and
+the others still apply. What a path refers to can change at any time, so
+otherwise replacing one directory could disable all protection at the next start.
+A separate thread writes the output, so that a stalled log reader cannot block
+the agent.
