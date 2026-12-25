@@ -1,7 +1,7 @@
 //! Decodes kernel events and formats them as JSON lines.
 
-use linedr_common::{ACTION_BLOCK, ExecEvent};
 use serde::Serialize;
+use torju_common::{ACTION_BLOCK, ExecEvent};
 
 use crate::policy::Policy;
 
@@ -68,7 +68,7 @@ fn lossy(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use linedr_common::{COMM_LEN, EVENT_PATH_LEN, RULE_UNRESOLVABLE_PATH};
+    use torju_common::{COMM_LEN, EVENT_PATH_LEN, RULE_UNRESOLVABLE_PATH};
 
     use super::*;
     use crate::config::Config;

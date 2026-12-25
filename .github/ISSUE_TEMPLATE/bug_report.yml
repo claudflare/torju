@@ -22,7 +22,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: Output of `linedr --version; uname -a; cat /sys/kernel/security/lsm`
+      description: Output of `torju --version; uname -a; cat /sys/kernel/security/lsm`
       render: text
     validations:
       required: true

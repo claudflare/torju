@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, bail, ensure};
-use linedr_common::{
+use torju_common::{
     ACTION_ALERT, ACTION_ALLOW, ACTION_BLOCK, FLAG_EXEMPT_TRUSTED_CALLERS, RULE_PATH_LEN,
     RULE_UNRESOLVABLE_PATH, RuleValue,
 };
@@ -57,12 +57,12 @@ const ESSENTIAL_PROGRAMS: &[&str] = &[
 
 /// Something in the configuration that needs attention.
 ///
-/// `linedr run` reports these but still starts. What a rule's path refers to
+/// `torju run` reports these but still starts. What a rule's path refers to
 /// can change at any time, possibly because of an attacker, and one unusable
 /// rule must not disable all the others.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Finding {
-    /// A rule does not do what it says. `linedr check` fails.
+    /// A rule does not do what it says. `torju check` fails.
     Problem(String),
     /// A rule works, but may be a mistake.
     Note(String),
@@ -537,7 +537,7 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("linedr-{name}-{}", std::process::id()));
+            let dir = std::env::temp_dir().join(format!("torju-{name}-{}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             Self(dir.canonicalize().unwrap())
         }
@@ -575,13 +575,13 @@ mod tests {
 
     #[test]
     fn longest_prefix_wins() {
-        let policy = compile(&rule("ci", "/tmp/linedr-test-ci/", "allow"));
+        let policy = compile(&rule("ci", "/tmp/torju-test-ci/", "allow"));
         assert_eq!(
-            matched(&policy, "/tmp/linedr-test-ci/build"),
+            matched(&policy, "/tmp/torju-test-ci/build"),
             Some(("ci", Action::Allow))
         );
         assert_eq!(
-            matched(&policy, "/tmp/linedr-test-cix"),
+            matched(&policy, "/tmp/torju-test-cix"),
             Some(("world-writable-dirs", Action::Block))
         );
     }
@@ -601,9 +601,9 @@ mod tests {
 
     #[test]
     fn program_rules_match_exactly() {
-        let policy = compile(&rule("nc", "/opt/linedr-test/nc", "block"));
-        assert!(matched(&policy, "/opt/linedr-test/nc").is_some());
-        assert!(matched(&policy, "/opt/linedr-test/ncat").is_none());
+        let policy = compile(&rule("nc", "/opt/torju-test/nc", "block"));
+        assert!(matched(&policy, "/opt/torju-test/nc").is_some());
+        assert!(matched(&policy, "/opt/torju-test/ncat").is_none());
     }
 
     #[test]
@@ -699,7 +699,7 @@ mod tests {
 
     #[test]
     fn risky_allow_rules_are_noted() {
-        let policy = compile(&rule("ci", "/tmp/linedr-test-missing/", "allow"));
+        let policy = compile(&rule("ci", "/tmp/torju-test-missing/", "allow"));
         assert_eq!(policy.findings.len(), 2, "{:?}", policy.findings);
         assert_eq!(problems(&policy), 0);
     }

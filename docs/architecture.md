@@ -4,7 +4,7 @@
               userspace                    │               kernel
                                            │
  config.toml ─► policy ─► rule table ──────┼─► RULES (LPM trie)
-                 └► open files ───────────┼─► MARKED (hash map)
+                 └► open files ────────────┼─► MARKED (hash map)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EPERM
@@ -14,9 +14,9 @@
 
 | Crate | Role |
 | --- | --- |
-| `linedr-ebpf` | The eBPF program. Decides whether a program may run. |
-| `linedr` | The agent. Compiles the policy, loads the program, prints events. |
-| `linedr-common` | Data layouts shared by the two. |
+| `torju-ebpf` | The eBPF program. Decides whether a program may run. |
+| `torju` | The agent. Compiles the policy, loads the program, prints events. |
+| `torju-common` | Data layouts shared by the two. |
 
 The kernel side decides alone. If the agent is slow or its output is stuck,
 events may be lost, and this is reported, but blocking continues. If the agent
@@ -69,7 +69,7 @@ A path does not fit on the 512-byte BPF stack. The usual answer is a per-CPU
 buffer, but LSM programs can be preempted and have no recursion protection.
 Another execution on the same CPU could then replace the path after it was
 resolved and before it was checked, which would be a way around the block.
-LinEDR uses a hash map keyed by thread instead.
+Torju uses a hash map keyed by thread instead.
 
 ### Field offsets from BTF
 

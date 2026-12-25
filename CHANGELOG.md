@@ -12,5 +12,5 @@ project follows [Semantic Versioning](https://semver.org).
   in memory, and programs whose location cannot be determined.
 - Custom rules to block, allow or report programs by path.
 - Events as JSON lines on standard output.
-- `linedr check` to validate a configuration.
+- `torju check` to validate a configuration.
 - A hardened systemd service.

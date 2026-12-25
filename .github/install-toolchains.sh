@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Installs what CI needs to build LinEDR. The versions come from ci.yml.
+# Installs what CI needs to build Torju. The versions come from ci.yml.
 set -euo pipefail
 
 rustup toolchain install stable --profile minimal --component clippy,rustfmt

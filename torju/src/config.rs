@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_PATH: &str = "/etc/linedr/config.toml";
+pub const DEFAULT_PATH: &str = "/etc/torju/config.toml";
 
 /// What to do when a rule matches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -103,7 +103,7 @@ impl Config {
                 toml::from_str(&text).with_context(|| format!("invalid config {}", file.display()))
             }
             Err(error) if path.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("linedr: {DEFAULT_PATH} does not exist, using the defaults");
+                eprintln!("torju: {DEFAULT_PATH} does not exist, using the defaults");
                 Ok(Self::default())
             }
             Err(error) => {

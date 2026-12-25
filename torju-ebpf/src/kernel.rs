@@ -11,7 +11,7 @@ use aya_ebpf::{
     bindings::path,
     helpers::{bpf_d_path, bpf_get_current_task, bpf_probe_read_kernel},
 };
-use linedr_common::{COMM_LEN, InodeAddress, MAX_DIRECTORY_DEPTH, PATH_CAPACITY};
+use torju_common::{COMM_LEN, InodeAddress, MAX_DIRECTORY_DEPTH, PATH_CAPACITY};
 
 macro_rules! offsets {
     ($($name:ident),* $(,)?) => {

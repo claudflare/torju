@@ -1,21 +1,22 @@
-# LinEDR
+# Torju
 
 A light eBPF-based EDR for Linux servers that **blocks by default**, written in
-Rust with [aya](https://aya-rs.dev).
+Rust with [aya](https://aya-rs.dev). *Torju* is Finnish for "repel!" and is
+pronounced "TOR-yoo".
 
 Many attacks on a server end the same way: the attacker exploits a service,
-drops a program in a temporary directory or in memory, and runs it. LinEDR
+drops a program in a temporary directory or in memory, and runs it. Torju
 refuses to run it. The decision is made inside the kernel, before the program
 starts, rather than by killing it afterwards.
 
 > [!WARNING]
-> LinEDR is at an early stage. It raises the cost of an attack, but there are
+> Torju is at an early stage. It raises the cost of an attack, but there are
 > [known ways around it](docs/threat-model.md). Do not rely on it as your only
 > protection, and try it on a test machine first.
 
 ## What it does today
 
-Without any configuration, LinEDR blocks and reports the execution of:
+Without any configuration, Torju blocks and reports the execution of:
 
 | Protection | Blocks |
 | --- | --- |
@@ -26,7 +27,7 @@ Without any configuration, LinEDR blocks and reports the execution of:
 You can add rules for your own paths, and switch each protection to alert-only
 or off.
 
-Mounting `/tmp` with `noexec` is a good idea too. LinEDR adds coverage for
+Mounting `/tmp` with `noexec` is a good idea too. Torju adds coverage for
 programs in memory, exceptions for specific directories, protection of
 directories that are not separate filesystems, and a record of each attempt.
 
@@ -35,7 +36,7 @@ directories that are not separate filesystems, and a record of each attempt.
 - Linux with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The end-to-end
   tests have passed on 6.1, 6.12 and 6.18, on x86-64.
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
-  `lsm=` kernel parameter and reboot. LinEDR prints the exact value to use.
+  `lsm=` kernel parameter and reboot. Torju prints the exact value to use.
   Debian 13 needs no change.
 
 ## Build and install
@@ -48,10 +49,10 @@ this repository:
 rustup toolchain install nightly-2026-12-24 --profile minimal --component rust-src
 cargo build --release
 
-sudo install -m 755 target/release/linedr /usr/local/sbin/linedr
-sudo install -D -m 644 dist/config.toml /etc/linedr/config.toml
-sudo install -m 644 dist/linedr.service /etc/systemd/system/linedr.service
-sudo systemctl enable --now linedr
+sudo install -m 755 target/release/torju /usr/local/sbin/torju
+sudo install -D -m 644 dist/config.toml /etc/torju/config.toml
+sudo install -m 644 dist/torju.service /etc/systemd/system/torju.service
+sudo systemctl enable --now torju
 ```
 
 To see it work:
@@ -59,7 +60,7 @@ To see it work:
 ```console
 $ cp /usr/bin/true /tmp/dropped && /tmp/dropped
 bash: /tmp/dropped: Operation not permitted
-$ sudo journalctl -u linedr -o cat -n 1
+$ sudo journalctl -u torju -o cat -n 1
 {"time":"2026-12-25T09:30:00.000Z","event":"exec","action":"block","rule":"world-writable-dirs","path":"/tmp/dropped","path_truncated":false,"pid":4242,"comm":"bash","ppid":4200,"parent_comm":"bash","uid":1000,"gid":1000}
 ```
 
@@ -67,7 +68,7 @@ Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
 container builds that run scripts from their own `/tmp`, and containers whose
 volumes are stored in the host's `/tmp`. To see what would
 be affected on your server, start with `world-writable-dirs = "alert"`. If
-something you need is blocked, `sudo systemctl stop linedr` lifts every
+something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
 
 ## Configuration
@@ -87,8 +88,8 @@ path = "/var/www/uploads/bin/"
 action = "allow"
 ```
 
-The longest matching path wins. `sudo linedr check` validates the file and
-prints the resulting rules. LinEDR ignores rules that would block essential
+The longest matching path wins. `sudo torju check` validates the file and
+prints the resulting rules. Torju ignores rules that would block essential
 programs such as the shell or the init system. Restart the service to apply
 changes.
 
@@ -114,13 +115,13 @@ focus on detection, [Tetragon](https://tetragon.io) on observability and
 enforcement with a Kubernetes focus, and [Kunai](https://github.com/kunai-project/kunai)
 on threat-hunting telemetry. [Shirudo](https://github.com/shirudo-dev/shirudo)
 deploys shields written for specific vulnerabilities until a patch is installed.
-LinEDR aims to be a small tool that protects a
+Torju aims to be a small tool that protects a
 single server as soon as it is installed.
 
 ## License
 
 The userspace agent and shared code are licensed under [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE), at your option. The eBPF programs in
-`linedr-ebpf` are licensed under [MIT](LICENSE-MIT) or [GPL-2.0](LICENSE-GPL2),
+`torju-ebpf` are licensed under [MIT](LICENSE-MIT) or [GPL-2.0](LICENSE-GPL2),
 because the kernel only gives GPL-compatible programs access to the features
 they need.

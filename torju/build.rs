@@ -7,13 +7,13 @@ const EBPF_TOOLCHAIN: &str = "nightly-2026-12-24";
 
 fn main() -> anyhow::Result<()> {
     // aya-build only tracks the eBPF crate itself, not what it depends on.
-    for path in ["../linedr-common", "../Cargo.toml", "../Cargo.lock"] {
+    for path in ["../torju-common", "../Cargo.toml", "../Cargo.lock"] {
         println!("cargo::rerun-if-changed={path}");
     }
     aya_build::build_ebpf(
         [Package {
-            name: "linedr-ebpf",
-            root_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../linedr-ebpf"),
+            name: "torju-ebpf",
+            root_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../torju-ebpf"),
             ..Default::default()
         }],
         Toolchain::Custom(EBPF_TOOLCHAIN),

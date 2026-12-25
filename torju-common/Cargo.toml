@@ -1,6 +1,6 @@
 [package]
-name = "linedr-common"
-description = "Types shared between the LinEDR eBPF programs and the userspace agent"
+name = "torju-common"
+description = "Types shared between the Torju eBPF programs and the userspace agent"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

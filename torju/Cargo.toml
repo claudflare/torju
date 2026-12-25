@@ -1,5 +1,5 @@
 [package]
-name = "linedr"
+name = "torju"
 description = "A light eBPF-based EDR for Linux that blocks by default"
 version.workspace = true
 edition.workspace = true
@@ -13,7 +13,7 @@ aya.workspace = true
 clap.workspace = true
 jiff.workspace = true
 libc.workspace = true
-linedr-common = { workspace = true, features = ["user"] }
+torju-common = { workspace = true, features = ["user"] }
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

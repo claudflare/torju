@@ -1,5 +1,5 @@
-# LinEDR configuration. Everything here is optional: the values below are the
-# defaults. Check changes with `sudo linedr check`, then restart the service.
+# Torju configuration. Everything here is optional: the values below are the
+# defaults. Check changes with `sudo torju check`, then restart the service.
 
 [builtin]
 # Each protection can be "block", "alert" (report only) or "off".

@@ -1,4 +1,4 @@
-//! LinEDR: a light eBPF-based EDR for Linux that blocks by default.
+//! Torju: a light eBPF-based EDR for Linux that blocks by default.
 
 mod agent;
 mod btf;
@@ -24,7 +24,7 @@ use crate::{
     about = "A light eBPF-based EDR for Linux that blocks by default"
 )]
 struct Cli {
-    /// Configuration file [default: /etc/linedr/config.toml, if it exists]
+    /// Configuration file [default: /etc/torju/config.toml, if it exists]
     #[arg(short, long, global = true, value_name = "FILE")]
     config: Option<PathBuf>,
     #[command(subcommand)]

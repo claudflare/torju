@@ -1,4 +1,4 @@
-# Contributing to LinEDR
+# Contributing to Torju
 
 Thank you for your interest! Bug reports, bypasses and ideas are as welcome as
 code. For anything larger than a small fix, please open an issue first so that

@@ -357,39 +357,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
-name = "linedr"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aya",
- "aya-build",
- "clap",
- "jiff",
- "libc",
- "linedr-common",
- "rustix",
- "serde",
- "serde_json",
- "signal-hook",
- "toml",
-]
-
-[[package]]
-name = "linedr-common"
-version = "0.1.0"
-dependencies = [
- "aya",
-]
-
-[[package]]
-name = "linedr-ebpf"
-version = "0.1.0"
-dependencies = [
- "aya-ebpf",
- "linedr-common",
-]
-
-[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -666,6 +633,39 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "torju"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aya",
+ "aya-build",
+ "clap",
+ "jiff",
+ "libc",
+ "rustix",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "toml",
+ "torju-common",
+]
+
+[[package]]
+name = "torju-common"
+version = "0.1.0"
+dependencies = [
+ "aya",
+]
+
+[[package]]
+name = "torju-ebpf"
+version = "0.1.0"
+dependencies = [
+ "aya-ebpf",
+ "torju-common",
+]
 
 [[package]]
 name = "unicode-ident"

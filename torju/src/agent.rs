@@ -17,9 +17,9 @@ use aya::{
     maps::{LpmTrie, MapData, PerCpuArray, RingBuf, lpm_trie::Key},
     programs::Lsm,
 };
-use linedr_common::{RULE_PATH_LEN, RuleValue};
 use rustix::event::{PollFd, PollFlags, poll};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use torju_common::{RULE_PATH_LEN, RuleValue};
 
 use crate::{btf, config::Config, event, marks::AllMarks, output::Output, policy::Policy};
 
@@ -137,9 +137,9 @@ fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
     let mut ebpf = loader
         .load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
-            "/linedr-ebpf"
+            "/torju-ebpf"
         )))
-        .context("cannot create the eBPF maps, is linedr root and the BPF LSM active?")?;
+        .context("cannot create the eBPF maps, is torju root and the BPF LSM active?")?;
 
     let mut rules: LpmTrie<_, [u8; RULE_PATH_LEN], RuleValue> =
         LpmTrie::try_from(ebpf.map_mut("RULES").context("no RULES map")?)?;

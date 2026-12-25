@@ -1,4 +1,4 @@
-//! LinEDR kernel side: decides whether a program may be executed.
+//! Torju kernel side: decides whether a program may be executed.
 #![no_std]
 #![no_main]
 
@@ -14,7 +14,7 @@ use aya_ebpf::{
     maps::{Array, HashMap, LpmTrie, PerCpuArray, RingBuf, lpm_trie::Key},
     programs::LsmContext,
 };
-use linedr_common::{
+use torju_common::{
     ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, COMM_LEN, ExecEvent, FLAG_EXEMPT_TRUSTED_CALLERS,
     InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_UNRESOLVABLE_PATH, RuleValue,
 };

@@ -14,7 +14,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # Keep in sync with linedr/build.rs.
+  # Keep in sync with torju/build.rs.
   EBPF_TOOLCHAIN: nightly-2026-12-24
   BPF_LINKER_VERSION: v0.13.0
   BPF_LINKER_SHA256: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410

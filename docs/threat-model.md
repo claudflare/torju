@@ -1,14 +1,14 @@
 # Threat model
 
-LinEDR protects a server against an attacker who has gained code execution in a
+Torju protects a server against an attacker who has gained code execution in a
 service, or a login as an unprivileged user, and who tries to run their own
 programs.
 
 ## Out of scope
 
-- **An attacker with root privileges.** They can stop the agent. LinEDR aims to
+- **An attacker with root privileges.** They can stop the agent. Torju aims to
   act before that point.
-- **Kernel exploits.** An attacker who controls the kernel controls LinEDR.
+- **Kernel exploits.** An attacker who controls the kernel controls Torju.
 - **Code that runs inside the exploited process**, without executing a program.
 
 ## Known gaps

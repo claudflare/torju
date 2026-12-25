@@ -1,6 +1,6 @@
 [package]
-name = "linedr-ebpf"
-description = "LinEDR eBPF programs"
+name = "torju-ebpf"
+description = "Torju eBPF programs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,13 +10,13 @@ publish = false
 
 [dependencies]
 aya-ebpf.workspace = true
-linedr-common.workspace = true
+torju-common.workspace = true
 
 [lints]
 workspace = true
 
 [[bin]]
-name = "linedr-ebpf"
+name = "torju-ebpf"
 path = "src/main.rs"
 test = false
 bench = false

@@ -1,6 +1,6 @@
 [Unit]
-Description=LinEDR endpoint protection
-Documentation=file:///etc/linedr/config.toml
+Description=Torju endpoint protection
+Documentation=file:///etc/torju/config.toml
 After=local-fs.target
 # Never give up on restarting: nothing is blocked while the agent is not running.
 StartLimitIntervalSec=0
@@ -8,7 +8,7 @@ StartLimitIntervalSec=0
 [Service]
 # The agent reports that it is ready once blocking is active.
 Type=notify
-ExecStart=/usr/local/sbin/linedr run
+ExecStart=/usr/local/sbin/torju run
 Restart=always
 RestartSec=1
 OOMScoreAdjust=-900

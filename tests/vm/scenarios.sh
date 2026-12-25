@@ -8,8 +8,8 @@ set -uo pipefail
 }
 
 here=$(dirname "$(readlink -f "$0")")
-linedr=$1
-work=/run/linedr-test
+torju=$1
+work=/run/torju-test
 failures=0
 agent=
 
@@ -37,7 +37,7 @@ payload() { python3 $work/payload.py "$@"; }
 
 start() {
     : >$work/events
-    "$linedr" "$@" run >$work/events 2>$work/log &
+    "$torju" "$@" run >$work/events 2>$work/log &
     agent=$!
     for _ in $(seq 50); do grep -q 'protection active' $work/log && return; sleep 0.1; done
     echo "the agent did not start:"; cat $work/log
@@ -49,11 +49,11 @@ for dir in /tmp /var/tmp /dev/shm /opt /mnt; do cp /usr/bin/true $dir/x; done
 printf '#!/bin/sh\nexit 0\n' >/tmp/script; chmod +x /tmp/script
 ln -s /tmp/x /opt/link
 
-bundle=/run/linedr-bundle
+bundle=/run/torju-bundle
 mkdir -p $bundle/rootfs/bin
 cp /bin/busybox $bundle/rootfs/bin/
 (cd $bundle && runc spec && sed -i 's/"terminal": true/"terminal": false/; s/"sh"/"\/bin\/busybox", "true"/' config.json)
-container() { runc run --no-pivot --bundle $bundle linedr-test; }
+container() { runc run --no-pivot --bundle $bundle torju-test; }
 
 # Without these, a "denied" check below could pass for an unrelated reason.
 mkdir -p /tmp/ci /tmp/fake/tmp/ci
@@ -146,16 +146,16 @@ echo "== custom policy"
 mkdir -p /opt/uploads /mnt/volume
 cp /usr/bin/true /opt/uploads/x
 mount --bind /opt/uploads /mnt/volume
-ln -s /run/linedr-late /run/linedr-link
+ln -s /run/torju-late /run/torju-link
 # A copy that belongs to root, as container runtimes do.
 cp "$(readlink -f /usr/bin/python3)" /opt/trusted
 cp /usr/bin/true /tmp/ci/x
 cp /usr/bin/true /opt/xy
 cp /usr/bin/true /tmp/tool
 cp /bin/busybox /opt/busybox
-mkdir -p /run/linedr-rel1 /run/linedr-rel2
-cp /usr/bin/true /run/linedr-rel2/x
-ln -s linedr-rel1 /run/linedr-current
+mkdir -p /run/torju-rel1 /run/torju-rel2
+cp /usr/bin/true /run/torju-rel2/x
+ln -s torju-rel1 /run/torju-current
 cat >$work/config.toml <<'EOF'
 [builtin]
 trusted-runtimes = ["/opt/trusted"]
@@ -173,7 +173,7 @@ path = "/opt/busybox"
 action = "block"
 [[rule]]
 name = "release"
-path = "/run/linedr-current/"
+path = "/run/torju-current/"
 action = "block"
 [[rule]]
 name = "exact"
@@ -185,7 +185,7 @@ path = "/opt/uploads/"
 action = "block"
 [[rule]]
 name = "late"
-path = "/run/linedr-link/"
+path = "/run/torju-link/"
 action = "block"
 [[rule]]
 name = "reckless"
@@ -211,10 +211,10 @@ allowed "memfd from a trusted caller" /opt/trusted $work/payload.py memfd x
 denied "memfd from a trusted caller run by a user" as_user /opt/trusted $work/payload.py memfd x
 allowed "unmounted filesystem from a trusted caller" /opt/trusted $work/payload.py unmounted /mnt
 denied "unmounted filesystem from an untrusted caller" payload unmounted /mnt
-ln -sfn linedr-rel2 /run/linedr-current; sleep 3
-denied "link of a rule that was changed" /run/linedr-current/x
-mkdir -p /run/linedr-late && cp /usr/bin/true /run/linedr-late/x
-denied "directory created after the start, through a link" /run/linedr-link/x
+ln -sfn torju-rel2 /run/torju-current; sleep 3
+denied "link of a rule that was changed" /run/torju-current/x
+mkdir -p /run/torju-late && cp /usr/bin/true /run/torju-late/x
+denied "directory created after the start, through a link" /run/torju-link/x
 grep -q 'could make this machine unusable' $work/log && pass "blocking /usr is refused" || fail "blocking /usr is refused"
 logged "alert event" '"action":"alert","rule":"watch","path":"/var/tmp/x"'
 kill -HUP $agent; sleep 0.2
@@ -231,7 +231,7 @@ stop
 echo "== nobody reads the events"
 mkfifo $work/fifo
 sleep 60 <>$work/fifo & reader=$!
-"$linedr" --config /dev/null run >$work/fifo 2>$work/log & agent=$!
+"$torju" --config /dev/null run >$work/fifo 2>$work/log & agent=$!
 for _ in $(seq 50); do grep -q 'protection active' $work/log && break; sleep 0.1; done
 python3 -c "
 import subprocess, os
@@ -252,16 +252,16 @@ echo "== service"
 # A second systemd in its own PID namespace, since the VM does not boot one.
 mount -t tmpfs tmpfs /etc/systemd/system
 mount -t tmpfs tmpfs /usr/local/sbin
-install -m 755 "$linedr" /usr/local/sbin/linedr
-cp "$here/../../dist/linedr.service" /etc/systemd/system/
-mkdir /etc/systemd/system/linedr.service.d
-printf '[Service]\nStandardError=append:%s\n' $work/service.log >/etc/systemd/system/linedr.service.d/log.conf
+install -m 755 "$torju" /usr/local/sbin/torju
+cp "$here/../../dist/torju.service" /etc/systemd/system/
+mkdir /etc/systemd/system/torju.service.d
+printf '[Service]\nStandardError=append:%s\n' $work/service.log >/etc/systemd/system/torju.service.d/log.conf
 unshare -pf --mount-proc env container=test /usr/lib/systemd/systemd --system --unit=basic.target >$work/systemd.log 2>&1 &
 in_systemd() { nsenter -t "$(pgrep -f 'systemd --system --unit=basic' | tail -1)" -m -p -- "$@"; }
 for _ in $(seq 60); do in_systemd systemctl list-units >/dev/null 2>&1 && break; sleep 1; done
-allowed "the service starts" in_systemd timeout 90 systemctl start linedr
+allowed "the service starts" in_systemd timeout 90 systemctl start torju
 grep -qs 'protection active' $work/service.log || {
-    in_systemd systemctl status linedr --no-pager
+    in_systemd systemctl status torju --no-pager
     tail -n 20 $work/systemd.log $work/service.log
 }
 denied "the service blocks /tmp" /tmp/x

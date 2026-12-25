@@ -14,7 +14,7 @@ kernel=${KERNEL:-/boot/vmlinuz-$(uname -r)}
 log=$(mktemp)
 trap 'rm -f "$log"' EXIT
 
-guest="bash $PWD/tests/vm/scenarios.sh ${CARGO_TARGET_DIR:-$PWD/target}/release/linedr"
+guest="bash $PWD/tests/vm/scenarios.sh ${CARGO_TARGET_DIR:-$PWD/target}/release/torju"
 vm=(vng --run "$kernel" --user root --cpus 4 --memory 2G
     --append "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" -- "$guest")
 

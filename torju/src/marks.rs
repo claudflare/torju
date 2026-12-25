@@ -13,11 +13,11 @@ use aya::{
     maps::{self, Array, MapData},
     programs::{Lsm, lsm::LsmLinkId},
 };
-use linedr_common::{ACTION_BLOCK, InodeAddress, RuleValue};
 use rustix::{
     fs::{FileType, Mode, OFlags, Stat, fstat, open, openat},
     io::Errno,
 };
+use torju_common::{ACTION_BLOCK, InodeAddress, RuleValue};
 
 use crate::{
     config::Config,
