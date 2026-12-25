@@ -11,6 +11,8 @@ Type=notify
 ExecStart=/usr/local/sbin/torju run
 Restart=always
 RestartSec=1
+# The BPF LSM is off, and only a reboot can change that.
+RestartPreventExitStatus=78
 OOMScoreAdjust=-900
 
 # CAP_DAC_READ_SEARCH lets the agent look up the paths of rules anywhere.

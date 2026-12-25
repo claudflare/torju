@@ -1,7 +1,16 @@
 #!/bin/sh
 set -e
-# Tells postinst that this is not an upgrade. Its own arguments look the same when
-# the package was removed before and its configuration was kept.
-if [ "$1" = install ]; then
-    touch /run/torju-new-install
+# Only an update is of interest: after a removal, the service is off anyway.
+rm -f /run/torju-stopped
+[ "$1" = upgrade ] && [ -d /run/systemd/system ] || exit 0
+
+if systemctl --quiet is-enabled torju.service; then
+    # Stopped by an administrator. The next boot starts it, and clears this file.
+    if [ "$(systemctl is-active torju.service)" = inactive ]; then
+        touch /run/torju-stopped
+    fi
+elif dpkg --compare-versions "$2" lt 0.1.1~ && grep -qsw bpf /sys/kernel/security/lsm; then
+    # 0.1.0 left no record that the service was disabled on purpose. Without the
+    # BPF LSM, it was 0.1.0 itself that did not enable it.
+    deb-systemd-helper update-state torju.service
 fi

@@ -1,5 +1,11 @@
 #!/bin/sh
 set -e
+if [ "$1" = remove ]; then
+    rm -f /run/torju-stopped
+fi
+if [ "$1" = purge ]; then
+    deb-systemd-helper purge torju.service >/dev/null || true
+fi
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi

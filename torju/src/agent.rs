@@ -191,21 +191,54 @@ impl Lists {
 }
 
 fn check_bpf_lsm_is_active(output: &mut Output) -> Result<()> {
-    let Ok(active) = std::fs::read_to_string(ACTIVE_LSMS) else {
+    let active = std::fs::read_to_string(ACTIVE_LSMS).unwrap_or_default();
+    let active = active.trim();
+    if active.is_empty() {
         output.log(format_args!(
             "cannot read {ACTIVE_LSMS}, assuming that the BPF LSM is active"
         ));
         return Ok(());
-    };
-    let active = active.trim();
+    }
     if !active.split(',').any(|lsm| lsm == "bpf") {
-        bail!(
-            "the BPF LSM is not active, so nothing could be blocked.\n\
-             Add this to the kernel command line and reboot: lsm={active},bpf"
-        );
+        return Err(LsmInactive::new(active).into());
     }
     Ok(())
 }
+
+/// The kernel does not use the BPF LSM. Only a reboot can change that.
+#[derive(Debug)]
+pub struct LsmInactive {
+    /// The value for the kernel parameter `lsm`.
+    wanted: String,
+}
+
+impl LsmInactive {
+    fn new(active: &str) -> Self {
+        let mut wanted: Vec<_> = active.split(',').collect();
+        // Older kernels do not list this one even if it is on. Leaving it out would
+        // turn it off, and a kernel with an IMA policy would then refuse to boot.
+        if !wanted.contains(&"integrity") {
+            wanted.push("integrity");
+        }
+        wanted.push("bpf");
+        Self {
+            wanted: wanted.join(","),
+        }
+    }
+}
+
+impl std::fmt::Display for LsmInactive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the BPF LSM is not active, so nothing could be blocked.\n\
+             Add this to the kernel command line and reboot: lsm={}",
+            self.wanted
+        )
+    }
+}
+
+impl std::error::Error for LsmInactive {}
 
 fn random() -> std::io::Result<u64> {
     let mut bytes = [0; 8];
@@ -290,5 +323,17 @@ fn forward_events(events: &mut RingBuf<MapData>, policy: &Policy, output: &mut O
                 output.log(format_args!("ignored a malformed event"));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wanted_lsms_keep_integrity() {
+        let wanted = |active| LsmInactive::new(active).wanted;
+        assert_eq!(wanted("lockdown,yama"), "lockdown,yama,integrity,bpf");
+        assert_eq!(wanted("integrity,yama"), "integrity,yama,bpf");
     }
 }

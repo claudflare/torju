@@ -53,9 +53,10 @@ sed 's#/usr/local/sbin/#/usr/sbin/#' dist/torju.service >"$root/usr/lib/systemd/
 install -m 644 dist/debian/copyright CHANGELOG.md LICENSE-* "$root/usr/share/doc/torju/"
 install -m 755 dist/debian/{preinst,postinst,prerm,postrm} "$root/DEBIAN/"
 echo /etc/torju/config.toml >"$root/DEBIAN/conffiles"
+# With "~", Debian sorts 1.0.0-rc.1 before 1.0.0.
 cat >"$root/DEBIAN/control" <<EOF
 Package: torju
-Version: $version
+Version: ${version/-/\~}
 Architecture: amd64
 Maintainer: claudflare <42270395+claudflare@users.noreply.github.com>
 Installed-Size: $(du -sk --exclude=DEBIAN "$root" | cut -f1)

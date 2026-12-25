@@ -74,7 +74,10 @@ sudo apt install ./torju_amd64.deb
 Torju starts right away, and again after each reboot. If your system needs a
 kernel parameter first, as Ubuntu does by default, the installation prints what to do.
 
-To update, run the same two commands again. To remove it: `sudo apt remove torju`.
+A notice at the end that the download was "performed unsandboxed" is harmless: it
+only means that `apt` could not read your home directory as a restricted user.
+
+To update, run the same two commands again. Your configuration is kept. To remove it: `sudo apt remove torju`.
 
 ### Other distributions
 
@@ -93,6 +96,16 @@ sudo systemctl enable --now torju
 ```
 
 If `sudo` does not find `torju` later, use `sudo /usr/local/sbin/torju`.
+
+To update, download and unpack the archive again. Then replace only the program
+and the service, so that your configuration is kept:
+
+```sh
+sudo install -m 755 torju /usr/local/sbin/torju
+sudo install -m 644 torju.service /etc/systemd/system/torju.service
+sudo systemctl daemon-reload
+sudo systemctl restart torju
+```
 
 ### Check that it works
 

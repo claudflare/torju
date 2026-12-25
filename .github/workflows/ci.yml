@@ -99,7 +99,9 @@ jobs:
             target/release-files/*.tar.gz
       - name: Create the draft
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+          prerelease=false
+          [[ $GITHUB_REF_NAME != *-* ]] || prerelease=true
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag "--prerelease=$prerelease" \
             --title "Torju $GITHUB_REF_NAME" --notes-file target/release-files/notes.md \
             target/release-files/{*.deb,*.tar.gz,SHA256SUMS}
         env:

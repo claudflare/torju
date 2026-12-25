@@ -55,7 +55,14 @@ if [ -z "${SKIP_PHP:-}" ]; then
 fi
 if command -v dpkg-deb >/dev/null; then
     tests+=(package)
-    run_vm package package.sh "$PWD/target/release-files/torju_amd64.deb" &
+    old=$PWD/target/vm/torju-0.1.0.deb
+    sum=aa8914198dfa6a81e66a6f6daccabf836de96bf91100f377bc34d2907e3285aa
+    if ! sha256sum --quiet -c <<<"$sum  $old" 2>/dev/null; then
+        mkdir -p target/vm
+        curl -fsSL -o "$old" https://github.com/claudflare/torju/releases/download/v0.1.0/torju_amd64.deb
+        sha256sum --quiet -c <<<"$sum  $old"
+    fi
+    run_vm package package.sh "$PWD/target/release-files/torju_amd64.deb" "$old" &
 fi
 wait
 
