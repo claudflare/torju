@@ -27,7 +27,7 @@ end-to-end tests also need KVM and
 sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3 wget curl
 ```
 
-The first run downloads PHP-FPM with `apt-get` into `target/`, without
+The first run downloads PHP and Apache with `apt-get` into `target/`, without
 installing it. On distributions without `apt`, set `SKIP_PHP=1` to leave out the
 test that needs it.
 

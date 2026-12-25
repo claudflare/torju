@@ -14,11 +14,20 @@ cargo build --release
 torju=${CARGO_TARGET_DIR:-$PWD/target}/release/torju
 kernel=${KERNEL:-/boot/vmlinuz-$(uname -r)}
 logs=$(mktemp -d)
-trap 'rm -rf "$logs"' EXIT
+cleanup() {
+    # The VMs of an interrupted run would go on without this.
+    for job in $(jobs -p); do pkill -P "$job" || true; done
+    rm -rf "$logs"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
 
+# Usage: run_vm NAME SCRIPT [ARGUMENT]...
 run_vm() {
-    local name=$1 guest="bash $PWD/tests/vm/$1.sh $torju ${2:-}"
-    local vm=(vng --run "$kernel" --user root --cpus 2 --memory 2G
+    local name=$1 script=$2
+    shift 2
+    local guest="bash $PWD/tests/vm/$script $torju $*"
+    local vm=(vng --run "$kernel" --user root --cpus 2 --memory 1G
         --append "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" -- "$guest")
     # The time limit includes downloading a kernel. vng insists on a terminal,
     # which CI and editors do not provide: `script` creates one.
@@ -26,16 +35,22 @@ run_vm() {
         tr -d '\r' >"$logs/$name"
 }
 
-tests=(scenarios)
 # The first VM downloads the kernel, so that the others find it.
-if [[ $kernel == v* ]] && ! compgen -G "$HOME/.cache/virtme-ng/$kernel*" >/dev/null; then
-    vng --run "$kernel" -- true </dev/null >/dev/null 2>&1 || true
+if [[ $kernel == v* ]] && ! compgen -G "$HOME/.cache/virtme-ng/$kernel/*/boot/vmlinuz*" >/dev/null; then
+    timeout 600 script -qec "vng --run $kernel -- true" /dev/null </dev/null >/dev/null 2>&1 || true
 fi
-run_vm scenarios &
+tests=(scenarios services)
+run_vm scenarios scenarios.sh &
+run_vm services services.sh &
 if [ -z "${SKIP_PHP:-}" ]; then
-    tests+=(php)
-    tests/vm/fetch-php.sh "$PWD/target/vm/php"
-    run_vm php "$PWD/target/vm/php/root" &
+    tests+=(php-fpm php-apache)
+    php=$PWD/target/vm/php
+    if tests/vm/fetch-php.sh "$php"; then
+        run_vm php-fpm php.sh "$php/root" fpm &
+        run_vm php-apache php.sh "$php/root" apache &
+    else
+        echo "cannot get PHP, set SKIP_PHP=1 to leave out its tests" >&2
+    fi
 fi
 wait
 
@@ -43,7 +58,9 @@ wait
 status=0
 for name in "${tests[@]}"; do
     echo "=== $name"
-    cat "$logs/$name"
-    grep -q '^ALL SCENARIOS PASSED' "$logs/$name" || status=1
+    if ! { cat "$logs/$name" && grep -q '^ALL SCENARIOS PASSED' "$logs/$name"; }; then
+        echo "=== $name FAILED"
+        status=1
+    fi
 done
 exit $status

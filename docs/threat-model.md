@@ -19,17 +19,18 @@ when one is closed.
 | Gap | Tested | Example |
 | --- | --- | --- |
 | Interpreters given a script | ✓ | `sh /tmp/script`, `python3 -c '...'` |
-| The dynamic loader given a program | ✓ | `/lib64/ld-linux-x86-64.so.2 /tmp/x` |
+| The dynamic loader given a program, except when started by a service | ✓ | `/lib64/ld-linux-x86-64.so.2 /tmp/x` |
 | New filesystems in a user namespace | ✓ | `unshare -rm sh -c 'mount -t tmpfs x /mnt; cp /tmp/x /mnt; /mnt/x'`, or an overlay with a lower directory in `/tmp` |
 | Filesystems mounted below a blocked directory, when bind mounted elsewhere | ✓ | With a tmpfs on `/tmp/a`: `unshare -rm sh -c 'mount --bind /tmp/a /mnt; /mnt/x'` |
 | A container's own `/tmp`, for its root user or in a user namespace | | `chroot /tmp /x` inside the container |
 | Shared libraries in blocked directories | | `LD_PRELOAD=/tmp/x.so ls` |
 | Files opened by handle, which needs `CAP_DAC_READ_SEARCH` | | `open_by_handle_at` |
 | Shells and interpreters started by a service, unless `service-shells = "block"` | ✓ | A reverse shell with `bash` |
-| Code that a service runs itself | ✓ | A web shell in PHP, or PHP's `copy()` to download a file |
+| Code that a service runs itself | ✓ | A web shell in PHP, PHP's `copy()` to download a file, or writing `~/.ssh/authorized_keys` to log in later |
 | Tools that the lists of `[services]` do not name, or a copy of one | | `openssl s_client`, `git clone`, `cp /usr/bin/wget ~/x` |
 | `busybox` as a tool, because it counts as a shell | | `wget` in containers based on Alpine |
 | Processes that another service starts on request | | `cron`, `at`, `ssh localhost`, the Docker socket |
+| Processes of the same user that no service started, by attaching to them | | `ptrace` on a cron job of `www-data`; prevented by `sysctl kernel.yama.ptrace_scope=1` |
 | Other writable directories | | `~/x`, `/run/lock/x`; add rules for those that matter to you |
 
 The third and fourth gaps can be closed today by disabling unprivileged user namespaces, if
@@ -41,8 +42,18 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - There is no protection before the agent starts at boot, or while it restarts.
 - Only the services listed in `[services]` are restricted: by default, common web
   servers and PHP-FPM. Applications in Node.js, Python or Java are not.
+- `torju check` shows which services it found. A service in an unusual directory
+  must be added to `[services]`. If it has a usual name, it is restricted when the
+  agent starts, but no longer after the service restarts.
 - After the agent restarts, it does not recognise what a service left running
-  before it, if the service itself has ended or the process was detached.
+  before it, if the service itself has ended or the process was detached. The
+  same is true for a service in a container that has changed its name.
+- If `/proc` is mounted with `hidepid=` and `gid=`, services that are already
+  running are not restricted until they restart. The agent logs this. To avoid
+  it, add that group to `SupplementaryGroups=` in the systemd unit.
+- Restrictions also apply to programs that a site starts on purpose, directly or
+  not. With Exim, for example, a script that receives a mail sent by a site can be
+  one of them.
 - Paths are seen from the calling process's root directory. In a container, a
   rule for `/tmp/` therefore covers the container's own `/tmp`.
 - Rootless container runtimes that run themselves from a memfd or an unmounted

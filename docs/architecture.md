@@ -68,21 +68,33 @@ program use it on inodes reached by walking up directories.
 
 Looking at the parents of a process does not tell whether a web server started
 it: when a parent exits, its children are adopted by init, and attackers detach
-their processes in this way. Torju marks a thread when it executes a service.
-`task_alloc` copies the mark to each thread and process it creates, and
-`task_free` removes it. Nothing a process does removes its own mark.
+their processes in this way. Torju keeps a table of marked threads instead:
 
-If there are too many marked threads to record another one, creating it fails, as
-it does when any other limit on processes is reached.
+- `bprm_check_security` notes that a thread is starting a service, and
+  `bprm_committed_creds` marks it once this has succeeded. A service can be a
+  script: its interpreter is part of the start, and so is not restricted.
+- `task_alloc` copies the mark to each thread and process that a marked thread
+  creates. Nothing a process does removes its own mark.
+- `sched_process_exit` removes the mark. `task_free` would be too late: an open
+  io_uring keeps threads in memory after they end, so any user could fill the
+  table. It is still used for threads whose creation fails.
 
-Services that are already running when the agent starts are found by name in
-`/proc`, with their descendants. The agent calls `getpgid` on each of their
-threads while a program is attached to the `task_getpgid` hook, which receives
-the thread and marks it. The agent has no direct way to learn the address of a
-thread in the kernel.
+The table has room for as many threads as the kernel allows. If it is full
+anyway, because that limit was raised later, creating a thread fails, as it does
+when any other limit on processes is reached.
+
+Services that are already running when the agent starts are found in `/proc`, by
+their program or their name, with their descendants. The agent calls `getpgid` on
+each of their threads while a program is attached to the `task_getpgid` hook,
+which receives the thread and marks it. The agent has no direct way to learn the
+address of a thread in the kernel.
 
 The tools and shells are matched by path, and by inode like the rules, so that
-another root directory does not hide them.
+another root directory does not hide them. The agent looks the lists up again
+every two seconds, because packages and `update-alternatives` change what a name
+leads to. One file can have several roles: on systems based on BusyBox, `wget`
+and `sh` are the same program. Your own rules come first, then shells, then
+tools, so that a rule for a tool never blocks every shell.
 
 ### One path buffer per thread
 

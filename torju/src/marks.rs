@@ -23,6 +23,7 @@ use crate::{
     config::Config,
     output::Output,
     policy::{self, Policy},
+    services::Restrictions,
 };
 
 const IDENTIFY_HOOK: &str = "file_fcntl";
@@ -187,11 +188,12 @@ impl AllMarks {
         ebpf: &mut Ebpf,
         config: &Config,
         policy: &Policy,
+        restrictions: Restrictions,
         output: &mut Output,
     ) -> Result<()> {
-        let named = self.open_all(policy.marked_paths(), true, output);
+        let named = self.open_strictest(policy.marked_paths(), output);
         self.named.set(named, ebpf, self.cookie)?;
-        let service_programs = self.open_all(policy.service_marked_paths(), false, output);
+        let service_programs = self.open_first(restrictions.marks, output);
         self.service_programs
             .set(service_programs, ebpf, self.cookie)?;
 
@@ -215,27 +217,19 @@ impl AllMarks {
         self.callers.set(callers, ebpf, self.cookie)
     }
 
-    /// Opens the files that have a rule. `everywhere` is whether the rules apply
-    /// to the whole machine, and so must not block essential programs.
-    fn open_all(
+    /// Opens the files that have a rule. The same file can have several paths, to
+    /// which the strictest rule applies.
+    fn open_strictest(
         &mut self,
         paths: impl Iterator<Item = (String, RuleValue)>,
-        everywhere: bool,
         output: &mut Output,
     ) -> Wanted<RuleValue> {
         let mut wanted: Wanted<RuleValue> = HashMap::new();
         for (path, value) in paths {
-            let (id, file) = match open_marked(&path) {
-                Ok(opened) => opened,
-                // It was replaced just now. The next refresh will find it.
-                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
-                Err(error) => {
-                    let text = format!("can only be matched by path: {error}");
-                    self.report(output, &path, &text);
-                    continue;
-                }
+            let Some((id, file)) = self.open(&path, output) else {
+                continue;
             };
-            if everywhere && value.action == ACTION_BLOCK && self.essential.contains(&id) {
+            if value.action == ACTION_BLOCK && self.essential.contains(&id) {
                 self.report(
                     output,
                     &path,
@@ -243,7 +237,6 @@ impl AllMarks {
                 );
                 continue;
             }
-            // The same file can have several paths. Apply the strictest rule.
             if wanted
                 .get(&id)
                 .is_none_or(|(_, other)| other.action < value.action)
@@ -252,6 +245,34 @@ impl AllMarks {
             }
         }
         wanted
+    }
+
+    /// Like `open_strictest`, but the first path of a file decides.
+    fn open_first(
+        &mut self,
+        paths: Vec<(String, RuleValue)>,
+        output: &mut Output,
+    ) -> Wanted<RuleValue> {
+        let mut wanted = HashMap::new();
+        for (path, value) in paths {
+            if let Some((id, file)) = self.open(&path, output) {
+                wanted.entry(id).or_insert((file, value));
+            }
+        }
+        wanted
+    }
+
+    fn open(&mut self, path: &str, output: &mut Output) -> Option<(FileId, OwnedFd)> {
+        match open_marked(path) {
+            Ok(opened) => Some(opened),
+            // It was replaced just now. The next refresh will find it.
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+            Err(error) => {
+                let text = format!("can only be matched by path: {error}");
+                self.report(output, path, &text);
+                None
+            }
+        }
     }
 
     fn report(&mut self, output: &mut Output, path: &str, text: &str) {

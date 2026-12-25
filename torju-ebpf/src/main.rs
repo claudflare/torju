@@ -10,17 +10,23 @@ use aya_ebpf::{
         bpf_get_current_comm, bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
         bpf_probe_read_kernel_str_bytes,
     },
-    macros::{lsm, map},
+    macros::{btf_tracepoint, lsm, map},
     maps::{Array, HashMap, LpmTrie, PerCpuArray, RingBuf, lpm_trie::Key},
-    programs::LsmContext,
+    programs::{BtfTracePointContext, LsmContext},
 };
 use torju_common::{
     ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, COMM_LEN, ExecEvent, FLAG_EXEMPT_TRUSTED_CALLERS,
-    InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress,
+    InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH,
+    RuleValue, TaskAddress, TaskScan,
 };
 
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
+
+/// The thread is executing a service, which can still fail.
+const SERVICE_STARTING: u32 = 1;
+/// The thread is a service, or was started by one.
+const SERVICE_ACTIVE: u32 = 2;
 
 const NO_RULE: RuleValue = RuleValue {
     rule_id: 0,
@@ -64,16 +70,23 @@ static SERVICE_RULES: LpmTrie<[u8; RULE_PATH_LEN], RuleValue> = LpmTrie::with_ma
 #[map]
 static SERVICE_MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024, 0);
 
-/// Threads of the services and of everything they started.
+/// Threads of the services and of everything they started: `SERVICE_STARTING` or
+/// `SERVICE_ACTIVE`.
 ///
 /// Looking at the parents of a process instead would not be enough: a process
 /// whose parent exits is adopted by init.
+///
+/// The agent makes this large enough for every thread the machine can have.
 #[map]
-static SERVICE_TASKS: HashMap<TaskAddress, u32> = HashMap::with_max_entries(32768, 0);
+static SERVICE_TASKS: HashMap<TaskAddress, u32> = HashMap::with_max_entries(1, 0);
 
 /// Thread of the agent that last used `file_fcntl`.
 #[map]
 static AGENT_TASK: Array<TaskAddress> = Array::with_max_entries(1, 0);
+
+/// Used while the agent looks for services that are already running.
+#[map]
+static TASK_SCAN: Array<TaskScan> = Array::with_max_entries(1, 0);
 
 /// Where `file_fcntl` stores the inode address the agent asked for.
 #[map]
@@ -145,8 +158,9 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
         return rule;
     };
 
+    let bprm = ctx.arg(0);
     // SAFETY: the first argument of this hook is the `struct linux_binprm *`.
-    let file = unsafe { kernel::program_file(ctx.arg(0)) };
+    let file = unsafe { kernel::program_file(bprm) };
     // SAFETY: `scratch` is a live map value that only this thread uses.
     let path_len = unsafe { kernel::file_path(file, &raw mut (*scratch).path) };
     let Some(path_len) = path_len else {
@@ -179,7 +193,8 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
     unsafe {
         let key = &*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>();
         let task = kernel::current_task_address();
-        if SERVICE_TASKS.get(&task).is_some() {
+        let state = SERVICE_TASKS.get(&task).copied().unwrap_or(0);
+        if state == SERVICE_ACTIVE {
             if let Some(by_path) = SERVICE_RULES.get(key)
                 && by_path.action > rule.action
             {
@@ -191,8 +206,18 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
             {
                 rule = *by_mark;
             }
-        } else if SERVICES.get(key).is_some() && SERVICE_TASKS.insert(&task, &1, 0).is_err() {
-            rule = unresolvable();
+        } else if state == SERVICE_STARTING && kernel::is_interpreter(bprm) {
+            // This is the interpreter of the service, not something it started.
+        } else if SERVICES.get(key).is_some() {
+            if !track(task, SERVICE_STARTING) {
+                rule = RuleValue {
+                    rule_id: RULE_TOO_MANY_THREADS,
+                    ..unresolvable()
+                };
+            }
+        } else if state == SERVICE_STARTING {
+            // An earlier attempt failed.
+            let _ = SERVICE_TASKS.remove(&task);
         }
     }
     if !complete {
@@ -235,6 +260,18 @@ pub fn file_fcntl(ctx: LsmContext) -> i32 {
     ctx.arg(3)
 }
 
+/// Restricts a service once it has started.
+#[lsm(hook = "bprm_committed_creds")]
+pub fn bprm_committed_creds(_ctx: LsmContext) -> i32 {
+    let task = kernel::current_task_address();
+    // SAFETY: the value is copied.
+    if unsafe { SERVICE_TASKS.get(&task) }.copied() == Some(SERVICE_STARTING) {
+        // Replaces an existing entry, which does not need room in the map.
+        track(task, SERVICE_ACTIVE);
+    }
+    0
+}
+
 /// Lets a new thread or process inherit the restrictions of a service.
 #[lsm(hook = "task_alloc")]
 pub fn task_alloc(ctx: LsmContext) -> i32 {
@@ -243,11 +280,15 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
         return previous;
     }
     let child: TaskAddress = ctx.arg(0);
-    // SAFETY: the value is not used.
-    if unsafe { SERVICE_TASKS.get(&kernel::current_task_address()) }.is_none() {
+    // SAFETY: the value is copied.
+    let state = unsafe { SERVICE_TASKS.get(&kernel::current_task_address()) }.copied();
+    if state != Some(SERVICE_ACTIVE) {
+        // Kernels before 6.1.63 can fail to remove an entry. The thread that gets
+        // the same address must not inherit it.
+        let _ = SERVICE_TASKS.remove(&child);
         return 0;
     }
-    if SERVICE_TASKS.insert(&child, &1, 0).is_err() {
+    if !track(child, SERVICE_ACTIVE) {
         // Too many threads to track. Fail like any other process limit would,
         // rather than let a child escape.
         return -EAGAIN;
@@ -255,7 +296,19 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
     0
 }
 
-/// Forgets a thread, before its address can be reused.
+/// Forgets a thread that ends, and so cannot execute or create anything any more.
+///
+/// `task_free` can be much later: an open io_uring keeps the thread that created
+/// it in memory. Without this, a user could fill `SERVICE_TASKS`.
+#[btf_tracepoint(function = "sched_process_exit")]
+pub fn sched_process_exit(ctx: BtfTracePointContext) -> i32 {
+    let task: TaskAddress = ctx.arg(0);
+    let _ = SERVICE_TASKS.remove(&task);
+    0
+}
+
+/// Forgets a thread whose creation failed, or that the above missed, before its
+/// address can be reused.
 #[lsm(hook = "task_free")]
 pub fn task_free(ctx: LsmContext) -> i32 {
     let task: TaskAddress = ctx.arg(0);
@@ -263,15 +316,32 @@ pub fn task_free(ctx: LsmContext) -> i32 {
     0
 }
 
-/// Lets the agent add threads of services that were already running, by calling
-/// `getpgid` on them. It is attached only for that.
+/// Lets the agent find and add services that were already running, by calling
+/// `getpgid` on their threads. It is attached only for that.
 #[lsm(hook = "task_getpgid")]
 pub fn task_getpgid(ctx: LsmContext) -> i32 {
     let task: TaskAddress = ctx.arg(0);
-    if AGENT_TASK.get(0) == Some(&kernel::current_task_address()) {
-        let _ = SERVICE_TASKS.insert(&task, &1, 0);
+    if AGENT_TASK.get(0) == Some(&kernel::current_task_address())
+        && let Some(scan) = TASK_SCAN.get_ptr_mut(0)
+    {
+        // SAFETY: valid map value, which only the agent uses, between its own
+        // calls.
+        unsafe {
+            (*scan).executable = kernel::executable(task as *const u8).unwrap_or(0);
+            if (*scan).restrict != 0 {
+                (*scan).failed = u32::from(!track(task, SERVICE_ACTIVE));
+            }
+        }
     }
     ctx.arg(1)
+}
+
+/// Adds or updates an entry of `SERVICE_TASKS`. Returns whether that worked.
+#[inline(always)]
+fn track(task: TaskAddress, state: u32) -> bool {
+    // Kernels before 6.1.63 can refuse this if an interrupt comes at the wrong
+    // moment, which is unlikely to happen twice.
+    SERVICE_TASKS.insert(&task, &state, 0).is_ok() || SERVICE_TASKS.insert(&task, &state, 0).is_ok()
 }
 
 /// Whether the calling process is root and runs one of the `TRUSTED_CALLERS`.

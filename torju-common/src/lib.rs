@@ -38,6 +38,10 @@ pub const MAX_DIRECTORY_DEPTH: usize = 128;
 /// Rule id reported when the kernel could not resolve the program's path.
 pub const RULE_UNRESOLVABLE_PATH: u32 = u32::MAX;
 
+/// Rule id reported when a service cannot be followed, because there are too many
+/// threads.
+pub const RULE_TOO_MANY_THREADS: u32 = u32::MAX - 1;
+
 /// Address of a `struct inode`, which identifies a file regardless of its path.
 ///
 /// Device and inode numbers would not do: on overlayfs and btrfs, those that
@@ -47,6 +51,18 @@ pub type InodeAddress = u64;
 
 /// Address of a `struct task_struct`, which identifies a thread while it exists.
 pub type TaskAddress = u64;
+
+/// What the agent and the `task_getpgid` program tell each other.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TaskScan {
+    /// Inode of the program that the thread runs, or zero.
+    pub executable: InodeAddress,
+    /// Set by the agent: whether to restrict the thread.
+    pub restrict: u32,
+    /// Whether the last request to restrict a thread failed.
+    pub failed: u32,
+}
 
 /// Value stored for each rule path, and for the directory or program there.
 #[repr(C)]
@@ -82,6 +98,8 @@ pub struct ExecEvent {
 mod pod {
     // SAFETY: a repr(C) struct made only of integers, without padding.
     unsafe impl aya::Pod for super::RuleValue {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for super::TaskScan {}
 }
 
 #[cfg(test)]

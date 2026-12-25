@@ -27,12 +27,16 @@ Without any configuration, Torju blocks and reports the execution of:
 | `service-shells` | Shells and interpreters, such as `sh` and `python3`, started by a web server or PHP. **Only reported by default** |
 
 The last two cover everything the service starts, directly or not, and leave
-administrators alone. Shells are only reported because PHP needs one for
-`mail()` and `exec()`. If your sites use neither, set `service-shells = "block"`:
-it stops most attacks right after the break-in. The
-[tests](tests/vm/php.sh) replay what attackers did after exploiting PHP2Shell
-(CVE-2026-109618 and CVE-2026-109619) in both modes. Torju does not fix such
-vulnerabilities: install the updates too.
+administrators alone. By default, a reverse shell or a downloaded script is
+therefore only reported. Set `service-shells = "block"` to stop them, unless your
+sites use CGI scripts or the PHP functions `mail()`, `exec()`, `system()`,
+`shell_exec()`, `popen()` or `proc_open()`, which need a shell.
+
+The [tests](tests/vm/php.sh) run commands like those reported after PHP2Shell
+(CVE-2026-109618 and CVE-2026-109619) from PHP pages, with PHP-FPM and with
+Apache. They do not run the exploit. Torju limits what an attacker can do next,
+but code that runs inside PHP, such as a web shell, can still read and write
+files. Install the updates too.
 
 You can add rules for your own paths, and switch each protection to alert-only
 or off.
@@ -79,7 +83,7 @@ container builds that run scripts from their own `/tmp`, and containers whose
 volumes are stored in the host's `/tmp`. To see what would
 be affected on your server, start with `world-writable-dirs = "alert"`.
 Likewise, start with `service-tools = "alert"` if your sites may run tools such
-as `curl`, and remove those they need from the `[services]` lists. If
+as `curl`, and add a rule that allows each one they need. If
 something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
 
@@ -100,8 +104,10 @@ path = "/var/www/uploads/bin/"
 action = "allow"
 ```
 
-The longest matching path wins. `sudo torju check` validates the file and
-prints the resulting rules. Torju ignores rules that would block essential
+The longest matching path wins. A rule that allows a single program, such as
+`/usr/bin/curl`, also lets web servers and PHP start it. `sudo torju check`
+validates the file and prints the resulting rules, with the web servers and PHP
+versions it found. Torju ignores rules that would block essential
 programs such as the shell or the init system. Restart the service to apply
 changes.
 

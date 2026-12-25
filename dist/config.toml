@@ -21,9 +21,10 @@ unresolvable-path = "block"
 # started. After breaking in, attackers use these to fetch their programs.
 service-tools = "block"
 
-# Shells and interpreters started the same way. PHP needs a shell for mail(),
-# exec() and similar functions. If your sites use none of these, set this to
-# "block": it stops most attacks right after the break-in.
+# Shells and interpreters started the same way. Set this to "block"
+# if your sites can do without: PHP needs a shell for mail(), exec(), system(),
+# shell_exec(), popen() and often proc_open(), and CGI scripts are usually run by
+# a shell or another interpreter.
 service-shells = "alert"
 
 # Programs allowed to run others from memory, or from a filesystem that is not
@@ -39,12 +40,27 @@ trusted-runtimes = [
 
 # What the two service protections apply to. A name is looked up in /bin, /sbin,
 # /usr/bin, /usr/sbin, /usr/local/bin and /usr/local/sbin. Use an absolute path
-# for other places. A final "*" matches any ending. To make an exception, copy
-# the list and remove an entry.
+# for other places. A final "*" matches any ending, and "/*/" any directory. A
+# list you set replaces the default one, so copy the entries you want to keep.
+# `torju check` shows what is found on this machine.
+#
+# To let services use one of the tools or shells, add a rule at the end of this
+# file that allows it, with the path of the program.
 [services]
 programs = [
-    "nginx", "apache2", "httpd", "lighttpd", "caddy", "litespeed", "lshttpd",
+    "nginx", "apache2", "httpd", "lighttpd", "caddy", "frankenphp",
+    "litespeed", "lshttpd",
     "php-fpm*", "php-cgi*", "lsphp*",
+    "/usr/local/apache2/bin/httpd",
+    "/usr/local/nginx/sbin/nginx",
+    "/usr/local/openresty/nginx/sbin/nginx",
+    "/usr/local/lsws/bin/lshttpd*",
+    "/usr/local/lsws/bin/litespeed*",
+    "/usr/local/lsws/*/bin/lsphp*",
+    "/opt/remi/*/root/usr/sbin/php-fpm",
+    "/opt/cpanel/*/root/usr/sbin/php-fpm",
+    "/opt/cpanel/*/root/usr/bin/lsphp",
+    "/opt/plesk/php/*/sbin/php-fpm",
 ]
 # The last ones are the dynamic loader, which can start any other program.
 tools = [
@@ -56,6 +72,7 @@ tools = [
 shells = [
     "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
     "python*", "perl*", "ruby*", "lua*", "node", "nodejs",
+    "php", "php5*", "php7*", "php8*",
 ]
 
 # Your own rules. A path ending in "/" covers a directory and everything below

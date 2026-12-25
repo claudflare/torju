@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# Checks which programs count as a service, and what applies to those they start.
+source "$(dirname "$0")/lib.sh"
+
+for dir in /opt /srv /usr/local/bin /usr/local/sbin /usr/local/lib; do
+    mkdir -p $dir
+    mount -t tmpfs -o mode=755 tmpfs $dir
+done
+
+# The services are copies of bash, which run the commands they are given.
+nginx=/usr/local/sbin/nginx
+remi=/opt/remi/php84/root/usr/sbin/php-fpm
+script=/srv/app
+mkdir -p ${remi%/*}
+cp /bin/bash $nginx
+cp /bin/bash $remi
+printf '#!/bin/bash\neval "$1"\n' >$script
+chmod +x $script
+
+# An unusual interpreter, multi-call programs, and a link that will change.
+cp /bin/bash /usr/local/lib/platform-python3.6
+ln -s /usr/local/lib/platform-python3.6 /usr/local/bin/python3
+cp "$(command -v busybox)" /usr/local/bin/busybox
+ln -s busybox /usr/local/bin/wget
+ln -s busybox /usr/local/bin/ash
+cp /bin/true /usr/local/lib/netcat-a
+cp /bin/true /usr/local/lib/netcat-b
+ln -s /usr/local/lib/netcat-a /usr/local/bin/nc
+
+python=/usr/local/bin/python3
+nc=/usr/local/bin/nc
+ash=/usr/local/bin/ash
+# An executable that the kernel starts to load, and then refuses.
+broken=/usr/local/sbin/httpd
+head -c 100 /bin/true >$broken
+chmod +x $broken
+
+# Tries to execute the first argument, and then executes the others instead.
+fails_then() {
+    python3 -c 'import os, sys
+try:
+    os.execv(sys.argv[1], ["service"])
+except OSError:
+    os.execv(sys.argv[2], sys.argv[2:])' "$@"
+}
+under_another_path() { unshare -rm $nginx -c 'mount --bind /usr/bin/wget /usr/bin/curl; curl --version; exit $?'; }
+
+echo "== control: everything works without the agent"
+allowed "service" $nginx -c 'curl --version && sh -c true'
+allowed "service in a directory given by a star" $remi -c 'curl --version'
+allowed "service that is a script" $script 'curl --version && sh -c true'
+allowed "links" sh -c "$python -c true && $nc && $ash -c true && busybox wget --help"
+allowed "tool after a failed start of a service" fails_then $broken /usr/bin/curl --version
+allowed "tool under another path" under_another_path
+
+echo "== services that are already running"
+# Runs a service that waits before it starts a tool, and reports whether it could.
+waiting() {
+    rm -f $work/go $work/result
+    "$1" -c "until [ -e $work/go ]; do sleep 0.1; done; curl --version && touch $work/result" >/dev/null 2>&1 &
+    waiting=$!
+}
+tool_ran() { touch $work/go; wait $waiting; [ -e $work/result ]; }
+ln -s nginx /usr/local/sbin/webserver
+
+waiting $nginx; start
+denied "tool" tool_ran
+stop
+waiting /usr/local/sbin/webserver; start
+denied "tool, service started by another name" tool_ran
+stop
+
+# A tool started by another thread than the first one.
+threaded=/usr/local/sbin/caddy
+cp "$(readlink -f "$(command -v python3)")" $threaded
+rm -f $work/go $work/result
+PYTHONHOME=/usr $threaded -c "
+import os, subprocess, threading, time
+def wait():
+    while not os.path.exists('$work/go'):
+        time.sleep(0.1)
+    if subprocess.run(['curl', '--version']).returncode == 0:
+        open('$work/result', 'w').close()
+threading.Thread(target=wait).start()" >/dev/null 2>&1 &
+waiting=$!
+sleep 1; start
+denied "tool, service with several threads" tool_ran
+stop
+
+# As the systemd service runs it, on a server that hides processes.
+unlimited=$torju
+torju=$work/limited
+cat >$torju <<EOF
+#!/bin/sh
+exec setpriv --bounding-set=-all,+bpf,+perfmon,+dac_read_search --inh-caps=-all $unlimited "\$@"
+EOF
+chmod +x $torju
+waiting $nginx; start
+denied "tool, agent with few capabilities" tool_ran
+stop
+mount -o remount,hidepid=2,gid=1234 /proc
+start
+if grep -q 'already running are not restricted.*hidepid' $work/log; then pass "hidden processes are reported"
+else fail "hidden processes are reported"; fi
+stop
+# The workaround in docs/threat-model.md.
+sed -i 's/setpriv /&--groups 1234 /' $torju
+waiting $nginx; start
+denied "tool, agent in the group that sees all processes" tool_ran
+stop
+mount -o remount,hidepid=0,gid=0 /proc
+torju=$unlimited
+
+echo "== many threads"
+# The agent sizes its table for this many threads.
+threads_max=$(cat /proc/sys/kernel/threads-max)
+echo 1500 >/proc/sys/kernel/threads-max
+start
+ulimit -n 20000
+$nginx -c "exec python3 $here/dead_threads.py 3000 $work/ready" >$work/threads 2>&1 &
+attacker=$!
+for _ in $(seq 200); do [ -s $work/ready ] && break; sleep 0.1; done
+allowed "dead threads were kept in memory" grep -q '^3000$' $work/ready
+allowed "other services can still start processes" $nginx -c '/bin/true && /bin/true'
+denied "tool" $nginx -c 'curl --version; exit $?'
+kill $attacker; wait $attacker 2>/dev/null
+stop
+# Raising the limit later leaves the table too small.
+echo "$threads_max" >/proc/sys/kernel/threads-max
+living_threads() {
+    $nginx -c 'exec python3 -c "
+import threading
+threading.stack_size(65536)
+end = threading.Event()
+threads = [threading.Thread(target=end.wait) for _ in range(3000)]
+try:
+    for thread in threads: thread.start()
+finally: end.set()"'
+}
+start
+allowed "many threads, table of the right size" living_threads
+stop
+echo 1500 >/proc/sys/kernel/threads-max
+start
+echo "$threads_max" >/proc/sys/kernel/threads-max
+denied "more threads than the table has room for" living_threads
+allowed "service after that" $nginx -c '/bin/true && /bin/true'
+stop
+
+echo "== default policy"
+start
+denied "tool" $nginx -c 'curl --version; exit $?'
+denied "tool, from a directory given by a star" $remi -c 'curl --version; exit $?'
+denied "tool behind a link" $nginx -c "$nc; exit \$?"
+ln -sfn /usr/local/lib/netcat-b $nc
+sleep 2.5
+denied "tool behind a link that has changed" $nginx -c "$nc; exit \$?"
+allowed "shell in busybox" $nginx -c "$ash -c true"
+allowed "tool after a failed start of a service" fails_then $broken /usr/bin/curl --version
+allowed "tool outside of services" curl --version
+allowed "interpreter behind a link" $nginx -c "$python -c true"
+logged "event for it" '"action":"alert","rule":"service-shells","path":"/usr/local/lib/platform-python3.6"'
+stop
+
+echo "== shells off"
+printf '[builtin]\nservice-shells = "off"\n' >$work/config.toml
+start --config $work/config.toml
+allowed "shell in busybox" $nginx -c "$ash -c true"
+denied "tool" $nginx -c 'curl --version; exit $?'
+stop
+
+echo "== shells blocked, own service, exceptions"
+cat >$work/config.toml <<EOF
+[builtin]
+service-shells = "block"
+[services]
+programs = ["nginx", "$script"]
+[[rule]]
+name = "curl-is-needed"
+path = "/usr/bin/curl"
+action = "allow"
+EOF
+start --config $work/config.toml
+allowed "service that is a script" $script true
+allowed "exception" $script 'curl --version'
+denied "shell" $script 'sh -c true'
+denied "tool" $script "$nc"
+denied "interpreter behind a link" $nginx -c "$python -c true; exit \$?"
+allowed "interpreter outside of services" $python -c true
+denied "tool under the path of an exception" under_another_path
+stop
+
+finish

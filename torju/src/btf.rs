@@ -32,6 +32,8 @@ const MAX_VISITS: u32 = 1000;
 /// Offsets passed to the eBPF program: global variable, structure, member.
 const OFFSETS: &[(&str, &str, &str)] = &[
     ("OFF_BPRM_FILE", "linux_binprm", "file"),
+    ("OFF_BPRM_FILENAME", "linux_binprm", "filename"),
+    ("OFF_BPRM_INTERP", "linux_binprm", "interp"),
     ("OFF_FILE_PATH", "file", "f_path"),
     ("OFF_FILE_INODE", "file", "f_inode"),
     ("OFF_PATH_DENTRY", "path", "dentry"),

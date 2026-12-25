@@ -94,7 +94,8 @@ impl Default for Builtin {
 /// What the `service_*` protections apply to.
 ///
 /// Entries are names, which are looked up in the standard directories, or
-/// absolute paths. Both can end with `*`.
+/// absolute paths. Both can end with `*`, and in a path, `*` can also stand for
+/// a directory.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Services {
@@ -114,11 +115,22 @@ impl Default for Services {
                 "httpd",
                 "lighttpd",
                 "caddy",
+                "frankenphp",
                 "litespeed",
                 "lshttpd",
                 "php-fpm*",
                 "php-cgi*",
                 "lsphp*",
+                "/usr/local/apache2/bin/httpd",
+                "/usr/local/nginx/sbin/nginx",
+                "/usr/local/openresty/nginx/sbin/nginx",
+                "/usr/local/lsws/bin/lshttpd*",
+                "/usr/local/lsws/bin/litespeed*",
+                "/usr/local/lsws/*/bin/lsphp*",
+                "/opt/remi/*/root/usr/sbin/php-fpm",
+                "/opt/cpanel/*/root/usr/sbin/php-fpm",
+                "/opt/cpanel/*/root/usr/bin/lsphp",
+                "/opt/plesk/php/*/sbin/php-fpm",
             ]),
             tools: list(&[
                 "wget",
@@ -145,7 +157,8 @@ impl Default for Services {
             ]),
             shells: list(&[
                 "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
-                "python*", "perl*", "ruby*", "lua*", "node", "nodejs",
+                "python*", "perl*", "ruby*", "lua*", "node", "nodejs", "php", "php5*", "php7*",
+                "php8*",
             ]),
         }
     }

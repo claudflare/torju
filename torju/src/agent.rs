@@ -13,22 +13,32 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use aya::{
-    Btf, Ebpf, EbpfLoader, Pod,
-    maps::{LpmTrie, MapData, PerCpuArray, RingBuf, lpm_trie::Key},
-    programs::Lsm,
+    Btf, Ebpf, EbpfLoader,
+    maps::{MapData, PerCpuArray, RingBuf},
+    programs::Program,
 };
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::{
+    event::{PollFd, PollFlags, poll},
+    process::{Resource, Rlimit, getrlimit, setrlimit},
+};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use torju_common::RULE_PATH_LEN;
+use torju_common::RuleValue;
 
 use crate::{
-    btf, config::Config, event, marks::AllMarks, output::Output, policy::Policy, services,
+    btf, config::Config, event, marks::AllMarks, output::Output, policy::Policy, processes,
+    tries::Trie,
 };
 
-/// Programs that stay attached. The one that forgets threads must come before
+/// Programs that stay attached. Those that forget threads must come before
 /// those that remember them, and new processes must be followed before any
 /// program can be matched.
-const HOOKS: &[&str] = &["task_free", "task_alloc", "bprm_check_security"];
+const HOOKS: &[&str] = &[
+    "task_free",
+    "sched_process_exit",
+    "task_alloc",
+    "bprm_committed_creds",
+    "bprm_check_security",
+];
 
 const ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
 
@@ -56,10 +66,32 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     signal_hook::flag::register(SIGHUP, Arc::default())
         .context("cannot install signal handlers")?;
 
+    // The agent keeps the files of rules open. The usual limit is meant for
+    // programs that use select(2).
+    let files = getrlimit(Resource::Nofile);
+    let files = Rlimit {
+        current: files.maximum,
+        ..files
+    };
+    if let Err(error) = setrlimit(Resource::Nofile, files) {
+        output.log(format_args!(
+            "cannot raise the limit on open files: {error}"
+        ));
+    }
+
     let cookie = random().context("cannot get random data")?;
     let mut ebpf = load(policy, cookie)?;
-    let mut marks = AllMarks::new(&mut ebpf, cookie)?;
-    marks.refresh(&mut ebpf, config, policy, &mut output)?;
+    let mut rules = Trie::new(&mut ebpf, "RULES")?;
+    rules.set(policy.kernel_rules().collect())?;
+    let mut lists = Lists {
+        services: Trie::new(&mut ebpf, "SERVICES")?,
+        service_rules: Trie::new(&mut ebpf, "SERVICE_RULES")?,
+        marks: AllMarks::new(&mut ebpf, cookie)?,
+    };
+    // Most rules work without the marks, so carry on if some cannot be set.
+    if let Err(error) = lists.refresh(&mut ebpf, config, policy, &mut output) {
+        output.log(format_args!("problem: some rules may not apply: {error:#}"));
+    }
     let mut events = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
     let dropped: PerCpuArray<_, u64> = PerCpuArray::try_from(
         ebpf.take_map("DROPPED_EVENTS")
@@ -68,17 +100,18 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
 
     // Attach last, once every map is filled in. HOOKS is in the order needed.
     for hook in HOOKS {
-        let program: &mut Lsm = ebpf
+        let program = ebpf
             .program_mut(hook)
-            .with_context(|| format!("no {hook} program"))?
-            .try_into()?;
-        program
-            .attach()
-            .with_context(|| format!("cannot attach the {hook} program"))?;
+            .with_context(|| format!("no {hook} program"))?;
+        let attached = match program {
+            Program::BtfTracePoint(program) => program.attach().map(drop),
+            Program::Lsm(program) => program.attach().map(drop),
+            _ => bail!("{hook} has an unexpected type"),
+        };
+        attached.with_context(|| format!("cannot attach the {hook} program"))?;
     }
     // The programs above follow services that start from now on.
-    match services::add_running(&mut ebpf, cookie, policy) {
-        Ok(0) => {}
+    match processes::add_running(&mut ebpf, cookie, &policy.restrictions()) {
         Ok(count) => {
             output.log(format_args!("found {count} running processes of services"));
         }
@@ -111,7 +144,7 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
             reported_drops = drops;
         }
         if last_refresh.elapsed() >= TICK {
-            if let Err(error) = marks.refresh(&mut ebpf, config, policy, &mut output) {
+            if let Err(error) = lists.refresh(&mut ebpf, config, policy, &mut output) {
                 output.log(format_args!("cannot follow changed files: {error:#}"));
             }
             last_refresh = Instant::now();
@@ -121,6 +154,33 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     drop(ebpf);
     output.log(format_args!("stopped, protection is no longer active"));
     Ok(())
+}
+
+/// What the kernel side must know about the files on this machine.
+struct Lists {
+    services: Trie<u32>,
+    service_rules: Trie<RuleValue>,
+    marks: AllMarks,
+}
+
+impl Lists {
+    /// Updates everything to match the files currently on disk.
+    fn refresh(
+        &mut self,
+        ebpf: &mut Ebpf,
+        config: &Config,
+        policy: &Policy,
+        output: &mut Output,
+    ) -> Result<()> {
+        let mut restrictions = policy.restrictions();
+        let services = std::mem::take(&mut restrictions.programs);
+        self.services
+            .set(services.into_iter().map(|p| (p, 1)).collect())?;
+        self.service_rules
+            .set(std::mem::take(&mut restrictions.rules))?;
+        self.marks
+            .refresh(ebpf, config, policy, restrictions, output)
+    }
 }
 
 fn check_bpf_lsm_is_active(output: &mut Output) -> Result<()> {
@@ -146,12 +206,22 @@ fn random() -> std::io::Result<u64> {
     Ok(u64::from_ne_bytes(bytes))
 }
 
+/// Upper limit for the number of threads. The kernel derives it from the amount of
+/// memory, so that a map of this size takes less than 0.1% of it.
+fn max_threads() -> u32 {
+    let limit = std::fs::read_to_string("/proc/sys/kernel/threads-max");
+    let limit = limit.ok().and_then(|limit| limit.trim().parse().ok());
+    // The kernel checks its limit a moment before it counts a new thread.
+    limit.unwrap_or(32768_u32).saturating_add(1024)
+}
+
 fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
     let offsets = btf::kernel_offsets()?;
     let unresolvable_path_action = policy.unresolvable_path_action();
     let mut loader = EbpfLoader::new();
     loader.override_global("UNRESOLVABLE_PATH_ACTION", &unresolvable_path_action, true);
     loader.override_global("IDENTIFY_COOKIE", &cookie, true);
+    loader.map_max_entries("SERVICE_TASKS", max_threads());
     for (name, offset) in &offsets {
         loader.override_global(name, offset, true);
     }
@@ -162,37 +232,16 @@ fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
         )))
         .context("cannot create the eBPF maps, is torju root and the BPF LSM active?")?;
 
-    store(&mut ebpf, "RULES", policy.kernel_rules())?;
-    store(&mut ebpf, "SERVICE_RULES", policy.service_rules())?;
-    store(&mut ebpf, "SERVICES", policy.services().map(|p| (p, 1u32)))?;
-
     let btf = Btf::from_sys_fs().context("cannot load the kernel's BTF")?;
     for (name, program) in ebpf.programs_mut() {
-        let program: &mut Lsm = program.try_into()?;
-        program
-            .load(name, &btf)
-            .with_context(|| format!("the kernel rejected the {name} program"))?;
+        let loaded = match program {
+            Program::BtfTracePoint(program) => program.load(name, &btf),
+            Program::Lsm(program) => program.load(name, &btf),
+            _ => bail!("{name} has an unexpected type"),
+        };
+        loaded.with_context(|| format!("the kernel rejected the {name} program"))?;
     }
     Ok(ebpf)
-}
-
-/// Fills in a map of path patterns.
-fn store<'a, V: Pod>(
-    ebpf: &mut Ebpf,
-    name: &str,
-    entries: impl Iterator<Item = (&'a [u8], V)>,
-) -> Result<()> {
-    let map = ebpf
-        .map_mut(name)
-        .with_context(|| format!("no {name} map"))?;
-    let mut trie: LpmTrie<_, [u8; RULE_PATH_LEN], V> = LpmTrie::try_from(map)?;
-    for (pattern, value) in entries {
-        let mut data = [0; RULE_PATH_LEN];
-        data[..pattern.len()].copy_from_slice(pattern);
-        trie.insert(&Key::new(pattern.len() as u32 * 8, data), &value, 0)
-            .with_context(|| format!("cannot add a pattern to {name}"))?;
-    }
-    Ok(())
 }
 
 /// Tells systemd that the machine is now protected, see `sd_notify(3)`. Until

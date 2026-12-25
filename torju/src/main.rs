@@ -7,9 +7,11 @@ mod event;
 mod marks;
 mod output;
 mod policy;
+mod processes;
 mod services;
+mod tries;
 
-use std::{io::Write as _, path::PathBuf};
+use std::{collections::BTreeMap, io::Write as _, path::PathBuf};
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -56,9 +58,25 @@ fn check(policy: &Policy) -> Result<()> {
         let action = format!("{action:?}").to_lowercase();
         writeln!(stdout, "{action:<6} {path}  ({name})")?;
     }
-    for (action, name) in policy.describe_services() {
-        let action = format!("{action:?}").to_lowercase();
-        writeln!(stdout, "{action:<6} programs started by services  ({name})")?;
+    let restrictions = policy.restrictions();
+    if !restrictions.rules.is_empty() {
+        writeln!(
+            stdout,
+            "\nServices on this machine, and rules for what they start:"
+        )?;
+        for program in &restrictions.found {
+            writeln!(stdout, "service {program}")?;
+        }
+        if restrictions.found.is_empty() {
+            writeln!(stdout, "none found")?;
+        }
+        let programs: BTreeMap<_, _> = restrictions.marks.iter().rev().cloned().collect();
+        for (path, value) in programs {
+            if let Some((action, name)) = policy.service_rule(value) {
+                let action = format!("{action:?}").to_lowercase();
+                writeln!(stdout, "{action:<7} {path}  ({name})")?;
+            }
+        }
     }
     for finding in policy.findings() {
         eprintln!("{finding}");

@@ -24,6 +24,8 @@ macro_rules! offsets {
 
 offsets!(
     OFF_BPRM_FILE,
+    OFF_BPRM_FILENAME,
+    OFF_BPRM_INTERP,
     OFF_FILE_PATH,
     OFF_FILE_INODE,
     OFF_PATH_DENTRY,
@@ -56,6 +58,16 @@ pub unsafe fn program_file(bprm: *const u8) -> *const u8 {
             .cast::<*const u8>()
             .read_volatile()
     }
+}
+
+/// Whether the program being checked is the interpreter of the one that was
+/// executed, which was checked before.
+#[inline(always)]
+pub fn is_interpreter(bprm: *const u8) -> bool {
+    // Both point to the same string until an interpreter is found.
+    let executed: Option<u64> = field(bprm, &OFF_BPRM_FILENAME);
+    let current: Option<u64> = field(bprm, &OFF_BPRM_INTERP);
+    executed != current
 }
 
 /// Writes the path of `file` to `buf`, NUL-terminated. Returns its length
@@ -161,7 +173,13 @@ pub fn file_inode(file: *const u8) -> Option<InodeAddress> {
 /// Inode of the file the current process was started from.
 #[inline(always)]
 pub fn current_executable() -> Option<InodeAddress> {
-    let mm = field(current_task(), &OFF_TASK_MM)?;
+    executable(current_task())
+}
+
+/// Inode of the file that the process of a `struct task_struct` was started from.
+#[inline(always)]
+pub fn executable(task: *const u8) -> Option<InodeAddress> {
+    let mm = field(task, &OFF_TASK_MM)?;
     let exe = field(mm, &OFF_MM_EXE_FILE)?;
     file_inode(exe)
 }
