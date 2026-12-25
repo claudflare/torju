@@ -4,7 +4,7 @@
 //! only needs help with those that started earlier.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs::{self, File},
 };
 
@@ -15,30 +15,36 @@ use aya::{
     programs::Lsm,
 };
 use rustix::process::{Pid, getpgid};
-use torju_common::{InodeAddress, TaskScan};
+use torju_common::{CLASS_APP, CLASS_SERVICE, InodeAddress, TaskScan};
 
 use crate::{marks::Identifier, services::Restrictions};
 
 const HOOK: &str = "task_getpgid";
 
-/// Restricts the running services and everything they started. Returns the
-/// number of processes found.
-pub fn add_running(ebpf: &mut Ebpf, cookie: u64, services: &Restrictions) -> Result<usize> {
+/// Number of running processes that were added, by class.
+#[derive(Default)]
+pub struct Found {
+    pub services: usize,
+    pub apps: usize,
+}
+
+/// Restricts the running services and applications, and everything they started.
+pub fn add_running(ebpf: &mut Ebpf, cookie: u64, services: &Restrictions) -> Result<Found> {
     if services.programs.is_empty() {
-        return Ok(0);
+        return Ok(Found::default());
     }
     // This also tells the kernel side which thread is the agent.
     let mut identifier = Identifier::attach(ebpf, cookie)?;
     identifier.inode(&File::open("/proc/self/stat")?)?;
     // Open until the end, so that the addresses stay valid.
-    let files: Vec<File> = services
+    let files: Vec<(File, u32)> = services
         .found
         .iter()
-        .filter_map(|path| File::open(path).ok())
+        .filter_map(|(path, &class)| Some((File::open(path).ok()?, class)))
         .collect();
     let executables = files
         .iter()
-        .map(|file| identifier.inode(file))
+        .map(|(file, class)| Ok((identifier.inode(file)?, *class)))
         .collect::<Result<_>>()?;
     drop(identifier);
 
@@ -68,25 +74,29 @@ pub fn add_running(ebpf: &mut Ebpf, cookie: u64, services: &Restrictions) -> Res
 struct Scanner<'a> {
     map: Array<&'a mut MapData, TaskScan>,
     services: &'a Restrictions,
-    /// Inodes of the services on this machine.
-    executables: HashSet<InodeAddress>,
+    /// Class of the services on this machine, by inode.
+    executables: HashMap<InodeAddress, u32>,
 }
 
 impl Scanner<'_> {
-    fn add_all(&mut self) -> Result<usize> {
+    fn add_all(&mut self) -> Result<Found> {
         // Children of a process that was added are followed. The second pass
         // finds those that were created between listing and adding their parent.
-        let mut found = HashSet::new();
+        let mut found = HashMap::new();
         for _ in 0..2 {
-            for pid in self.service_processes()? {
-                self.add_threads(pid)?;
-                found.insert(pid);
+            for (pid, class) in self.service_processes()? {
+                self.add_threads(pid, class)?;
+                found.insert(pid, class);
             }
         }
-        Ok(found.len())
+        let count = |class| found.values().filter(|&&found| found == class).count();
+        Ok(Found {
+            services: count(CLASS_SERVICE),
+            apps: count(CLASS_APP),
+        })
     }
 
-    fn add_threads(&mut self, pid: i32) -> Result<()> {
+    fn add_threads(&mut self, pid: i32, class: u32) -> Result<()> {
         // Errors only mean that the process or thread has ended.
         let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
             return Ok(());
@@ -94,18 +104,19 @@ impl Scanner<'_> {
         for thread in threads.flatten() {
             let id = thread.file_name().to_str().and_then(|id| id.parse().ok());
             if let Some(id) = id {
-                let scan = self.scan(id, true)?;
+                let scan = self.scan(id, class)?;
                 ensure!(scan.failed == 0, "there are too many threads");
             }
         }
         Ok(())
     }
 
-    /// Asks the kernel side about a thread, and optionally to restrict it.
-    fn scan(&mut self, thread: i32, restrict: bool) -> Result<TaskScan> {
+    /// Asks the kernel side about a thread, and to restrict it unless `class` is
+    /// zero.
+    fn scan(&mut self, thread: i32, class: u32) -> Result<TaskScan> {
         let request = TaskScan {
             executable: 0,
-            restrict: restrict.into(),
+            restrict: class,
             failed: 0,
         };
         self.map.set(0, &request, 0)?;
@@ -115,10 +126,10 @@ impl Scanner<'_> {
         Ok(self.map.get(&0, 0)?)
     }
 
-    /// Processes that are a service, or descend from one.
-    fn service_processes(&mut self) -> Result<Vec<i32>> {
+    /// Processes that are a service or descend from one, with their class.
+    fn service_processes(&mut self) -> Result<Vec<(i32, u32)>> {
         let mut parents = HashMap::new();
-        let mut found = HashSet::new();
+        let mut found = HashMap::new();
         for entry in fs::read_dir("/proc").context("cannot list processes")? {
             let name = entry?.file_name();
             let Some(pid) = name.to_str().and_then(|name| name.parse::<i32>().ok()) else {
@@ -129,12 +140,12 @@ impl Scanner<'_> {
             };
             if let Some((comm, parent)) = parse_stat(&stat) {
                 parents.insert(pid, parent);
-                let executable = self.scan(pid, false)?.executable;
+                let executable = self.scan(pid, 0)?.executable;
                 // A process can change its name, and a file can be replaced by an
                 // upgrade or be in a container. So check both.
-                if self.services.is_service_name(comm) || self.executables.contains(&executable) {
-                    found.insert(pid);
-                }
+                let by_file = self.executables.get(&executable).copied().unwrap_or(0);
+                let class = by_file.max(self.services.class_of_name(comm));
+                found.insert(pid, class);
             }
         }
 
@@ -143,24 +154,24 @@ impl Scanner<'_> {
             "/proc hides the processes of others, probably because of hidepid="
         );
 
-        let descends_from_service = |&pid: &i32| {
+        // The strictest class of a process and its ancestors.
+        let class_of = |pid: i32| {
+            let mut class = 0;
             let mut current = pid;
             // Bounded, in case processes changed while they were listed.
             for _ in 0..parents.len() {
-                if found.contains(&current) {
-                    return true;
-                }
+                class = class.max(found.get(&current).copied().unwrap_or(0));
                 match parents.get(&current) {
                     Some(&parent) => current = parent,
                     None => break,
                 }
             }
-            false
+            class
         };
         Ok(parents
             .keys()
-            .copied()
-            .filter(descends_from_service)
+            .map(|&pid| (pid, class_of(pid)))
+            .filter(|&(_, class)| class != 0)
             .collect())
     }
 }

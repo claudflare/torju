@@ -52,13 +52,19 @@ pub type InodeAddress = u64;
 /// Address of a `struct task_struct`, which identifies a thread while it exists.
 pub type TaskAddress = u64;
 
+/// An application, such as one that runs on Node.js. The value of a program in
+/// `SERVICES`, and of what it starts. Stricter classes have higher values.
+pub const CLASS_APP: u32 = 1;
+/// A web server or PHP.
+pub const CLASS_SERVICE: u32 = 2;
+
 /// What the agent and the `task_getpgid` program tell each other.
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct TaskScan {
     /// Inode of the program that the thread runs, or zero.
     pub executable: InodeAddress,
-    /// Set by the agent: whether to restrict the thread.
+    /// Set by the agent: `CLASS_*` to restrict the thread, or zero.
     pub restrict: u32,
     /// Whether the last request to restrict a thread failed.
     pub failed: u32,

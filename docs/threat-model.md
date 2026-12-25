@@ -40,8 +40,15 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 ## Limitations
 
 - There is no protection before the agent starts at boot, or while it restarts.
-- Only the services listed in `[services]` are restricted: by default, common web
-  servers and PHP-FPM. Applications in Node.js, Python or Java are not.
+- Only the programs listed in `[services]` are followed. By default, these are
+  common web servers and PHP, whose tools are blocked, and applications on Node.js
+  and Java, whose tools are only reported unless `service-apps = "block"`.
+  Applications in Python, Ruby or Go are not followed.
+- Node.js installed with nvm for a user other than root must be added with its
+  path, and so must a Java that comes with an application, as with Elasticsearch.
+- With `service-apps`, everything that runs on Node.js or Java counts as an
+  application, including `npm`, build tools and editors. On a development machine,
+  this causes many reports.
 - `torju check` shows which services it found. A service in an unusual directory
   must be added to `[services]`. If it has a usual name, it is restricted when the
   agent starts, but no longer after the service restarts.

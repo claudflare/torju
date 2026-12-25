@@ -15,6 +15,7 @@ use std::{collections::BTreeMap, io::Write as _, path::PathBuf};
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
+use torju_common::CLASS_SERVICE;
 
 use crate::{
     config::Config,
@@ -64,8 +65,13 @@ fn check(policy: &Policy) -> Result<()> {
             stdout,
             "\nServices on this machine, and rules for what they start:"
         )?;
-        for program in &restrictions.found {
-            writeln!(stdout, "service {program}")?;
+        for (program, &class) in &restrictions.found {
+            if class == CLASS_SERVICE {
+                writeln!(stdout, "service {program}")?;
+            } else {
+                let limit = format!("{:?}", policy.app_action_limit()).to_lowercase();
+                writeln!(stdout, "app     {program}  (at most: {limit})")?;
+            }
         }
         if restrictions.found.is_empty() {
             writeln!(stdout, "none found")?;

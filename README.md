@@ -38,6 +38,12 @@ Apache. They do not run the exploit. Torju limits what an attacker can do next,
 but code that runs inside PHP, such as a web shell, can still read and write
 files. Install the updates too.
 
+Applications that run on **Node.js or Java** are followed in the same way, but
+what they start is only reported by default: many use such tools on purpose, and
+so do `npm` and other development tools. Set `service-apps = "block"` to treat
+them like web servers. Code that runs inside the application itself is not
+affected.
+
 You can add rules for your own paths, and switch each protection to alert-only
 or off.
 
@@ -106,8 +112,8 @@ action = "allow"
 
 The longest matching path wins. A rule that allows a single program, such as
 `/usr/bin/curl`, also lets web servers and PHP start it. `sudo torju check`
-validates the file and prints the resulting rules, with the web servers and PHP
-versions it found. Torju ignores rules that would block essential
+validates the file and prints the resulting rules, with the web servers, PHP
+versions and applications it found. Torju ignores rules that would block essential
 programs such as the shell or the init system. Restart the service to apply
 changes.
 
@@ -121,7 +127,7 @@ changes.
 ## Roadmap
 
 1. **Program execution**: path rules, memfd *(done)*
-2. **Process ancestry**: restrict what web servers and PHP can start *(done)*
+2. **Process ancestry**: restrict what web servers, PHP, Node.js and Java can start *(done)*
 3. **Close the known gaps**: the dynamic loader, libraries, interpreters
 4. **Sensitive files**: SSH keys, `/etc/shadow`, cron and systemd units
 5. **Outbound connections**: reverse shells and command-and-control traffic

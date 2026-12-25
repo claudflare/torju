@@ -99,6 +99,8 @@ pub struct Policy {
     patterns: BTreeMap<Vec<u8>, usize>,
     unresolvable_path: Action,
     services: ServicePolicy,
+    /// The strictest action for what applications start.
+    app_action_limit: Action,
     findings: Vec<Finding>,
 }
 
@@ -135,6 +137,11 @@ impl Policy {
                 .action()
                 .unwrap_or(Action::Allow),
             services: ServicePolicy::default(),
+            app_action_limit: config
+                .builtin
+                .service_apps
+                .action()
+                .unwrap_or(Action::Allow),
             findings: Vec::new(),
         };
 
@@ -193,6 +200,7 @@ impl Policy {
             .collect();
         self.services = ServicePolicy::new(
             &config.services,
+            config.builtin.service_apps.action().is_some(),
             shells,
             tools,
             essential,
@@ -397,6 +405,10 @@ impl Policy {
         kernel_action(self.unresolvable_path)
     }
 
+    pub fn app_action_limit(&self) -> Action {
+        self.app_action_limit
+    }
+
     pub fn findings(&self) -> &[Finding] {
         &self.findings
     }
@@ -447,7 +459,7 @@ pub fn essential_programs() -> impl Iterator<Item = PathBuf> {
         .filter_map(|program| Path::new(program).canonicalize().ok())
 }
 
-fn kernel_action(action: Action) -> u32 {
+pub fn kernel_action(action: Action) -> u32 {
     match action {
         Action::Allow => ACTION_ALLOW,
         Action::Alert => ACTION_ALERT,

@@ -79,6 +79,13 @@ their processes in this way. Torju keeps a table of marked threads instead:
   io_uring keeps threads in memory after they end, so any user could fill the
   table. It is still used for threads whose creation fails.
 
+Each mark has a class. Web servers and PHP are in the stricter one. For
+applications on Node.js or Java, `service-apps` limits what the rules can do, by
+default to reporting. A thread can only move to a stricter class: a web server
+started by an application is restricted like any other, and an application started
+by PHP stays restricted like PHP. An application may start its own program again
+without a report, because Node.js does this to use several processors.
+
 The table has room for as many threads as the kernel allows. If it is full
 anyway, because that limit was raised later, creating a thread fails, as it does
 when any other limit on processes is reached.

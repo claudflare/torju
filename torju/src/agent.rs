@@ -25,7 +25,13 @@ use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use torju_common::RuleValue;
 
 use crate::{
-    btf, config::Config, event, marks::AllMarks, output::Output, policy::Policy, processes,
+    btf,
+    config::Config,
+    event,
+    marks::AllMarks,
+    output::Output,
+    policy::{Policy, kernel_action},
+    processes::{self, Found},
     tries::Trie,
 };
 
@@ -112,8 +118,10 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     }
     // The programs above follow services that start from now on.
     match processes::add_running(&mut ebpf, cookie, &policy.restrictions()) {
-        Ok(count) => {
-            output.log(format_args!("found {count} running processes of services"));
+        Ok(Found { services, apps }) => {
+            output.log(format_args!(
+                "found {services} running processes of services and {apps} of applications"
+            ));
         }
         Err(error) => {
             output.log(format_args!(
@@ -173,9 +181,8 @@ impl Lists {
         output: &mut Output,
     ) -> Result<()> {
         let mut restrictions = policy.restrictions();
-        let services = std::mem::take(&mut restrictions.programs);
         self.services
-            .set(services.into_iter().map(|p| (p, 1)).collect())?;
+            .set(std::mem::take(&mut restrictions.programs))?;
         self.service_rules
             .set(std::mem::take(&mut restrictions.rules))?;
         self.marks
@@ -218,8 +225,10 @@ fn max_threads() -> u32 {
 fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
     let offsets = btf::kernel_offsets()?;
     let unresolvable_path_action = policy.unresolvable_path_action();
+    let app_action_limit = kernel_action(policy.app_action_limit());
     let mut loader = EbpfLoader::new();
     loader.override_global("UNRESOLVABLE_PATH_ACTION", &unresolvable_path_action, true);
+    loader.override_global("APP_ACTION_LIMIT", &app_action_limit, true);
     loader.override_global("IDENTIFY_COOKIE", &cookie, true);
     loader.map_max_entries("SERVICE_TASKS", max_threads());
     for (name, offset) in &offsets {

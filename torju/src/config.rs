@@ -63,6 +63,8 @@ pub struct Builtin {
     pub service_tools: Mode,
     /// Shells and interpreters, when started by a service.
     pub service_shells: Mode,
+    /// How strictly the two above apply to applications: at most this action.
+    pub service_apps: Mode,
     /// Executables that may run programs from memory or from a filesystem that
     /// is not mounted, when started by root. Container runtimes do this to
     /// protect themselves (CVE-2019-5736).
@@ -78,6 +80,9 @@ impl Default for Builtin {
             service_tools: Mode::Block,
             // PHP's mail() and many applications need a shell.
             service_shells: Mode::Alert,
+            // Unlike web servers, many applications start tools on purpose, and
+            // administrators and developers use the same runtimes.
+            service_apps: Mode::Alert,
             trusted_runtimes: [
                 "/usr/bin/runc",
                 "/usr/sbin/runc",
@@ -101,6 +106,8 @@ impl Default for Builtin {
 pub struct Services {
     /// Services to restrict, with everything they start.
     pub programs: Vec<String>,
+    /// Applications, to which `service_apps` applies.
+    pub apps: Vec<String>,
     pub tools: Vec<String>,
     pub shells: Vec<String>,
 }
@@ -131,6 +138,18 @@ impl Default for Services {
                 "/opt/cpanel/*/root/usr/sbin/php-fpm",
                 "/opt/cpanel/*/root/usr/bin/lsphp",
                 "/opt/plesk/php/*/sbin/php-fpm",
+            ]),
+            apps: list(&[
+                "node",
+                "nodejs",
+                "/root/.nvm/versions/node/*/bin/node",
+                "/opt/bitnami/node/bin/node",
+                "java",
+                "/usr/lib/jvm/*/bin/java",
+                "/usr/lib/jvm/*/jre/bin/java",
+                "/usr/java/*/bin/java",
+                "/opt/java/openjdk/bin/java",
+                "/opt/bitnami/java/bin/java",
             ]),
             tools: list(&[
                 "wget",

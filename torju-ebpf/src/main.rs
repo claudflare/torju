@@ -15,18 +15,18 @@ use aya_ebpf::{
     programs::{BtfTracePointContext, LsmContext},
 };
 use torju_common::{
-    ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, COMM_LEN, ExecEvent, FLAG_EXEMPT_TRUSTED_CALLERS,
-    InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH,
-    RuleValue, TaskAddress, TaskScan,
+    ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, CLASS_APP, COMM_LEN, ExecEvent,
+    FLAG_EXEMPT_TRUSTED_CALLERS, InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_TOO_MANY_THREADS,
+    RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress, TaskScan,
 };
 
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
 
-/// The thread is executing a service, which can still fail.
-const SERVICE_STARTING: u32 = 1;
-/// The thread is a service, or was started by one.
-const SERVICE_ACTIVE: u32 = 2;
+/// Position of the class that a thread is about to get in a `SERVICE_TASKS` value.
+const STARTING_SHIFT: u32 = 8;
+/// The class that a thread already has.
+const ACTIVE_MASK: u32 = (1 << STARTING_SHIFT) - 1;
 
 const NO_RULE: RuleValue = RuleValue {
     rule_id: 0,
@@ -58,7 +58,8 @@ static MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024
 #[map]
 static TRUSTED_CALLERS: HashMap<InodeAddress, u32> = HashMap::with_max_entries(64, 0);
 
-/// Paths of the services whose descendants are restricted.
+/// Class of the services and applications whose descendants are restricted, by
+/// path.
 #[map]
 static SERVICES: LpmTrie<[u8; RULE_PATH_LEN], u32> = LpmTrie::with_max_entries(1024, 0);
 
@@ -70,8 +71,10 @@ static SERVICE_RULES: LpmTrie<[u8; RULE_PATH_LEN], RuleValue> = LpmTrie::with_ma
 #[map]
 static SERVICE_MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024, 0);
 
-/// Threads of the services and of everything they started: `SERVICE_STARTING` or
-/// `SERVICE_ACTIVE`.
+/// Threads of the services and applications, and of everything they started.
+///
+/// The low bits are the `CLASS_*` of the thread. The bits above are the class it
+/// gets if the program it is executing starts, which can still fail.
 ///
 /// Looking at the parents of a process instead would not be enough: a process
 /// whose parent exits is adopted by init.
@@ -119,6 +122,10 @@ static DROPPED_EVENTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 /// Action to take when a program's path cannot be resolved.
 #[unsafe(no_mangle)]
 static UNRESOLVABLE_PATH_ACTION: Global<u32> = Global::new(ACTION_BLOCK);
+
+/// The strictest action for what applications start.
+#[unsafe(no_mangle)]
+static APP_ACTION_LIMIT: Global<u32> = Global::new(ACTION_ALERT);
 
 #[lsm(hook = "bprm_check_security")]
 pub fn bprm_check_security(ctx: LsmContext) -> i32 {
@@ -189,36 +196,10 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
         }
         true
     });
-    // SAFETY: as for `RULES` and `MARKED`.
-    unsafe {
-        let key = &*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>();
-        let task = kernel::current_task_address();
-        let state = SERVICE_TASKS.get(&task).copied().unwrap_or(0);
-        if state == SERVICE_ACTIVE {
-            if let Some(by_path) = SERVICE_RULES.get(key)
-                && by_path.action > rule.action
-            {
-                rule = *by_path;
-            }
-            if let Some(inode) = kernel::file_inode(file)
-                && let Some(by_mark) = SERVICE_MARKED.get(&inode)
-                && by_mark.action > rule.action
-            {
-                rule = *by_mark;
-            }
-        } else if state == SERVICE_STARTING && kernel::is_interpreter(bprm) {
-            // This is the interpreter of the service, not something it started.
-        } else if SERVICES.get(key).is_some() {
-            if !track(task, SERVICE_STARTING) {
-                rule = RuleValue {
-                    rule_id: RULE_TOO_MANY_THREADS,
-                    ..unresolvable()
-                };
-            }
-        } else if state == SERVICE_STARTING {
-            // An earlier attempt failed.
-            let _ = SERVICE_TASKS.remove(&task);
-        }
+    // SAFETY: `scratch` holds the path, as above.
+    let restricted = unsafe { check_service(bprm, file, scratch) };
+    if restricted.action > rule.action {
+        rule = restricted;
     }
     if !complete {
         rule = unresolvable();
@@ -240,6 +221,71 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
     }
 
     report(&rule, Some((scratch, path_len)));
+    rule
+}
+
+/// Finds the rule for programs that a service starts, and follows new services.
+///
+/// # Safety
+///
+/// `scratch` must be a valid `SCRATCH` entry that holds the path of `file`.
+#[inline(always)]
+unsafe fn check_service(bprm: *const u8, file: *const u8, scratch: *const Scratch) -> RuleValue {
+    let mut rule = NO_RULE;
+    // SAFETY: `Scratch` starts with the same layout as the key. Values are only
+    // read, and the agent replaces them as a whole.
+    let key = unsafe { &*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>() };
+    let task = kernel::current_task_address();
+    // SAFETY: as above.
+    let state = unsafe { SERVICE_TASKS.get(&task) }.copied().unwrap_or(0);
+    let active = state & ACTIVE_MASK;
+    let mut starting = state >> STARTING_SHIFT;
+    if starting != 0 && !kernel::is_interpreter(bprm) {
+        // An earlier attempt failed.
+        starting = 0;
+        if active == 0 {
+            let _ = SERVICE_TASKS.remove(&task);
+        } else {
+            track(task, active);
+        }
+    }
+
+    // An application may start its own program again, as Node.js does to use
+    // several processors.
+    let inode = kernel::file_inode(file).unwrap_or(0);
+    let is_same_app =
+        active == CLASS_APP && inode != 0 && kernel::current_executable() == Some(inode);
+    if active != 0 && !is_same_app {
+        // SAFETY: as above.
+        unsafe {
+            if let Some(by_path) = SERVICE_RULES.get(key) {
+                rule = *by_path;
+            }
+            if let Some(by_mark) = SERVICE_MARKED.get(&inode)
+                && by_mark.action > rule.action
+            {
+                rule = *by_mark;
+            }
+        }
+        let limit = APP_ACTION_LIMIT.load();
+        if active == CLASS_APP && rule.action > limit {
+            rule.action = limit;
+        }
+    }
+
+    // Nothing above applies to the interpreter of a new service: that is a part
+    // of the service, not something it started.
+    let class = SERVICES.get(key).copied().unwrap_or(0);
+    if class > active
+        && class > starting
+        && !track(task, active | class << STARTING_SHIFT)
+        && rule.action < ACTION_BLOCK
+    {
+        rule = RuleValue {
+            rule_id: RULE_TOO_MANY_THREADS,
+            ..unresolvable()
+        };
+    }
     rule
 }
 
@@ -265,9 +311,11 @@ pub fn file_fcntl(ctx: LsmContext) -> i32 {
 pub fn bprm_committed_creds(_ctx: LsmContext) -> i32 {
     let task = kernel::current_task_address();
     // SAFETY: the value is copied.
-    if unsafe { SERVICE_TASKS.get(&task) }.copied() == Some(SERVICE_STARTING) {
+    let state = unsafe { SERVICE_TASKS.get(&task) }.copied().unwrap_or(0);
+    let starting = state >> STARTING_SHIFT;
+    if starting != 0 {
         // Replaces an existing entry, which does not need room in the map.
-        track(task, SERVICE_ACTIVE);
+        track(task, starting);
     }
     0
 }
@@ -282,13 +330,14 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
     let child: TaskAddress = ctx.arg(0);
     // SAFETY: the value is copied.
     let state = unsafe { SERVICE_TASKS.get(&kernel::current_task_address()) }.copied();
-    if state != Some(SERVICE_ACTIVE) {
+    let active = state.unwrap_or(0) & ACTIVE_MASK;
+    if active == 0 {
         // Kernels before 6.1.63 can fail to remove an entry. The thread that gets
         // the same address must not inherit it.
         let _ = SERVICE_TASKS.remove(&child);
         return 0;
     }
-    if !track(child, SERVICE_ACTIVE) {
+    if !track(child, active) {
         // Too many threads to track. Fail like any other process limit would,
         // rather than let a child escape.
         return -EAGAIN;
@@ -328,8 +377,10 @@ pub fn task_getpgid(ctx: LsmContext) -> i32 {
         // calls.
         unsafe {
             (*scan).executable = kernel::executable(task as *const u8).unwrap_or(0);
-            if (*scan).restrict != 0 {
-                (*scan).failed = u32::from(!track(task, SERVICE_ACTIVE));
+            let class = (*scan).restrict;
+            let state = SERVICE_TASKS.get(&task).copied().unwrap_or(0);
+            if class > state & ACTIVE_MASK {
+                (*scan).failed = u32::from(!track(task, class));
             }
         }
     }

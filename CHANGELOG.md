@@ -12,6 +12,8 @@ project follows [Semantic Versioning](https://semver.org).
   in memory, and programs whose location cannot be determined.
 - Block download and network tools started by a web server or PHP, and report
   shells and interpreters started by them.
+- Report the same for applications on Node.js and Java, or block it with
+  `service-apps`.
 - Custom rules to block, allow or report programs by path.
 - Events as JSON lines on standard output.
 - `torju check` to validate a configuration.

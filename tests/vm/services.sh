@@ -2,7 +2,7 @@
 # Checks which programs count as a service, and what applies to those they start.
 source "$(dirname "$0")/lib.sh"
 
-for dir in /opt /srv /usr/local/bin /usr/local/sbin /usr/local/lib; do
+for dir in /opt /srv /usr/lib/jvm /usr/local/bin /usr/local/sbin /usr/local/lib; do
     mkdir -p $dir
     mount -t tmpfs -o mode=755 tmpfs $dir
 done
@@ -16,6 +16,15 @@ cp /bin/bash $nginx
 cp /bin/bash $remi
 printf '#!/bin/bash\neval "$1"\n' >$script
 chmod +x $script
+
+# Applications, which are copies of bash too.
+node=/usr/local/bin/node
+java=/usr/lib/jvm/java-21/bin/java
+mkdir -p ${java%/*}
+cp /bin/bash $node
+cp /bin/bash $java
+printf '#!%s\neval "$1"\n' $node >/srv/app.js
+chmod +x /srv/app.js
 
 # An unusual interpreter, multi-call programs, and a link that will change.
 cp /bin/bash /usr/local/lib/platform-python3.6
@@ -52,6 +61,15 @@ allowed "service that is a script" $script 'curl --version && sh -c true'
 allowed "links" sh -c "$python -c true && $nc && $ash -c true && busybox wget --help"
 allowed "tool after a failed start of a service" fails_then $broken /usr/bin/curl --version
 allowed "tool under another path" under_another_path
+
+for app in $node $java /srv/app.js; do
+    [ $app = /srv/app.js ] && flag= || flag=-c
+    allowed "$app" $app $flag 'curl --version && sh -c true'
+done
+as_nginx() { unshare -rm $node -c "mount --bind /srv/as-nginx $nginx; $nginx; exit \$?"; }
+printf '#!/usr/bin/curl --version\n' >/srv/as-nginx
+chmod +x /srv/as-nginx
+allowed "application that pretends to start a service" as_nginx
 
 echo "== services that are already running"
 # Runs a service that waits before it starts a tool, and reports whether it could.
@@ -160,6 +178,47 @@ allowed "tool after a failed start of a service" fails_then $broken /usr/bin/cur
 allowed "tool outside of services" curl --version
 allowed "interpreter behind a link" $nginx -c "$python -c true"
 logged "event for it" '"action":"alert","rule":"service-shells","path":"/usr/local/lib/platform-python3.6"'
+stop
+
+echo "== applications, default policy"
+start
+allowed "tool" $java -c 'curl --version'
+logged "event for it" '"action":"alert","rule":"service-tools","path":"/usr/bin/curl".*"comm":"java"'
+allowed "shell" $node -c '/bin/sh -c true'
+logged "event for it" '"action":"alert","rule":"service-shells".*"comm":"node"'
+allowed "script" /srv/app.js 'curl --version'
+logged "event for it" '"action":"alert","rule":"service-tools".*"comm":"app.js"'
+denied "tool of a web server that an application started" $node -c "$nginx -c 'curl --version; exit \$?'; exit \$?"
+denied "tool of an application that a web server started" $nginx -c "$node -c 'curl --version; exit \$?'; exit \$?"
+stop
+
+waiting $java; start
+allowed "tool, already running" tool_ran
+logged "event for it" '"action":"alert","rule":"service-tools","path":"/usr/bin/curl".*"comm":"java"'
+stop
+
+echo "== applications, not only reported"
+printf '[builtin]\nservice-shells = "block"\nservice-apps = "block"\n' >$work/config.toml
+start --config $work/config.toml
+for app in $node $java; do
+    denied "tool, $app" $app -c 'curl --version; exit $?'
+    denied "shell, $app" $app -c 'sh -c true; exit $?'
+done
+allowed "its own program" $node -c "$node -c true"
+denied "tool of its own program" $node -c "$node -c 'curl --version; exit \$?'; exit \$?"
+denied "another runtime" $java -c "$node -c true; exit \$?"
+denied "tool that pretends to be the interpreter of a service" as_nginx
+stop
+waiting $node; start --config $work/config.toml
+denied "tool, already running" tool_ran
+stop
+
+echo "== applications off"
+printf '[builtin]\nservice-apps = "off"\n' >$work/config.toml
+start --config $work/config.toml
+allowed "tool" $node -c 'curl --version'
+denied "tool of a web server" $nginx -c 'curl --version; exit $?'
+if grep -q '"comm":"node"' $work/events; then fail "nothing is reported"; else pass "nothing is reported"; fi
 stop
 
 echo "== shells off"

@@ -27,6 +27,12 @@ service-tools = "block"
 # a shell or another interpreter.
 service-shells = "alert"
 
+# Whether the two protections above also apply to applications that run on Node.js
+# or Java. "alert" only reports, "block" treats them like web servers, and "off"
+# ignores them. Administrators and developers run the same programs, for example
+# with npm, and are treated the same way.
+service-apps = "alert"
+
 # Programs allowed to run others from memory, or from a filesystem that is not
 # mounted, when started by root. Container runtimes need this. Rootless containers are not covered: if you use them and
 # they fail to start, set memfd and unresolvable-path to "alert".
@@ -61,6 +67,17 @@ programs = [
     "/opt/cpanel/*/root/usr/sbin/php-fpm",
     "/opt/cpanel/*/root/usr/bin/lsphp",
     "/opt/plesk/php/*/sbin/php-fpm",
+]
+apps = [
+    "node", "nodejs",
+    "/root/.nvm/versions/node/*/bin/node",
+    "/opt/bitnami/node/bin/node",
+    "java",
+    "/usr/lib/jvm/*/bin/java",
+    "/usr/lib/jvm/*/jre/bin/java",
+    "/usr/java/*/bin/java",
+    "/opt/java/openjdk/bin/java",
+    "/opt/bitnami/java/bin/java",
 ]
 # The last ones are the dynamic loader, which can start any other program.
 tools = [

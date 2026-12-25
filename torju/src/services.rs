@@ -5,13 +5,13 @@
 //! another alternative. So the lists are looked up again regularly.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Result, ensure};
-use torju_common::{ACTION_ALLOW, COMM_LEN, RuleValue};
+use torju_common::{ACTION_ALLOW, CLASS_APP, CLASS_SERVICE, COMM_LEN, RuleValue};
 
 use crate::{
     config::Services,
@@ -45,6 +45,8 @@ const COMM_MAX: usize = COMM_LEN - 1;
 #[derive(Debug, Default)]
 pub struct ServicePolicy {
     programs: Vec<Entry>,
+    /// Applications. Empty if they are left alone.
+    apps: Vec<Entry>,
     shells: Vec<Entry>,
     tools: Vec<Entry>,
     /// What to do with each kind. `None` leaves it alone.
@@ -59,16 +61,16 @@ pub struct ServicePolicy {
 /// What the lists mean on this machine at the moment.
 #[derive(Debug, Default)]
 pub struct Restrictions {
-    /// Patterns of the services.
-    pub programs: BTreeSet<Vec<u8>>,
+    /// Class of the services and applications, by pattern.
+    pub programs: BTreeMap<Vec<u8>, u32>,
     /// Rules for what a service starts, by pattern.
     pub rules: BTreeMap<Vec<u8>, RuleValue>,
     /// Existing files with a rule. If one is listed twice, the first counts.
     pub marks: Vec<(String, RuleValue)>,
-    /// Existing services.
-    pub found: BTreeSet<String>,
-    /// Names of the services, for processes that are already running.
-    names: Vec<String>,
+    /// Class of the existing services and applications, by path.
+    pub found: BTreeMap<String, u32>,
+    /// Their names, for processes that are already running.
+    names: Vec<(String, u32)>,
     pub findings: Vec<Finding>,
 }
 
@@ -91,6 +93,7 @@ struct Program {
 impl ServicePolicy {
     pub fn new(
         config: &Services,
+        with_apps: bool,
         shells_value: Option<RuleValue>,
         tools_value: Option<RuleValue>,
         essential: Vec<PathBuf>,
@@ -117,6 +120,11 @@ impl ServicePolicy {
         };
         Self {
             programs: parse("programs", &config.programs, &default.programs),
+            apps: if with_apps {
+                parse("apps", &config.apps, &default.apps)
+            } else {
+                Vec::new()
+            },
             shells: parse("shells", &config.shells, &default.shells),
             tools: parse("tools", &config.tools, &default.tools),
             shells_value,
@@ -168,8 +176,10 @@ impl ServicePolicy {
             }
         }
 
-        for entry in &self.programs {
-            self.add_service(entry, &mut dirs, &shell_files, &mut result);
+        for (entries, class) in [(&self.programs, CLASS_SERVICE), (&self.apps, CLASS_APP)] {
+            for entry in entries {
+                self.add_service(entry, class, &mut dirs, &shell_files, &mut result);
+            }
         }
         result.limit();
         result
@@ -195,27 +205,34 @@ impl ServicePolicy {
     fn add_service(
         &self,
         entry: &Entry,
+        class: u32,
         dirs: &mut Dirs,
         shell_files: &HashSet<String>,
         result: &mut Restrictions,
     ) {
         let paths = entry.expand(dirs);
-        let programs = self.existing(&paths, dirs);
-        // For example the Python of a virtual environment, which is a link to
-        // the one that the whole system uses.
-        let shared = programs.iter().find(|program| {
-            program.target != program.listed
-                && (program.is_multi_call_link() || shell_files.contains(&program.target))
+        let mut programs = self.existing(&paths, dirs);
+        result.note_if_missing(entry, &programs);
+        let count = programs.len();
+        programs.retain(|program| {
+            let Program { listed, target } = program;
+            // For example the Python of a virtual environment, which is a link to
+            // the one that the whole system uses.
+            let is_shared = !entry.is_default && target != listed && shell_files.contains(target);
+            let is_listed = pattern(target).is_ok_and(|p| result.programs.contains_key(&p));
+            let is_usable = !program.is_multi_call_link() && (!is_shared || is_listed);
+            if !is_usable && !entry.is_default {
+                result.problem(format_args!(
+                    "{listed} is ignored, because it leads to {target}, which other programs use \
+                     too. List the script that starts the service instead"
+                ));
+            }
+            is_usable
         });
-        if let Some(Program { listed, target }) = shared {
-            result.problem(format_args!(
-                "{listed} is ignored, because it leads to {target}, which other programs use too. \
-                 List the script that starts the service instead"
-            ));
+        if programs.is_empty() && count > 0 {
             return;
         }
 
-        result.note_if_missing(entry, &programs);
         let targets = programs.into_iter().map(|program| program.target);
         let targets: Vec<String> = targets.collect();
         for path in paths.iter().chain(&targets) {
@@ -231,11 +248,21 @@ impl ServicePolicy {
                 result.problem(format_args!("{program} cannot be restricted"));
                 return;
             }
-            result.programs.insert(pattern);
+            // The class of the first list applies, which is stricter.
+            result.programs.entry(pattern).or_insert(class);
         }
-        result.found.extend(targets);
+        for target in targets {
+            result.found.entry(target).or_insert(class);
+        }
         if let Some((_, name)) = entry.paths[0].rsplit_once('/') {
-            result.names.push(name.to_owned());
+            result.names.push((name.to_owned(), class));
+            if name == "node" {
+                // Recent versions rename their first thread.
+                let names = ["node-MainThread", "MainThread"];
+                result
+                    .names
+                    .extend(names.map(|name| (name.to_owned(), class)));
+            }
         }
     }
 
@@ -261,13 +288,17 @@ impl ServicePolicy {
 }
 
 impl Restrictions {
-    /// Whether a running process with this name is probably a service.
-    pub fn is_service_name(&self, comm: &[u8]) -> bool {
+    /// Class of a running process, judging by its name, or zero.
+    pub fn class_of_name(&self, comm: &[u8]) -> u32 {
         let cut = |name: &[u8]| name[..name.len().min(COMM_MAX)].to_vec();
-        self.names.iter().any(|name| match name.strip_suffix('*') {
-            Some(prefix) => comm.starts_with(&cut(prefix.as_bytes())),
-            None => comm == cut(name.as_bytes()),
-        })
+        let matching = self
+            .names
+            .iter()
+            .filter(|(name, _)| match name.strip_suffix('*') {
+                Some(prefix) => comm.starts_with(&cut(prefix.as_bytes())),
+                None => comm == cut(name.as_bytes()),
+            });
+        matching.map(|&(_, class)| class).max().unwrap_or(0)
     }
 
     fn add_rule(&mut self, path: &str, value: RuleValue) {
@@ -444,7 +475,8 @@ mod tests {
         let uid = fs::metadata("/proc/self").unwrap().uid();
         let config = toml::from_str(config).unwrap();
         let essential = vec![PathBuf::from("/bin/sh").canonicalize().unwrap()];
-        let policy = ServicePolicy::new(&config, shells, tools, essential, uid, &mut findings);
+        let policy =
+            ServicePolicy::new(&config, true, shells, tools, essential, uid, &mut findings);
         let mut result = policy.resolve(exceptions.iter().cloned());
         result.findings.append(&mut findings);
         result
@@ -465,8 +497,14 @@ mod tests {
         mark.map_or(ACTION_NONE, |(_, value)| value.action)
     }
 
+    fn class(result: &Restrictions, path: &str) -> u32 {
+        let mut programs = result.programs.iter();
+        let found = programs.find(|(p, _)| matches(p, path.as_bytes()));
+        found.map_or(0, |(_, &class)| class)
+    }
+
     fn is_service(result: &Restrictions, path: &str) -> bool {
-        result.programs.iter().any(|p| matches(p, path.as_bytes()))
+        class(result, path) == CLASS_SERVICE
     }
 
     fn problems(result: &Restrictions) -> usize {
@@ -548,7 +586,8 @@ mod tests {
         assert!(is_service(&result, &machine.path("php82/sbin/php-fpm")));
         // Not installed yet, or being upgraded.
         assert!(is_service(&result, &machine.path("php83/sbin/php-fpm")));
-        assert_eq!(result.found.len(), 2);
+        let found = result.found.values().filter(|&&c| c == CLASS_SERVICE);
+        assert_eq!(found.count(), 2);
         for entry in [
             "/opt/a*/x",
             "/opt/*x/y",
@@ -609,17 +648,50 @@ mod tests {
         let result = restrict(&format!("{shells}{programs}"));
         assert_eq!(problems(&result), 1, "{:?}", result.findings);
         assert!(!is_service(&result, &machine.path("python3.13")));
-        assert!(!result.is_service_name(b"venv-python"));
+        assert_eq!(result.class_of_name(b"venv-python"), 0);
         assert!(is_service(&result, &machine.path("app-1.2")));
+    }
+
+    #[test]
+    fn applications_are_a_class_of_their_own() {
+        let result = restrict("");
+        assert_eq!(class(&result, "/usr/bin/node"), CLASS_APP);
+        assert_eq!(class(&result, "/opt/java/openjdk/bin/java"), CLASS_APP);
+        // Someone who lists one as a service wants the stricter rules.
+        let result = restrict("programs = [\"node\"]");
+        assert_eq!(class(&result, "/usr/bin/node"), CLASS_SERVICE);
+        assert_eq!(result.class_of_name(b"node"), CLASS_SERVICE);
+    }
+
+    #[test]
+    fn links_to_a_listed_program_are_not_a_problem() {
+        let links = [("nodejs", "node"), ("httpd", "busybox")];
+        let machine = Machine::new("node-link", &["node", "busybox"], &links);
+        let shells = machine.list("shells", &["node", "nodejs"]);
+        let apps = machine.list("apps", &["node", "nodejs"]);
+        let result = restrict(&format!("{shells}{apps}"));
+        assert_eq!(problems(&result), 0, "{:?}", result.findings);
+        assert_eq!(class(&result, &machine.path("node")), CLASS_APP);
+
+        let programs = machine.list("programs", &["httpd"]);
+        let result = restrict(&programs);
+        assert_eq!(problems(&result), 1);
+        assert_eq!(class(&result, &machine.path("busybox")), 0);
     }
 
     #[test]
     fn processes_are_recognised_by_name() {
         let result = restrict("programs = [\"/opt/a-very-long-service\", \"php-fpm*\"]");
-        assert!(result.is_service_name(b"a-very-long-ser"));
-        assert!(result.is_service_name(b"php-fpm8.4"));
-        assert!(!result.is_service_name(b"php"));
-        assert!(!result.is_service_name(b""));
+        for (name, class) in [
+            ("a-very-long-ser", CLASS_SERVICE),
+            ("php-fpm8.4", CLASS_SERVICE),
+            ("java", CLASS_APP),
+            ("node-MainThread", CLASS_APP),
+            ("php", 0),
+            ("", 0),
+        ] {
+            assert_eq!(result.class_of_name(name.as_bytes()), class, "{name}");
+        }
     }
 
     #[test]
