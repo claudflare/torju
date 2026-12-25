@@ -57,11 +57,15 @@ run_dpkg() {
     return 1
 }
 installed() { run_dpkg -i "$package"; }
+in_image() { in_systemd unshare -m sh -c 'mount -t tmpfs tmpfs /run/systemd && dpkg --force-depends -i "$1"' sh "$1"; }
 purged() { run_dpkg --purge torju && hold; }
 old_installed() { run_dpkg -i "$old_package"; }
 # The file is new each time: if it were missing, that would look like a block.
 dropped() { cp /bin/true /tmp/x || exit 1; /tmp/x; }
 is_active() { in_systemd systemctl is-active torju; }
+# A program that an update has replaced is shown as "(deleted)".
+running_file() { [ "$(in_systemd sh -c 'readlink /proc/$(systemctl show -P MainPID torju)/exe')" = "$1" ]; }
+follow_steps() { grep '^  sudo ' $work/dpkg | sed 's/sudo //' >$work/steps; in_systemd sh -e $work/steps; }
 is_enabled() { in_systemd systemctl is-enabled torju; }
 # A second systemd sees a copy of the mounts, so change the file in there.
 lsm_list() { echo "$1" >$work/lsm; in_systemd mount --bind $work/lsm /sys/kernel/security/lsm; }
@@ -95,7 +99,6 @@ with_bpf
 allowed "removal" purged
 
 echo "== systemd is not running"
-in_image() { in_systemd unshare -m sh -c 'mount -t tmpfs tmpfs /run/systemd && dpkg --force-depends -i "$1"' sh "$1"; }
 allowed "installation" in_image "$package"
 in_systemd systemctl daemon-reload
 allowed "service after a reboot" is_enabled
@@ -133,8 +136,22 @@ in_systemd systemctl mask torju 2>/dev/null
 allowed "installation" installed
 allowed "it says so" grep -q 'service is masked' $work/dpkg
 denied "service" is_active
+allowed "the printed steps" follow_steps
+allowed "service" is_active
+in_systemd systemctl mask torju 2>/dev/null
+allowed "update while masked and running" installed
+allowed "the printed steps" follow_steps
+allowed "the new version is used" running_file /usr/sbin/torju
 allowed "removal" purged
+in_systemd systemctl mask torju 2>/dev/null
+allowed "installation" installed
 in_systemd systemctl unmask torju 2>/dev/null
+in_systemd systemctl enable --now torju 2>/dev/null
+in_systemd systemctl disable --now torju 2>/dev/null
+allowed "update while disabled" installed
+denied "disabled service" is_active
+denied "disabled service after a reboot" is_enabled
+allowed "removal" purged
 
 by_hand() {
     install -D -m 755 "$torju" /usr/local/sbin/torju
@@ -152,15 +169,24 @@ allowed "purge" run_dpkg --purge torju
 allowed "it is still used" running_program /usr/local/sbin/torju
 allowed "service after a reboot" is_enabled
 
-echo "== installed by hand before"
 allowed "installation" installed
-allowed "removal" purged
+allowed "purge" purged
 allowed "it is still used" running_program /usr/local/sbin/torju
 allowed "service after a reboot" is_enabled
+in_systemd systemctl disable --now torju 2>/dev/null
+rm /etc/systemd/system/torju.service /usr/local/sbin/torju
+hold
+allowed "installation without it" installed
+allowed "service" is_active
+by_hand # Does not restart the service.
+allowed "the package is still used" running_file /usr/sbin/torju
+allowed "removal" run_dpkg -r torju
+allowed "it is used instead" running_file /usr/local/sbin/torju
+
+echo "== installed by hand before"
 allowed "installation" installed
 allowed "it warns" grep -q 'THAT VERSION IS STILL USED' $work/dpkg
-grep '^  sudo ' $work/dpkg | sed 's/sudo //' >$work/steps
-allowed "the printed steps" in_systemd sh -e $work/steps
+allowed "the printed steps" follow_steps
 allowed "the package is used" running_program /usr/sbin/torju
 allowed "service after a reboot" is_enabled
 allowed "removal" purged
@@ -185,8 +211,35 @@ allowed "installation after a removal" installed
 allowed "service" is_active
 allowed "service after a reboot" is_enabled
 allowed "removal" purged
+allowed "installation of 0.1.0" old_installed
+in_systemd systemctl disable --now torju 2>/dev/null
+hold
+mkdir $work/no-journal
+printf '#!/bin/sh\n' >$work/no-journal/journalctl
+chmod +x $work/no-journal/journalctl
+without_journal() { in_systemd env PATH="$work/no-journal:$PATH" dpkg --force-depends -i "$package"; }
+allowed "update while disabled, with an empty journal" without_journal
+denied "disabled service" is_active
+denied "disabled service after a reboot" is_enabled
+allowed "removal" purged
+allowed "installation of 0.1.0" old_installed
+in_systemd systemctl disable torju 2>/dev/null
+allowed "update while disabled but running" without_journal
+denied "disabled service after a reboot" is_enabled
+allowed "removal" purged
+allowed "installation of 0.1.0 in an image" in_image "$old_package"
+sleep 1
+cat /etc/machine-id >$work/machine-id # Newer, as after a first boot.
+in_systemd mount --bind $work/machine-id /etc/machine-id
+in_systemd systemctl daemon-reload
+allowed "update with an empty journal" without_journal
+allowed "service" is_active
+allowed "service after a reboot" is_enabled
+in_systemd umount /etc/machine-id
+allowed "removal" purged
 without_bpf
 allowed "installation of 0.1.0 without the BPF LSM" old_installed
+denied "service" in_systemd systemctl start torju
 allowed "update" installed
 allowed "it prints the kernel parameter" grep -q 'lsm=lockdown,capability,yama,integrity,bpf$' $work/dpkg
 allowed "service after a reboot" is_enabled

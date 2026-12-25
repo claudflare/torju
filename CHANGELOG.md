@@ -15,9 +15,10 @@ If you updated from 0.1.0 to 0.1.1, check that `systemctl is-enabled torju` says
 
 - An update no longer takes a service that has never run for one that was stopped
   or disabled on purpose, which left it off.
-- The package can be installed while the service is masked.
+- The package can be installed while the service is masked, and says how to switch
+  to the new version.
 - Removing or purging the package no longer turns off a Torju that was installed
-  by hand.
+  by hand, and lets it take over if it was not running yet.
 - The documentation recommends `systemctl edit torju` for changes to the service,
   because an update replaces `torju.service`.
 
