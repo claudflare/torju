@@ -16,14 +16,14 @@ aya = "0.16"
 aya-build = "0.2"
 aya-ebpf = "0.3"
 clap = { version = "4", features = ["derive"] }
-jiff = { version = "0.2", default-features = false, features = ["std"] }
+jiff = { version = "1.1", default-features = false, features = ["std"] }
 libc = "0.2"
 torju-common = { path = "torju-common" }
 rustix = { version = "1", features = ["event", "fs", "process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-signal-hook = "0.3"
-toml = "0.9"
+signal-hook = "0.4"
+toml = "1.2"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
