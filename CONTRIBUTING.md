@@ -18,7 +18,7 @@ we can agree on the approach. Please report vulnerabilities
 
 ## Setup
 
-Follow the build steps in the [README](README.md#build-and-install). The
+Follow the build steps in the [README](README.md#build-from-source). The
 end-to-end tests also need KVM and
 [virtme-ng](https://github.com/arighi/virtme-ng), plus `runc`, `busybox-static`,
 `python3`, `wget` and `curl`. On Debian 13 or newer:
@@ -61,6 +61,15 @@ yours. Please do not test blocking rules directly on a machine you depend on.
 - **Versions.** [Semantic Versioning](https://semver.org). The configuration
   format and the JSON fields are the public interface. Before 1.0, minor
   versions may change them.
+
+## Releases
+
+1. In a pull request, set the version in `Cargo.toml`, run `cargo check` to update
+   `Cargo.lock`, and give the `Unreleased` section of the changelog its version.
+2. After the merge, push a signed tag: `git tag -s v1.2.3 -m "Torju v1.2.3"`, then
+   `git push origin v1.2.3`.
+3. CI runs all tests, builds the package and archive, and drafts a release. Check it, and
+   publish it.
 
 ## License
 

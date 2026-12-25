@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 permissions:
@@ -71,3 +72,35 @@ jobs:
         with:
           persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+
+  release:
+    name: Draft a release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [check, vm, dependencies]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      # Both are for the proof of where the archive was built.
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No cache here, so that nothing from another run gets into a release.
+      - name: Install toolchains
+        run: .github/install-toolchains.sh
+      - run: .github/package.sh "$GITHUB_REF_NAME"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            target/release-files/*.deb
+            target/release-files/*.tar.gz
+      - name: Create the draft
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "Torju $GITHUB_REF_NAME" --notes-file target/release-files/notes.md \
+            target/release-files/{*.deb,*.tar.gz,SHA256SUMS}
+        env:
+          GH_TOKEN: ${{ github.token }}

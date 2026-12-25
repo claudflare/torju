@@ -54,28 +54,47 @@ directories that are not separate filesystems, and a record of each attempt.
 ## Requirements
 
 - Linux with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The end-to-end
-  tests have passed on 6.1, 6.12 and 6.18, on x86-64.
+  tests have passed on 6.1, 6.12 and 6.18, on x86-64. Blocking was also checked
+  on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14).
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
   `lsm=` kernel parameter and reboot. Torju prints the exact value to use.
-  Debian 13 needs no change.
+  Debian 13, and RHEL 9 and 10, need no change.
 
-## Build and install
+## Install
 
-You need [rustup](https://rustup.rs) with stable Rust 1.98 or newer, and
-[bpf-linker](https://github.com/aya-rs/bpf-linker#installation). In a clone of
-this repository:
+### Debian and Ubuntu
+
+For Debian 12, Ubuntu 22.04 and newer, on x86-64:
 
 ```sh
-rustup toolchain install nightly-2026-12-24 --profile minimal --component rust-src
-cargo build --release
+curl -fLO https://github.com/claudflare/torju/releases/latest/download/torju_amd64.deb
+sudo apt install ./torju_amd64.deb
+```
 
-sudo install -m 755 target/release/torju /usr/local/sbin/torju
-sudo install -D -m 644 dist/config.toml /etc/torju/config.toml
-sudo install -m 644 dist/torju.service /etc/systemd/system/torju.service
+Torju starts right away, and again after each reboot. If your system needs a
+kernel parameter first, as Ubuntu does by default, the installation prints what to do.
+
+To update, run the same two commands again. To remove it: `sudo apt remove torju`.
+
+### Other distributions
+
+For RHEL, AlmaLinux and Rocky Linux 9 and 10, and others with glibc 2.34 or
+newer, on x86-64. SELinux can stay on. RHEL 8 is too old.
+
+```sh
+curl -fLO https://github.com/claudflare/torju/releases/latest/download/torju-x86_64-linux.tar.gz
+tar -xzf torju-x86_64-linux.tar.gz
+cd torju-x86_64-linux
+
+sudo install -m 755 torju /usr/local/sbin/torju
+sudo install -D -m 644 config.toml /etc/torju/config.toml
+sudo install -m 644 torju.service /etc/systemd/system/torju.service
 sudo systemctl enable --now torju
 ```
 
-To see it work:
+If `sudo` does not find `torju` later, use `sudo /usr/local/sbin/torju`.
+
+### Check that it works
 
 ```console
 $ cp /usr/bin/true /tmp/dropped && /tmp/dropped
@@ -92,6 +111,32 @@ Likewise, start with `service-tools = "alert"` if your sites may run tools such
 as `curl`, and add a rule that allows each one they need. If
 something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
+
+### Check the download
+
+This is optional. Each release has a `SHA256SUMS` file, and a signed proof that
+GitHub built the files from this repository. With the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify torju_amd64.deb --repo claudflare/torju
+```
+
+### Build from source
+
+You need [rustup](https://rustup.rs) with stable Rust 1.98 or newer, and
+[bpf-linker](https://github.com/aya-rs/bpf-linker#installation). In a clone of
+this repository:
+
+```sh
+rustup toolchain install nightly-2026-12-24 --profile minimal --component rust-src
+cargo build --release
+
+sudo install -m 755 target/release/torju /usr/local/sbin/torju
+sudo install -D -m 644 dist/config.toml /etc/torju/config.toml
+sudo install -m 644 dist/torju.service /etc/systemd/system/torju.service
+sudo systemctl enable --now torju
+```
 
 ## Configuration
 

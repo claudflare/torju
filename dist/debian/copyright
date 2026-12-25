@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: Torju
+Source: https://github.com/claudflare/torju
+
+Files: *
+Copyright: Torju contributors
+License: MIT or Apache-2.0
+ The full texts are in LICENSE-MIT and LICENSE-APACHE in this directory.
+
+Files: torju-ebpf/*
+Copyright: Torju contributors
+License: MIT or GPL-2.0
+ These programs are part of the torju executable. The full texts are in
+ LICENSE-MIT and LICENSE-GPL2 in this directory.

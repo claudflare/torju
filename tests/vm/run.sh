@@ -12,6 +12,7 @@ command -v vng >/dev/null || { echo "virtme-ng is required (apt install virtme-n
 
 cargo build --release
 torju=${CARGO_TARGET_DIR:-$PWD/target}/release/torju
+if command -v dpkg-deb >/dev/null; then .github/package.sh; fi
 kernel=${KERNEL:-/boot/vmlinuz-$(uname -r)}
 logs=$(mktemp -d)
 cleanup() {
@@ -51,6 +52,10 @@ if [ -z "${SKIP_PHP:-}" ]; then
     else
         echo "cannot get PHP, set SKIP_PHP=1 to leave out its tests" >&2
     fi
+fi
+if command -v dpkg-deb >/dev/null; then
+    tests+=(package)
+    run_vm package package.sh "$PWD/target/release-files/torju_amd64.deb" &
 fi
 wait
 
