@@ -106,21 +106,23 @@ start_php() {
 }
 stop_php() { kill $server_pid; wait $server_pid; }
 
-# Whether an action creates the file `mark`.
+# Whether an action creates the file `mark`. Without KVM, attacks can be slow. If one
+# succeeds after its check, `late_effects` notices it.
+patience=100
 creates() {
     local mark=$1; shift
     "$@" >/dev/null 2>&1
-    for _ in $(seq 10); do [ -e $marks/"$mark" ] && return 0; sleep 0.1; done
+    for _ in $(seq $patience); do [ -e $marks/"$mark" ] && return 0; sleep 0.1; done
     return 1
 }
 listen_and_send() {
     python3 - "$1" <<'EOF' &
 import socket, sys
 with socket.create_server(("127.0.0.1", 4444)) as server:
-    server.settimeout(3)
+    server.settimeout(10)
     try:
         connection, _ = server.accept()
-        connection.settimeout(2)
+        connection.settimeout(10)
         connection.sendall(sys.argv[1].encode() + b"\n")
         while connection.recv(4096):
             pass
@@ -178,6 +180,8 @@ allowed "command in the web shell" creates webshell-command true
 allowed "SSH key" creates key ssh_key
 allowed "mail" creates mail send_mail
 reset
+
+patience=10
 
 echo "== default policy, PHP was already running"
 # What the attacker has started must be found too.

@@ -69,9 +69,8 @@ old_installed() { run_dpkg -i "$old_package"; }
 dropped() { cp /bin/true /tmp/x || exit 1; /tmp/x; }
 # What a web server must not do, and an administrator can.
 mkdir -p /etc/cron.d
-mount -t tmpfs tmpfs /usr/local/sbin
 cp /bin/bash /usr/local/sbin/nginx
-cron_job() { rm -f /etc/cron.d/evil; in_systemd $1 -c 'echo job >/etc/cron.d/evil; exit $?'; }
+cron_job() { rm -f /etc/cron.d/evil; $1 -c 'echo job >/etc/cron.d/evil; exit $?'; }
 event_for_cron_job() {
     for _ in $(seq 30); do
         in_systemd journalctl -u torju -o cat | grep -q '"action":"block","rule":"service-files","path":"/etc/cron.d/evil"' && return
@@ -91,7 +90,7 @@ without_bpf() { lsm_list lockdown,capability,yama; }
 with_bpf() { in_systemd umount /sys/kernel/security/lsm; }
 
 allowed "control: /tmp is not blocked" dropped
-allowed "control: a web server can add a cron job" cron_job nginx
+allowed "control: a web server can add a cron job" cron_job /usr/local/sbin/nginx
 
 if [ "$part" = install ]; then
 
@@ -106,7 +105,7 @@ allowed "it waits for the reboot" in_systemd systemctl is-failed torju
 with_bpf
 allowed "update of a service that failed" installed
 allowed "service" is_active
-denied "cron job of a web server" cron_job nginx
+denied "cron job of a web server" cron_job /usr/local/sbin/nginx
 allowed "event for it" event_for_cron_job
 allowed "cron job of an administrator" cron_job bash
 allowed "removal" purged

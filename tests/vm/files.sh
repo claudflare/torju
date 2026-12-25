@@ -4,11 +4,12 @@ source "$(dirname "$0")/lib.sh"
 
 # Nothing here reaches the host.
 mount -t tmpfs tmpfs /mnt
-for dir in etc var usr; do
+for dir in etc usr; do
     mkdir -p /mnt/$dir/{upper,work}
     mount -t overlay -o "lowerdir=/$dir,upperdir=/mnt/$dir/upper,workdir=/mnt/$dir/work" overlay /$dir || exit 1
 done
-for dir in /srv /usr/local/sbin /usr/local/bin; do
+# The VM cannot read some directories of the host in /var.
+for dir in /var /srv /usr/local/sbin /usr/local/bin; do
     mkdir -p $dir
     mount -t tmpfs -o mode=755 tmpfs $dir
 done
