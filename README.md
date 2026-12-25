@@ -54,10 +54,11 @@ directories that are not separate filesystems, and a record of each attempt.
 ## Requirements
 
 - Linux with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The end-to-end
-  tests have passed on 6.1, 6.12 and 6.18, on x86-64.
+  tests have passed on 6.1, 6.12 and 6.18, on x86-64. Blocking was also checked
+  on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14).
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
   `lsm=` kernel parameter and reboot. Torju prints the exact value to use.
-  Debian 13 needs no change.
+  Debian 13, and RHEL 9 and 10, need no change.
 
 ## Install
 
@@ -77,7 +78,8 @@ To update, run the same two commands again. To remove it: `sudo apt remove torju
 
 ### Other distributions
 
-With glibc 2.34 or newer, on x86-64:
+For RHEL, AlmaLinux and Rocky Linux 9 and 10, and others with glibc 2.34 or
+newer, on x86-64. SELinux can stay on. RHEL 8 is too old.
 
 ```sh
 curl -fLO https://github.com/claudflare/torju/releases/latest/download/torju-x86_64-linux.tar.gz

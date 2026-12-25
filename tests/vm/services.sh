@@ -138,7 +138,9 @@ ulimit -n 20000
 $nginx -c "exec python3 $here/dead_threads.py 3000 $work/ready" >$work/threads 2>&1 &
 attacker=$!
 for _ in $(seq 200); do [ -s $work/ready ] && break; sleep 0.1; done
-allowed "dead threads were kept in memory" grep -q '^3000$' $work/ready
+# Older kernels do not have the flag that dead_threads.py uses.
+[ "$(uname -r | cut -d. -f1)" -lt 6 ] ||
+    allowed "dead threads were kept in memory" grep -q '^3000$' $work/ready
 allowed "other services can still start processes" $nginx -c '/bin/true && /bin/true'
 denied "tool" $nginx -c 'curl --version; exit $?'
 kill $attacker; wait $attacker 2>/dev/null

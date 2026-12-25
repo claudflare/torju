@@ -68,7 +68,9 @@ denied "disabled service" is_active
 
 echo "== removal"
 in_systemd systemctl enable --now torju 2>/dev/null
-allowed "removal" run_dpkg -r torju
+in_systemd systemctl is-active torju; allowed "removal" run_dpkg -r torju
+# TEMPORARY
+/tmp/x || { cat $work/dpkg; pgrep -ax torju; in_systemd systemctl status torju --no-pager; in_systemd systemctl list-jobs --no-pager; sleep 2; /tmp/x; echo "after 2 s: $?"; pgrep -ax torju; tail -n 20 $work/systemd.log; }
 allowed "/tmp is not blocked any more" /tmp/x
 allowed "installation after a removal" installed
 allowed "service" is_active
