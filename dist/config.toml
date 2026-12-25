@@ -17,6 +17,15 @@ memfd = "block"
 # 128 directory levels, or filesystems that were unmounted while in use.
 unresolvable-path = "block"
 
+# Download and network tools started by a web server or PHP, or by anything they
+# started. After breaking in, attackers use these to fetch their programs.
+service-tools = "block"
+
+# Shells and interpreters started the same way. PHP needs a shell for mail(),
+# exec() and similar functions. If your sites use none of these, set this to
+# "block": it stops most attacks right after the break-in.
+service-shells = "alert"
+
 # Programs allowed to run others from memory, or from a filesystem that is not
 # mounted, when started by root. Container runtimes need this. Rootless containers are not covered: if you use them and
 # they fail to start, set memfd and unresolvable-path to "alert".
@@ -26,6 +35,27 @@ trusted-runtimes = [
     "/usr/local/bin/runc",
     "/usr/local/sbin/runc",
     "/usr/bin/crun",
+]
+
+# What the two service protections apply to. A name is looked up in /bin, /sbin,
+# /usr/bin, /usr/sbin, /usr/local/bin and /usr/local/sbin. Use an absolute path
+# for other places. A final "*" matches any ending. To make an exception, copy
+# the list and remove an entry.
+[services]
+programs = [
+    "nginx", "apache2", "httpd", "lighttpd", "caddy", "litespeed", "lshttpd",
+    "php-fpm*", "php-cgi*", "lsphp*",
+]
+# The last ones are the dynamic loader, which can start any other program.
+tools = [
+    "wget", "wget2", "curl", "aria2c", "axel", "lftp", "ftp", "tftp",
+    "nc", "nc.openbsd", "nc.traditional", "ncat", "netcat", "socat", "telnet",
+    "/lib/ld-*", "/lib64/ld-*", "/usr/lib/ld-*", "/usr/lib64/ld-*",
+    "/usr/lib/x86_64-linux-gnu/ld-*", "/usr/lib/aarch64-linux-gnu/ld-*",
+]
+shells = [
+    "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
+    "python*", "perl*", "ruby*", "lua*", "node", "nodejs",
 ]
 
 # Your own rules. A path ending in "/" covers a directory and everything below

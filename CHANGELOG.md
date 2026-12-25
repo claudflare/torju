@@ -10,6 +10,8 @@ project follows [Semantic Versioning](https://semver.org).
 
 - Block programs in `/tmp`, `/var/tmp` and `/dev/shm`, programs that only exist
   in memory, and programs whose location cannot be determined.
+- Block download and network tools started by a web server or PHP, and report
+  shells and interpreters started by them.
 - Custom rules to block, allow or report programs by path.
 - Events as JSON lines on standard output.
 - `torju check` to validate a configuration.

@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io,
-    os::fd::{AsRawFd as _, OwnedFd},
+    os::fd::{AsRawFd, OwnedFd},
     path::Path,
 };
 
@@ -95,14 +95,14 @@ impl<V: Pod + PartialEq> Marks<V> {
 
 /// Finds the kernel address of inodes, with the help of the `file_fcntl`
 /// program. It is only attached for the lifetime of this value.
-struct Identifier<'a> {
+pub struct Identifier<'a> {
     ebpf: &'a mut Ebpf,
     link: Option<LsmLinkId>,
     cookie: u64,
 }
 
 impl<'a> Identifier<'a> {
-    fn attach(ebpf: &'a mut Ebpf, cookie: u64) -> Result<Self> {
+    pub fn attach(ebpf: &'a mut Ebpf, cookie: u64) -> Result<Self> {
         let link = program(ebpf)?
             .attach()
             .context("cannot attach the program that identifies inodes")?;
@@ -113,7 +113,7 @@ impl<'a> Identifier<'a> {
         })
     }
 
-    fn inode(&mut self, file: &OwnedFd) -> Result<InodeAddress> {
+    pub fn inode(&mut self, file: &impl AsRawFd) -> Result<InodeAddress> {
         let map = self
             .ebpf
             .map_mut("IDENTIFIED_INODE")
@@ -152,6 +152,7 @@ fn program(ebpf: &mut Ebpf) -> Result<&mut Lsm> {
 /// callers.
 pub struct AllMarks {
     named: Marks<RuleValue>,
+    service_programs: Marks<RuleValue>,
     callers: Marks<u32>,
     /// Essential programs and the directories that contain them, which are never
     /// blocked.
@@ -172,6 +173,7 @@ impl AllMarks {
             .collect();
         Ok(Self {
             named: Marks::new(ebpf, "MARKED")?,
+            service_programs: Marks::new(ebpf, "SERVICE_MARKED")?,
             callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
             essential,
             reported: HashSet::new(),
@@ -187,35 +189,11 @@ impl AllMarks {
         policy: &Policy,
         output: &mut Output,
     ) -> Result<()> {
-        let mut named: Wanted<RuleValue> = HashMap::new();
-        for (path, value) in policy.marked_paths() {
-            let (id, file) = match open_marked(&path) {
-                Ok(opened) => opened,
-                // It was replaced just now. The next refresh will find it.
-                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
-                Err(error) => {
-                    let text = format!("can only be matched by path: {error}");
-                    self.report(output, &path, &text);
-                    continue;
-                }
-            };
-            if value.action == ACTION_BLOCK && self.essential.contains(&id) {
-                self.report(
-                    output,
-                    &path,
-                    "is essential or contains essential programs, not blocking it",
-                );
-                continue;
-            }
-            // The same file can have several paths. Apply the strictest rule.
-            if named
-                .get(&id)
-                .is_none_or(|(_, other)| other.action < value.action)
-            {
-                named.insert(id, (file, value));
-            }
-        }
+        let named = self.open_all(policy.marked_paths(), true, output);
         self.named.set(named, ebpf, self.cookie)?;
+        let service_programs = self.open_all(policy.service_marked_paths(), false, output);
+        self.service_programs
+            .set(service_programs, ebpf, self.cookie)?;
 
         let mut callers = HashMap::new();
         for path in &config.builtin.trusted_runtimes {
@@ -235,6 +213,45 @@ impl AllMarks {
             }
         }
         self.callers.set(callers, ebpf, self.cookie)
+    }
+
+    /// Opens the files that have a rule. `everywhere` is whether the rules apply
+    /// to the whole machine, and so must not block essential programs.
+    fn open_all(
+        &mut self,
+        paths: impl Iterator<Item = (String, RuleValue)>,
+        everywhere: bool,
+        output: &mut Output,
+    ) -> Wanted<RuleValue> {
+        let mut wanted: Wanted<RuleValue> = HashMap::new();
+        for (path, value) in paths {
+            let (id, file) = match open_marked(&path) {
+                Ok(opened) => opened,
+                // It was replaced just now. The next refresh will find it.
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+                Err(error) => {
+                    let text = format!("can only be matched by path: {error}");
+                    self.report(output, &path, &text);
+                    continue;
+                }
+            };
+            if everywhere && value.action == ACTION_BLOCK && self.essential.contains(&id) {
+                self.report(
+                    output,
+                    &path,
+                    "is essential or contains essential programs, not blocking it",
+                );
+                continue;
+            }
+            // The same file can have several paths. Apply the strictest rule.
+            if wanted
+                .get(&id)
+                .is_none_or(|(_, other)| other.action < value.action)
+            {
+                wanted.insert(id, (file, value));
+            }
+        }
+        wanted
     }
 
     fn report(&mut self, output: &mut Output, path: &str, text: &str) {

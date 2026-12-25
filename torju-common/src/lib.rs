@@ -45,6 +45,9 @@ pub const RULE_UNRESOLVABLE_PATH: u32 = u32::MAX;
 /// the files open, so the kernel cannot reuse the address for another inode.
 pub type InodeAddress = u64;
 
+/// Address of a `struct task_struct`, which identifies a thread while it exists.
+pub type TaskAddress = u64;
+
 /// Value stored for each rule path, and for the directory or program there.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

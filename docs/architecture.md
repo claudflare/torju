@@ -4,7 +4,8 @@
               userspace                    │               kernel
                                            │
  config.toml ─► policy ─► rule table ──────┼─► RULES (LPM trie)
-                 └► open files ────────────┼─► MARKED (hash map)
+                 ├► open files ────────────┼─► MARKED (hash map)
+                 └► services ──────────────┼─► SERVICE_* (tries and hash maps)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EPERM
@@ -14,13 +15,13 @@
 
 | Crate | Role |
 | --- | --- |
-| `torju-ebpf` | The eBPF program. Decides whether a program may run. |
+| `torju-ebpf` | The eBPF programs. They decide whether a program may run. |
 | `torju` | The agent. Compiles the policy, loads the program, prints events. |
 | `torju-common` | Data layouts shared by the two. |
 
 The kernel side decides alone. If the agent is slow or its output is stuck,
 events may be lost, and this is reported, but blocking continues. If the agent
-exits, the kernel detaches the program and blocking ends.
+exits, the kernel detaches the programs and blocking ends.
 
 ## Design decisions
 
@@ -62,6 +63,26 @@ checks whether the path of the rule leads to another file.
 
 BPF inode storage would be a more natural fit, but recent kernels do not let a
 program use it on inodes reached by walking up directories.
+
+### Follow what a service starts
+
+Looking at the parents of a process does not tell whether a web server started
+it: when a parent exits, its children are adopted by init, and attackers detach
+their processes in this way. Torju marks a thread when it executes a service.
+`task_alloc` copies the mark to each thread and process it creates, and
+`task_free` removes it. Nothing a process does removes its own mark.
+
+If there are too many marked threads to record another one, creating it fails, as
+it does when any other limit on processes is reached.
+
+Services that are already running when the agent starts are found by name in
+`/proc`, with their descendants. The agent calls `getpgid` on each of their
+threads while a program is attached to the `task_getpgid` hook, which receives
+the thread and marks it. The agent has no direct way to learn the address of a
+thread in the kernel.
+
+The tools and shells are matched by path, and by inode like the rules, so that
+another root directory does not hide them.
 
 ### One path buffer per thread
 

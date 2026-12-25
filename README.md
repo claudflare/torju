@@ -18,11 +18,21 @@ starts, rather than by killing it afterwards.
 
 Without any configuration, Torju blocks and reports the execution of:
 
-| Protection | Blocks |
+| Protection | Applies to |
 | --- | --- |
 | `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm` |
 | `memfd` | Programs that only exist in memory, except when started by a container runtime running as root |
 | `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
+| `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
+| `service-shells` | Shells and interpreters, such as `sh` and `python3`, started by a web server or PHP. **Only reported by default** |
+
+The last two cover everything the service starts, directly or not, and leave
+administrators alone. Shells are only reported because PHP needs one for
+`mail()` and `exec()`. If your sites use neither, set `service-shells = "block"`:
+it stops most attacks right after the break-in. The
+[tests](tests/vm/php.sh) replay what attackers did after exploiting PHP2Shell
+(CVE-2026-109618 and CVE-2026-109619) in both modes. Torju does not fix such
+vulnerabilities: install the updates too.
 
 You can add rules for your own paths, and switch each protection to alert-only
 or off.
@@ -67,7 +77,9 @@ $ sudo journalctl -u torju -o cat -n 1
 Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
 container builds that run scripts from their own `/tmp`, and containers whose
 volumes are stored in the host's `/tmp`. To see what would
-be affected on your server, start with `world-writable-dirs = "alert"`. If
+be affected on your server, start with `world-writable-dirs = "alert"`.
+Likewise, start with `service-tools = "alert"` if your sites may run tools such
+as `curl`, and remove those they need from the `[services]` lists. If
 something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
 
@@ -103,8 +115,8 @@ changes.
 ## Roadmap
 
 1. **Program execution**: path rules, memfd *(done)*
-2. **Close the known gaps**: the dynamic loader, libraries, interpreters
-3. **Process ancestry**: stop a web server or database from starting a shell
+2. **Process ancestry**: restrict what web servers and PHP can start *(done)*
+3. **Close the known gaps**: the dynamic loader, libraries, interpreters
 4. **Sensitive files**: SSH keys, `/etc/shadow`, cron and systemd units
 5. **Outbound connections**: reverse shells and command-and-control traffic
 

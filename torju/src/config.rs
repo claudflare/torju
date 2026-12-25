@@ -43,6 +43,7 @@ impl Mode {
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub builtin: Builtin,
+    pub services: Services,
     #[serde(rename = "rule")]
     pub rules: Vec<Rule>,
 }
@@ -58,6 +59,10 @@ pub struct Builtin {
     /// Programs whose location cannot be determined, for example because the
     /// path is longer than `PATH_MAX`.
     pub unresolvable_path: Mode,
+    /// Download and network tools, when started by a service.
+    pub service_tools: Mode,
+    /// Shells and interpreters, when started by a service.
+    pub service_shells: Mode,
     /// Executables that may run programs from memory or from a filesystem that
     /// is not mounted, when started by root. Container runtimes do this to
     /// protect themselves (CVE-2019-5736).
@@ -70,6 +75,9 @@ impl Default for Builtin {
             world_writable_dirs: Mode::Block,
             memfd: Mode::Block,
             unresolvable_path: Mode::Block,
+            service_tools: Mode::Block,
+            // PHP's mail() and many applications need a shell.
+            service_shells: Mode::Alert,
             trusted_runtimes: [
                 "/usr/bin/runc",
                 "/usr/sbin/runc",
@@ -79,6 +87,66 @@ impl Default for Builtin {
             ]
             .map(PathBuf::from)
             .to_vec(),
+        }
+    }
+}
+
+/// What the `service_*` protections apply to.
+///
+/// Entries are names, which are looked up in the standard directories, or
+/// absolute paths. Both can end with `*`.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Services {
+    /// Services to restrict, with everything they start.
+    pub programs: Vec<String>,
+    pub tools: Vec<String>,
+    pub shells: Vec<String>,
+}
+
+impl Default for Services {
+    fn default() -> Self {
+        let list = |entries: &[&str]| entries.iter().map(|&entry| entry.to_owned()).collect();
+        Self {
+            programs: list(&[
+                "nginx",
+                "apache2",
+                "httpd",
+                "lighttpd",
+                "caddy",
+                "litespeed",
+                "lshttpd",
+                "php-fpm*",
+                "php-cgi*",
+                "lsphp*",
+            ]),
+            tools: list(&[
+                "wget",
+                "wget2",
+                "curl",
+                "aria2c",
+                "axel",
+                "lftp",
+                "ftp",
+                "tftp",
+                "nc",
+                "nc.openbsd",
+                "nc.traditional",
+                "ncat",
+                "netcat",
+                "socat",
+                "telnet",
+                "/lib/ld-*",
+                "/lib64/ld-*",
+                "/usr/lib/ld-*",
+                "/usr/lib64/ld-*",
+                "/usr/lib/x86_64-linux-gnu/ld-*",
+                "/usr/lib/aarch64-linux-gnu/ld-*",
+            ]),
+            shells: list(&[
+                "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
+                "python*", "perl*", "ruby*", "lua*", "node", "nodejs",
+            ]),
         }
     }
 }

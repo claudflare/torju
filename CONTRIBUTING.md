@@ -20,12 +20,16 @@ we can agree on the approach. Please report vulnerabilities
 
 Follow the build steps in the [README](README.md#build-and-install). The
 end-to-end tests also need KVM and
-[virtme-ng](https://github.com/arighi/virtme-ng), plus `runc`, `busybox-static`
-and `python3`. On Debian 13 or newer:
+[virtme-ng](https://github.com/arighi/virtme-ng), plus `runc`, `busybox-static`,
+`python3`, `wget` and `curl`. On Debian 13 or newer:
 
 ```sh
-sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3
+sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3 wget curl
 ```
+
+The first run downloads PHP-FPM with `apt-get` into `target/`, without
+installing it. On distributions without `apt`, set `SKIP_PHP=1` to leave out the
+test that needs it.
 
 ## Before you open a pull request
 

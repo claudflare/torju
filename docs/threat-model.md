@@ -25,6 +25,11 @@ when one is closed.
 | A container's own `/tmp`, for its root user or in a user namespace | | `chroot /tmp /x` inside the container |
 | Shared libraries in blocked directories | | `LD_PRELOAD=/tmp/x.so ls` |
 | Files opened by handle, which needs `CAP_DAC_READ_SEARCH` | | `open_by_handle_at` |
+| Shells and interpreters started by a service, unless `service-shells = "block"` | ✓ | A reverse shell with `bash` |
+| Code that a service runs itself | ✓ | A web shell in PHP, or PHP's `copy()` to download a file |
+| Tools that the lists of `[services]` do not name, or a copy of one | | `openssl s_client`, `git clone`, `cp /usr/bin/wget ~/x` |
+| `busybox` as a tool, because it counts as a shell | | `wget` in containers based on Alpine |
+| Processes that another service starts on request | | `cron`, `at`, `ssh localhost`, the Docker socket |
 | Other writable directories | | `~/x`, `/run/lock/x`; add rules for those that matter to you |
 
 The third and fourth gaps can be closed today by disabling unprivileged user namespaces, if
@@ -34,6 +39,10 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 ## Limitations
 
 - There is no protection before the agent starts at boot, or while it restarts.
+- Only the services listed in `[services]` are restricted: by default, common web
+  servers and PHP-FPM. Applications in Node.js, Python or Java are not.
+- After the agent restarts, it does not recognise what a service left running
+  before it, if the service itself has ended or the process was detached.
 - Paths are seen from the calling process's root directory. In a container, a
   rule for `/tmp/` therefore covers the container's own `/tmp`.
 - Rootless container runtimes that run themselves from a memfd or an unmounted

@@ -16,10 +16,11 @@ use aya_ebpf::{
 };
 use torju_common::{
     ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, COMM_LEN, ExecEvent, FLAG_EXEMPT_TRUSTED_CALLERS,
-    InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_UNRESOLVABLE_PATH, RuleValue,
+    InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress,
 };
 
 const EPERM: i32 = 1;
+const EAGAIN: i32 = 11;
 
 const NO_RULE: RuleValue = RuleValue {
     rule_id: 0,
@@ -50,6 +51,29 @@ static MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024
 /// rules.
 #[map]
 static TRUSTED_CALLERS: HashMap<InodeAddress, u32> = HashMap::with_max_entries(64, 0);
+
+/// Paths of the services whose descendants are restricted.
+#[map]
+static SERVICES: LpmTrie<[u8; RULE_PATH_LEN], u32> = LpmTrie::with_max_entries(1024, 0);
+
+/// Like `RULES`, but only for the descendants of a service.
+#[map]
+static SERVICE_RULES: LpmTrie<[u8; RULE_PATH_LEN], RuleValue> = LpmTrie::with_max_entries(2048, 0);
+
+/// Programs named by a rule in `SERVICE_RULES`.
+#[map]
+static SERVICE_MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024, 0);
+
+/// Threads of the services and of everything they started.
+///
+/// Looking at the parents of a process instead would not be enough: a process
+/// whose parent exits is adopted by init.
+#[map]
+static SERVICE_TASKS: HashMap<TaskAddress, u32> = HashMap::with_max_entries(32768, 0);
+
+/// Thread of the agent that last used `file_fcntl`.
+#[map]
+static AGENT_TASK: Array<TaskAddress> = Array::with_max_entries(1, 0);
 
 /// Where `file_fcntl` stores the inode address the agent asked for.
 #[map]
@@ -151,6 +175,26 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
         }
         true
     });
+    // SAFETY: as for `RULES` and `MARKED`.
+    unsafe {
+        let key = &*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>();
+        let task = kernel::current_task_address();
+        if SERVICE_TASKS.get(&task).is_some() {
+            if let Some(by_path) = SERVICE_RULES.get(key)
+                && by_path.action > rule.action
+            {
+                rule = *by_path;
+            }
+            if let Some(inode) = kernel::file_inode(file)
+                && let Some(by_mark) = SERVICE_MARKED.get(&inode)
+                && by_mark.action > rule.action
+            {
+                rule = *by_mark;
+            }
+        } else if SERVICES.get(key).is_some() && SERVICE_TASKS.insert(&task, &1, 0).is_err() {
+            rule = unresolvable();
+        }
+    }
     if !complete {
         rule = unresolvable();
     } else if kernel::is_unmounted(file) {
@@ -186,8 +230,48 @@ pub fn file_fcntl(ctx: LsmContext) -> i32 {
     {
         // SAFETY: valid map value, only read by the agent after its own call.
         unsafe { *slot = kernel::file_inode(ctx.arg(0)).unwrap_or(0) };
+        let _ = AGENT_TASK.set(0, &kernel::current_task_address(), 0);
     }
     ctx.arg(3)
+}
+
+/// Lets a new thread or process inherit the restrictions of a service.
+#[lsm(hook = "task_alloc")]
+pub fn task_alloc(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let child: TaskAddress = ctx.arg(0);
+    // SAFETY: the value is not used.
+    if unsafe { SERVICE_TASKS.get(&kernel::current_task_address()) }.is_none() {
+        return 0;
+    }
+    if SERVICE_TASKS.insert(&child, &1, 0).is_err() {
+        // Too many threads to track. Fail like any other process limit would,
+        // rather than let a child escape.
+        return -EAGAIN;
+    }
+    0
+}
+
+/// Forgets a thread, before its address can be reused.
+#[lsm(hook = "task_free")]
+pub fn task_free(ctx: LsmContext) -> i32 {
+    let task: TaskAddress = ctx.arg(0);
+    let _ = SERVICE_TASKS.remove(&task);
+    0
+}
+
+/// Lets the agent add threads of services that were already running, by calling
+/// `getpgid` on them. It is attached only for that.
+#[lsm(hook = "task_getpgid")]
+pub fn task_getpgid(ctx: LsmContext) -> i32 {
+    let task: TaskAddress = ctx.arg(0);
+    if AGENT_TASK.get(0) == Some(&kernel::current_task_address()) {
+        let _ = SERVICE_TASKS.insert(&task, &1, 0);
+    }
+    ctx.arg(1)
 }
 
 /// Whether the calling process is root and runs one of the `TRUSTED_CALLERS`.

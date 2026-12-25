@@ -7,6 +7,7 @@ mod event;
 mod marks;
 mod output;
 mod policy;
+mod services;
 
 use std::{io::Write as _, path::PathBuf};
 
@@ -54,6 +55,10 @@ fn check(policy: &Policy) -> Result<()> {
     for (path, action, name) in policy.describe() {
         let action = format!("{action:?}").to_lowercase();
         writeln!(stdout, "{action:<6} {path}  ({name})")?;
+    }
+    for (action, name) in policy.describe_services() {
+        let action = format!("{action:?}").to_lowercase();
+        writeln!(stdout, "{action:<6} programs started by services  ({name})")?;
     }
     for finding in policy.findings() {
         eprintln!("{finding}");

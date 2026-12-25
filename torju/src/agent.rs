@@ -13,17 +13,22 @@ use std::{
 
 use anyhow::{Context as _, Result, bail};
 use aya::{
-    Btf, Ebpf, EbpfLoader,
+    Btf, Ebpf, EbpfLoader, Pod,
     maps::{LpmTrie, MapData, PerCpuArray, RingBuf, lpm_trie::Key},
     programs::Lsm,
 };
 use rustix::event::{PollFd, PollFlags, poll};
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use torju_common::{RULE_PATH_LEN, RuleValue};
+use torju_common::RULE_PATH_LEN;
 
-use crate::{btf, config::Config, event, marks::AllMarks, output::Output, policy::Policy};
+use crate::{
+    btf, config::Config, event, marks::AllMarks, output::Output, policy::Policy, services,
+};
 
-const HOOK: &str = "bprm_check_security";
+/// Programs that stay attached. The one that forgets threads must come before
+/// those that remember them, and new processes must be followed before any
+/// program can be matched.
+const HOOKS: &[&str] = &["task_free", "task_alloc", "bprm_check_security"];
 
 const ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
 
@@ -61,12 +66,28 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
             .context("no DROPPED_EVENTS map")?,
     )?;
 
-    // Attach last, once every map is filled in.
-    let program: &mut Lsm = ebpf
-        .program_mut(HOOK)
-        .context("no LSM program")?
-        .try_into()?;
-    program.attach().context("cannot attach the LSM program")?;
+    // Attach last, once every map is filled in. HOOKS is in the order needed.
+    for hook in HOOKS {
+        let program: &mut Lsm = ebpf
+            .program_mut(hook)
+            .with_context(|| format!("no {hook} program"))?
+            .try_into()?;
+        program
+            .attach()
+            .with_context(|| format!("cannot attach the {hook} program"))?;
+    }
+    // The programs above follow services that start from now on.
+    match services::add_running(&mut ebpf, cookie, policy) {
+        Ok(0) => {}
+        Ok(count) => {
+            output.log(format_args!("found {count} running processes of services"));
+        }
+        Err(error) => {
+            output.log(format_args!(
+                "services that are already running are not restricted: {error:#}"
+            ));
+        }
+    }
     output.log(format_args!("protection active"));
     if let Err(error) = notify_systemd() {
         output.log(format_args!("cannot notify systemd: {error}"));
@@ -141,15 +162,9 @@ fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
         )))
         .context("cannot create the eBPF maps, is torju root and the BPF LSM active?")?;
 
-    let mut rules: LpmTrie<_, [u8; RULE_PATH_LEN], RuleValue> =
-        LpmTrie::try_from(ebpf.map_mut("RULES").context("no RULES map")?)?;
-    for (pattern, value) in policy.kernel_rules() {
-        let mut data = [0; RULE_PATH_LEN];
-        data[..pattern.len()].copy_from_slice(pattern);
-        rules
-            .insert(&Key::new(pattern.len() as u32 * 8, data), &value, 0)
-            .context("cannot store a rule")?;
-    }
+    store(&mut ebpf, "RULES", policy.kernel_rules())?;
+    store(&mut ebpf, "SERVICE_RULES", policy.service_rules())?;
+    store(&mut ebpf, "SERVICES", policy.services().map(|p| (p, 1u32)))?;
 
     let btf = Btf::from_sys_fs().context("cannot load the kernel's BTF")?;
     for (name, program) in ebpf.programs_mut() {
@@ -159,6 +174,25 @@ fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
             .with_context(|| format!("the kernel rejected the {name} program"))?;
     }
     Ok(ebpf)
+}
+
+/// Fills in a map of path patterns.
+fn store<'a, V: Pod>(
+    ebpf: &mut Ebpf,
+    name: &str,
+    entries: impl Iterator<Item = (&'a [u8], V)>,
+) -> Result<()> {
+    let map = ebpf
+        .map_mut(name)
+        .with_context(|| format!("no {name} map"))?;
+    let mut trie: LpmTrie<_, [u8; RULE_PATH_LEN], V> = LpmTrie::try_from(map)?;
+    for (pattern, value) in entries {
+        let mut data = [0; RULE_PATH_LEN];
+        data[..pattern.len()].copy_from_slice(pattern);
+        trie.insert(&Key::new(pattern.len() as u32 * 8, data), &value, 0)
+            .with_context(|| format!("cannot add a pattern to {name}"))?;
+    }
+    Ok(())
 }
 
 /// Tells systemd that the machine is now protected, see `sd_notify(3)`. Until

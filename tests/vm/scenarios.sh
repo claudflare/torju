@@ -1,49 +1,15 @@
 #!/usr/bin/env bash
 # End-to-end scenarios. Runs as root inside the VM started by run.sh.
-set -uo pipefail
+source "$(dirname "$0")/lib.sh"
 
-[ "$(systemd-detect-virt 2>/dev/null)" != none ] && grep -q virtme /proc/cmdline || {
-    echo "refusing to run outside of the test VM, use tests/vm/run.sh" >&2
-    exit 1
-}
-
-here=$(dirname "$(readlink -f "$0")")
-torju=$1
-work=/run/torju-test
-failures=0
-agent=
-
-mkdir -p $work
 # The VM shares the host's files read-only, so give it its own writable ones.
 for dir in /tmp /var/tmp /dev/shm /opt /mnt; do
     mount -t tmpfs -o mode=1777 tmpfs $dir
 done
-mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 cp "$here/payload.py" $work/
 
-pass() { echo "ok    $1"; }
-fail() { echo "FAIL  $1"; failures=$((failures + 1)); }
-allowed() { local name=$1; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name (was denied)"; fi; }
-denied() { local name=$1; shift; if "$@" >/dev/null 2>&1; then fail "$name (was allowed)"; else pass "$name"; fi; }
-# Documented gaps. If one starts being denied, update docs/threat-model.md.
-known_gap() { local name=$1; shift; if "$@" >/dev/null 2>&1; then echo "gap   $name"; else fail "$name is now denied, update the docs"; fi; }
-logged() {
-    local name=$1 pattern=$2
-    for _ in $(seq 30); do grep -qE "$pattern" $work/events && { pass "$name"; return; }; sleep 0.1; done
-    fail "$name (no event matching $pattern)"
-}
 as_user() { setpriv --reuid 65534 --regid 65534 --clear-groups "$@"; }
 payload() { python3 $work/payload.py "$@"; }
-
-start() {
-    : >$work/events
-    "$torju" "$@" run >$work/events 2>$work/log &
-    agent=$!
-    for _ in $(seq 50); do grep -q 'protection active' $work/log && return; sleep 0.1; done
-    echo "the agent did not start:"; cat $work/log
-    exit 1
-}
-stop() { kill $agent; wait $agent; }
 
 for dir in /tmp /var/tmp /dev/shm /opt /mnt; do cp /usr/bin/true $dir/x; done
 printf '#!/bin/sh\nexit 0\n' >/tmp/script; chmod +x /tmp/script
@@ -269,5 +235,4 @@ denied "the service blocks chroot to /tmp" in_chroot /tmp /busybox
 denied "the service blocks a bind mount of /tmp" in_bind_mount
 allowed "container under the service" container
 
-echo
-if [ $failures = 0 ]; then echo "ALL SCENARIOS PASSED"; else echo "$failures SCENARIOS FAILED"; exit 1; fi
+finish
