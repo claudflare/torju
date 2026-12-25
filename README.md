@@ -59,19 +59,26 @@ directories that are not separate filesystems, and a record of each attempt.
   `lsm=` kernel parameter and reboot. Torju prints the exact value to use.
   Debian 13 needs no change.
 
-## Build and install
+## Install
 
-You need [rustup](https://rustup.rs) with stable Rust 1.98 or newer, and
-[bpf-linker](https://github.com/aya-rs/bpf-linker#installation). In a clone of
-this repository:
+Download the archive of the [latest release](https://github.com/claudflare/torju/releases/latest).
+It is for x86-64 systems with glibc 2.34 or newer, such as Debian 12 and
+Ubuntu 22.04. The [GitHub CLI](https://cli.github.com) can check that it was built
+from this repository:
 
 ```sh
-rustup toolchain install nightly-2026-12-24 --profile minimal --component rust-src
-cargo build --release
+gh attestation verify torju-*-x86_64-linux.tar.gz --repo claudflare/torju
+```
 
-sudo install -m 755 target/release/torju /usr/local/sbin/torju
-sudo install -D -m 644 dist/config.toml /etc/torju/config.toml
-sudo install -m 644 dist/torju.service /etc/systemd/system/torju.service
+Then install it:
+
+```sh
+tar -xzf torju-*-x86_64-linux.tar.gz
+cd torju-*-x86_64-linux/
+
+sudo install -m 755 torju /usr/local/sbin/torju
+sudo install -D -m 644 config.toml /etc/torju/config.toml
+sudo install -m 644 torju.service /etc/systemd/system/torju.service
 sudo systemctl enable --now torju
 ```
 
@@ -92,6 +99,22 @@ Likewise, start with `service-tools = "alert"` if your sites may run tools such
 as `curl`, and add a rule that allows each one they need. If
 something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
+
+### Build from source
+
+You need [rustup](https://rustup.rs) with stable Rust 1.98 or newer, and
+[bpf-linker](https://github.com/aya-rs/bpf-linker#installation). In a clone of
+this repository:
+
+```sh
+rustup toolchain install nightly-2026-12-24 --profile minimal --component rust-src
+cargo build --release
+
+sudo install -m 755 target/release/torju /usr/local/sbin/torju
+sudo install -D -m 644 dist/config.toml /etc/torju/config.toml
+sudo install -m 644 dist/torju.service /etc/systemd/system/torju.service
+sudo systemctl enable --now torju
+```
 
 ## Configuration
 
