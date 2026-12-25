@@ -116,7 +116,7 @@ restriction immediately.
 
 This is optional. Each release has a `SHA256SUMS` file, and a signed proof that
 GitHub built the files from this repository. With the
-[GitHub CLI](https://cli.github.com) 2.49 or newer (`gh --version`):
+[GitHub CLI](https://cli.github.com) 2.67 or newer (`gh --version`):
 
 ```sh
 gh attestation verify torju_amd64.deb --repo claudflare/torju
