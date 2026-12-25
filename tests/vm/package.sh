@@ -22,6 +22,11 @@ rm -f /var/lib/dpkg/{lock,lock-frontend,triggers/Lock}
 rm -f /etc/dpkg/dpkg.cfg.d/needrestart
 # On some distributions, this service empties /tmp.
 ln -sf /dev/null /etc/systemd/system/systemd-tmpfiles-setup.service
+# These jobs of the host would lock the list of packages.
+for unit in apt-daily apt-daily-upgrade; do
+    ln -sf /dev/null /etc/systemd/system/$unit.timer
+    ln -sf /dev/null /etc/systemd/system/$unit.service
+done
 # systemd would wait for the disks of the host.
 : >/etc/fstab
 # These read the configuration of the host each time that systemd reloads.
