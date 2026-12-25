@@ -3,7 +3,9 @@ set -e
 if [ "$1" = remove ]; then
     rm -f /run/torju-stopped
 fi
-if [ "$1" = purge ]; then
+# This would also turn off a Torju that was installed by hand.
+if [ "$1" = purge ] &&
+    ! grep -qs '^ExecStart=/usr/local/sbin/torju' /etc/systemd/system/torju.service; then
     deb-systemd-helper purge torju.service >/dev/null || true
 fi
 if [ -d /run/systemd/system ]; then

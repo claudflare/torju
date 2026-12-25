@@ -82,7 +82,10 @@ kernel parameter first, as Ubuntu does by default, the installation prints what 
 A notice at the end that the download was "performed unsandboxed" is harmless: it
 only means that `apt` could not read your home directory as a restricted user.
 
-To update, run the same two commands again. Your configuration is kept. To remove it: `sudo apt remove torju`.
+To update, run the same two commands again. Your configuration is kept.
+
+To remove it: `sudo apt remove torju`. With `purge` instead of `remove`, this also
+deletes `/etc/torju/config.toml`, even if a Torju installed by hand uses it.
 
 ### Other distributions
 
@@ -103,7 +106,8 @@ sudo systemctl enable --now torju
 If `sudo` does not find `torju` later, use `sudo /usr/local/sbin/torju`.
 
 To update, download and unpack the archive again. Then replace only the program
-and the service, so that your configuration is kept:
+and the service, so that your configuration is kept. Changes made directly to
+`torju.service` are lost, so make them with `sudo systemctl edit torju` instead.
 
 ```sh
 sudo install -m 755 torju /usr/local/sbin/torju

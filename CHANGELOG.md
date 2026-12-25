@@ -6,6 +6,21 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-25
+
+If you updated from 0.1.0 to 0.1.1, check that `systemctl is-enabled torju` says
+`enabled`. If it does not: `sudo systemctl enable --now torju`.
+
+### Fixed
+
+- An update no longer takes a service that has never run for one that was stopped
+  or disabled on purpose, which left it off.
+- The package can be installed while the service is masked.
+- Removing or purging the package no longer turns off a Torju that was installed
+  by hand.
+- The documentation recommends `systemctl edit torju` for changes to the service,
+  because an update replaces `torju.service`.
+
 ## [0.1.1] - 2026-12-25
 
 If you followed the steps of 0.1.0 to enable the BPF LSM, add `integrity` before
@@ -41,6 +56,7 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/claudflare/torju/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/claudflare/torju/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/claudflare/torju/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/claudflare/torju/releases/tag/v0.1.0

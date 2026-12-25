@@ -4,13 +4,27 @@ set -e
 rm -f /run/torju-stopped
 [ "$1" = upgrade ] && [ -d /run/systemd/system ] || exit 0
 
+# systemd forgets a unit that nothing refers to, so look at the journal as well.
+ran_since_boot() {
+    time=$(systemctl show --property=InactiveEnterTimestampMonotonic --value torju.service)
+    [ "${time:-0}" != 0 ]
+}
+# Only since this package was unpacked, not in an installation before it.
+has_run() {
+    unpacked=$(stat --format=%Y "${DPKG_ADMINDIR:-/var/lib/dpkg}/info/torju.list") || return 1
+    ran_since_boot ||
+        journalctl --quiet --unit=torju.service --since="@$unpacked" --output=cat 2>/dev/null |
+        grep -qx 'torju: protection active'
+}
+
+# The service can also be off because an installation was never completed. Only
+# if it has run before was it an administrator who turned it off.
 if systemctl --quiet is-enabled torju.service; then
-    # Stopped by an administrator. The next boot starts it, and clears this file.
-    if [ "$(systemctl is-active torju.service)" = inactive ]; then
+    # The next boot starts it, and clears this file.
+    if [ "$(systemctl is-active torju.service)" = inactive ] && ran_since_boot; then
         touch /run/torju-stopped
     fi
-elif dpkg --compare-versions "$2" lt 0.1.1~ && grep -qsw bpf /sys/kernel/security/lsm; then
-    # 0.1.0 left no record that the service was disabled on purpose. Without the
-    # BPF LSM, it was 0.1.0 itself that did not enable it.
-    deb-systemd-helper update-state torju.service
+elif dpkg --compare-versions "$2" lt 0.1.1~ && has_run; then
+    # 0.1.0 left no record of this.
+    deb-systemd-helper update-state torju.service || true
 fi
