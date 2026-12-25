@@ -51,7 +51,7 @@ install -D -m 644 dist/config.toml "$root/etc/torju/config.toml"
 mkdir -p "$root/usr/lib/systemd/system" "$root/usr/share/doc/torju" "$root/DEBIAN"
 sed 's#/usr/local/sbin/#/usr/sbin/#' dist/torju.service >"$root/usr/lib/systemd/system/torju.service"
 install -m 644 dist/debian/copyright CHANGELOG.md LICENSE-* "$root/usr/share/doc/torju/"
-install -m 755 dist/debian/{postinst,prerm,postrm} "$root/DEBIAN/"
+install -m 755 dist/debian/{preinst,postinst,prerm,postrm} "$root/DEBIAN/"
 echo /etc/torju/config.toml >"$root/DEBIAN/conffiles"
 # With "~", Debian sorts 1.0.0-rc.1 before 1.0.0.
 cat >"$root/DEBIAN/control" <<EOF

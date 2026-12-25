@@ -19,6 +19,7 @@ that use an IMA policy may not boot.
   building an image, and after an installation that was interrupted.
 - The package says when a version that was installed by hand is still used, and
   when the service is disabled.
+- An update leaves a service alone that was stopped or disabled.
 - After the reboot that enables the BPF LSM, the service starts by itself.
 - While the BPF LSM is off, the service no longer restarts every second.
 

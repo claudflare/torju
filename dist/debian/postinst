@@ -4,11 +4,7 @@ set -e
 
 # deb-systemd-helper remembers whether an administrator disabled the service. It
 # also works where systemd is not running, for example while building an image.
-if dpkg --compare-versions "$2" lt-nl 0.1.1~ &&
-    ! systemctl --quiet is-enabled torju.service 2>/dev/null; then
-    # 0.1.0 left no record. Do not enable what may have been disabled on purpose.
-    deb-systemd-helper update-state torju.service
-elif deb-systemd-helper --quiet was-enabled torju.service; then
+if deb-systemd-helper --quiet was-enabled torju.service; then
     deb-systemd-helper enable torju.service >/dev/null
 else
     deb-systemd-helper update-state torju.service
@@ -33,40 +29,50 @@ EOF
     exit 0
 fi
 
-if ! systemctl --quiet is-enabled torju.service; then
-    # It can still run, if it was only disabled for the next boot.
-    systemctl try-restart torju.service || true
-    echo "The Torju service is disabled. To enable it: sudo systemctl enable --now torju"
-    exit 0
-fi
-
 lsms=$(cat /sys/kernel/security/lsm 2>/dev/null || true)
 case ",$lsms," in
-*,bpf,*)
-    deb-systemd-invoke restart torju.service || true
-    if systemctl --quiet is-active torju.service; then
-        echo "Torju is active. To see what it blocks: sudo journalctl -u torju -f"
-    else
-        echo "Torju is NOT ACTIVE. To see why: sudo journalctl -u torju"
-    fi
-    ;;
+# If the list cannot be read, try to start, as the agent does.
+*,bpf,* | ,,) ;;
 *)
     # Older kernels do not list "integrity" even if it is on. Leaving it out would
     # turn it off, and a kernel with an IMA policy would then refuse to boot.
     case ",$lsms," in
     *,integrity,*) ;;
-    *) lsms=${lsms:+$lsms,}integrity ;;
+    *) lsms=$lsms,integrity ;;
     esac
     cat <<EOF
 
 Torju is installed, but NOT ACTIVE: this system has to enable the BPF LSM first.
 
-  1. In /etc/default/grub, add this inside the quotes of GRUB_CMDLINE_LINUX="":
+  1. In /etc/default/grub, add this inside the quotes of GRUB_CMDLINE_LINUX="".
+     If there is another lsm= already, replace it:
          lsm=$lsms,bpf
   2. sudo update-grub && sudo reboot
 
-Torju starts with the system after that.
-
 EOF
+    if systemctl --quiet is-enabled torju.service; then
+        echo "Torju starts with the system after that."
+    else
+        echo "The Torju service is disabled. After that: sudo systemctl enable --now torju"
+    fi
+    exit 0
     ;;
 esac
+
+if systemctl --quiet is-active torju.service; then
+    systemctl restart torju.service || true
+elif ! systemctl --quiet is-enabled torju.service; then
+    echo "The Torju service is disabled. To enable it: sudo systemctl enable --now torju"
+    exit 0
+elif [ -e /run/torju-stopped ]; then
+    echo "Torju was stopped, and stays so until the next boot. To start it: sudo systemctl start torju"
+    exit 0
+else
+    deb-systemd-invoke start torju.service || true
+fi
+
+if systemctl --quiet is-active torju.service; then
+    echo "Torju is active. To see what it blocks: sudo journalctl -u torju -f"
+else
+    echo "Torju is NOT ACTIVE. To see why: sudo journalctl -u torju"
+fi

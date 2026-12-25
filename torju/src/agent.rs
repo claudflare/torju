@@ -191,13 +191,14 @@ impl Lists {
 }
 
 fn check_bpf_lsm_is_active(output: &mut Output) -> Result<()> {
-    let Ok(active) = std::fs::read_to_string(ACTIVE_LSMS) else {
+    let active = std::fs::read_to_string(ACTIVE_LSMS).unwrap_or_default();
+    let active = active.trim();
+    if active.is_empty() {
         output.log(format_args!(
             "cannot read {ACTIVE_LSMS}, assuming that the BPF LSM is active"
         ));
         return Ok(());
-    };
-    let active = active.trim();
+    }
     if !active.split(',').any(|lsm| lsm == "bpf") {
         return Err(LsmInactive::new(active).into());
     }
@@ -213,7 +214,7 @@ pub struct LsmInactive {
 
 impl LsmInactive {
     fn new(active: &str) -> Self {
-        let mut wanted: Vec<_> = active.split(',').filter(|lsm| !lsm.is_empty()).collect();
+        let mut wanted: Vec<_> = active.split(',').collect();
         // Older kernels do not list this one even if it is on. Leaving it out would
         // turn it off, and a kernel with an IMA policy would then refuse to boot.
         if !wanted.contains(&"integrity") {
@@ -334,6 +335,5 @@ mod tests {
         let wanted = |active| LsmInactive::new(active).wanted;
         assert_eq!(wanted("lockdown,yama"), "lockdown,yama,integrity,bpf");
         assert_eq!(wanted("integrity,yama"), "integrity,yama,bpf");
-        assert_eq!(wanted(""), "integrity,bpf");
     }
 }
