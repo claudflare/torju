@@ -32,7 +32,7 @@ run_vm() {
         --append "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" -- "$guest")
     # The time limit includes downloading a kernel. vng insists on a terminal,
     # which CI and editors do not provide: `script` creates one.
-    timeout 600 script -qec "$(printf '%q ' "${vm[@]}")" /dev/null </dev/null 2>&1 |
+    timeout 900 script -qec "$(printf '%q ' "${vm[@]}")" /dev/null </dev/null 2>&1 |
         tr -d '\r' >"$logs/$name"
 }
 
@@ -54,7 +54,7 @@ if [ -z "${SKIP_PHP:-}" ]; then
     fi
 fi
 if command -v dpkg-deb >/dev/null; then
-    tests+=(package)
+    tests+=(package-install package-update)
     old=$PWD/target/vm/torju-0.1.0.deb
     sum=aa8914198dfa6a81e66a6f6daccabf836de96bf91100f377bc34d2907e3285aa
     if ! sha256sum --quiet -c <<<"$sum  $old" 2>/dev/null; then
@@ -62,7 +62,9 @@ if command -v dpkg-deb >/dev/null; then
         curl -fsSL -o "$old" https://github.com/claudflare/torju/releases/download/v0.1.0/torju_amd64.deb
         sha256sum --quiet -c <<<"$sum  $old"
     fi
-    run_vm package package.sh "$PWD/target/release-files/torju_amd64.deb" "$old" &
+    for part in install update; do
+        run_vm package-$part package.sh "$PWD/target/release-files/torju_amd64.deb" "$old" $part &
+    done
 fi
 wait
 

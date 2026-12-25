@@ -4,14 +4,26 @@ set -e
 
 # deb-systemd-helper remembers whether an administrator disabled the service. It
 # also works where systemd is not running, for example while building an image.
+# Enabling fails if the service is masked, which must not stop the installation.
 if deb-systemd-helper --quiet was-enabled torju.service; then
-    deb-systemd-helper enable torju.service >/dev/null
+    deb-systemd-helper enable torju.service >/dev/null ||
+        deb-systemd-helper update-state torju.service || true
 else
-    deb-systemd-helper update-state torju.service
+    deb-systemd-helper update-state torju.service || true
 fi
 
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload
+
+case $(systemctl is-enabled torju.service 2>/dev/null || true) in
+masked*)
+    echo "The Torju service is masked, so this version was not started. To use it:"
+    echo "  sudo systemctl unmask torju"
+    echo "  sudo systemctl enable torju"
+    echo "  sudo systemctl restart torju"
+    exit 0
+    ;;
+esac
 
 # A unit in /etc takes precedence over the one of this package.
 if grep -qs '^ExecStart=/usr/local/sbin/torju' /etc/systemd/system/torju.service; then
@@ -24,6 +36,8 @@ this package:
   sudo systemctl daemon-reload
   sudo systemctl reenable torju
   sudo systemctl restart torju
+
+If you changed that file, first add your changes with: sudo systemctl edit torju
 
 EOF
     exit 0

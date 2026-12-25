@@ -1,6 +1,20 @@
 #!/bin/sh
 set -e
-# An upgrade restarts the service at the end instead, to keep the gap short.
+# A Torju that was installed by hand is not the service of this package. But if
+# the program of this package still runs, the other one has to take over.
+if grep -qs '^ExecStart=/usr/local/sbin/torju' /etc/systemd/system/torju.service; then
+    if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+        pid=$(systemctl show --property=MainPID --value torju.service)
+        case $(readlink "/proc/${pid:-0}/exe" || true) in
+        /usr/sbin/torju*)
+            systemctl daemon-reload
+            systemctl try-restart torju.service || true
+            ;;
+        esac
+    fi
+    exit 0
+fi
+# An update restarts the service at the end instead, to keep the gap short.
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
     deb-systemd-invoke stop torju.service || true
 fi

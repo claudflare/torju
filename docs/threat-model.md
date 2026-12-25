@@ -57,7 +57,8 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   same is true for a service in a container that has changed its name.
 - If `/proc` is mounted with `hidepid=` and `gid=`, services that are already
   running are not restricted until they restart. The agent logs this. To avoid
-  it, add that group to `SupplementaryGroups=` in the systemd unit.
+  it, run `sudo systemctl edit torju` and add that group, so that updates keep it:
+  `[Service]`, then `SupplementaryGroups=` with its name on the next line.
 - Restrictions also apply to programs that a site starts on purpose, directly or
   not. With Exim, for example, a script that receives a mail sent by a site can be
   one of them.

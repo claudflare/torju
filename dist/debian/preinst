@@ -4,13 +4,35 @@ set -e
 rm -f /run/torju-stopped
 [ "$1" = upgrade ] && [ -d /run/systemd/system ] || exit 0
 
+# Only set once the agent has reported that it is ready, so not by a failed start.
+ran_since_boot() {
+    time=$(systemctl show --property=ActiveEnterTimestampMonotonic --value torju.service)
+    [ "${time:-0}" != 0 ]
+}
+# 0.1.0 left no record of whether an administrator disabled the service, or
+# whether it was never enabled. Without a sign of the latter, leave it off.
+was_never_enabled() {
+    ! ran_since_boot || return 1
+    list=${DPKG_ADMINDIR:-/var/lib/dpkg}/info/torju.list
+    unpacked=$(stat --format=%Y "$list") || return 1
+    if journalctl --quiet --unit=torju.service --since="@$unpacked" --output=cat 2>/dev/null |
+        grep -qx 'torju: protection active'; then
+        return 1
+    fi
+    # It was installed while building an image, before the first boot.
+    [ ! /etc/machine-id -nt "$list" ] || return 0
+    # The journal goes back to the installation, and would show it.
+    first=$(journalctl --quiet --system --output=short-unix --no-pager 2>/dev/null | head -n 1 | cut -d. -f1)
+    [ -n "$first" ] && [ "$first" -le "$unpacked" ]
+}
+
+# The service can also be off because an installation was never completed, and
+# then the update has to start it.
 if systemctl --quiet is-enabled torju.service; then
-    # Stopped by an administrator. The next boot starts it, and clears this file.
-    if [ "$(systemctl is-active torju.service)" = inactive ]; then
+    # The next boot starts it, and clears this file.
+    if [ "$(systemctl is-active torju.service)" = inactive ] && ran_since_boot; then
         touch /run/torju-stopped
     fi
-elif dpkg --compare-versions "$2" lt 0.1.1~ && grep -qsw bpf /sys/kernel/security/lsm; then
-    # 0.1.0 left no record that the service was disabled on purpose. Without the
-    # BPF LSM, it was 0.1.0 itself that did not enable it.
-    deb-systemd-helper update-state torju.service
+elif dpkg --compare-versions "$2" lt 0.1.1~ && ! was_never_enabled; then
+    deb-systemd-helper update-state torju.service || true
 fi
