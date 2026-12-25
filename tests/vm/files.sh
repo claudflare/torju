@@ -30,6 +30,9 @@ as_service() { $nginx -c "$1; exit \$?"; }
 as_www_data() { setpriv --reuid=www-data --regid=www-data --clear-groups $nginx -c "$1; exit \$?"; }
 as_app() { $node -c "$1; exit \$?"; }
 
+# As on a machine with systemd: what is mounted in a new namespace can appear here too.
+mount --make-rshared /
+
 # Containers often have a key file that is mounted from the host.
 mkdir -p /srv/container/.ssh
 touch /srv/keys /srv/container/.ssh/authorized_keys
@@ -81,6 +84,7 @@ root_attacks=(
     "directory above cron replaced|cp -a /var/spool /var/new && mv /var/spool /var/old && mv /var/new /var/spool"
     "filesystem mounted on the directory of cron|mount -t tmpfs tmpfs /etc/cron.d && umount /etc/cron.d"
     "the same with the older system call|python3 /srv/payload.py mount /etc/cron.d && umount /etc/cron.d"
+    "the same from a namespace that shares it|unshare -m --propagation unchanged mount -t tmpfs tmpfs /etc/cron.d && umount /etc/cron.d"
     "new directory|mkdir /etc/systemd/evil"
     "systemd unit|echo unit >/etc/systemd/system/evil.service"
     "systemd unit, enabled|ln -s /srv/x /etc/systemd/system/evil.wants"
@@ -138,6 +142,10 @@ as_service "echo job >/etc/cron.d/evil" 2>/dev/null
 logged "event for a cron job" '"event":"write","action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
 as_service "mount -t tmpfs tmpfs /etc/cron.d" 2>/dev/null
 logged "event for a mount" '"event":"mount","action":"block","rule":"service-files","path":"/etc/cron.d"'
+mkdir /srv/new && mount -t tmpfs tmpfs /srv/new
+as_service "echo key >/srv/new/authorized_keys" 2>/dev/null
+logged "event on a filesystem that was just mounted" '"event":"write","action":"block","rule":"service-files","path":"/srv/new/authorized_keys"'
+umount /srv/new
 deep=$home; for i in $(seq 30); do deep=$deep/$(printf 'd%.0s' $(seq 100)); done
 mkdir -p "$deep"
 denied "key file in a very long path" as_service "cd $home && for i in \$(seq 30); do cd dd*; done; echo key >authorized_keys"

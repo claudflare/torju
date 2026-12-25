@@ -28,6 +28,9 @@ const NAME_CAPACITY: usize = 256;
 /// Parents of a process that are followed at most.
 const MAX_PARENTS: usize = 64;
 
+/// Copies of a mount in other namespaces that are looked at.
+const MAX_PEERS: usize = 128;
+
 /// Names written by [`names`] at most.
 const MAX_NAMES: usize = 32;
 
@@ -53,6 +56,7 @@ offsets!(
     OFF_MOUNT_PARENT,
     OFF_MOUNT_POINT,
     OFF_MOUNT_NS,
+    OFF_MOUNT_SHARE,
     OFF_DENTRY_INODE,
     OFF_DENTRY_PARENT,
     OFF_DENTRY_NAME,
@@ -171,7 +175,12 @@ pub fn visit_ancestors(file: *const u8, mut visit: impl FnMut(InodeAddress) -> b
 /// The `struct mount` that `file` was opened through.
 #[inline(always)]
 fn file_mount(file: *const u8) -> Option<*const u8> {
-    let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
+    path_mount(file.wrapping_add(OFF_FILE_PATH.load() as usize))
+}
+
+/// The `struct mount` of a `struct path`.
+#[inline(always)]
+fn path_mount(path: *const u8) -> Option<*const u8> {
     let vfsmount: *const u8 = field(path, &OFF_PATH_MNT)?;
     // `struct vfsmount` is embedded in `struct mount`.
     Some(vfsmount.wrapping_sub(OFF_MOUNT_MNT.load() as usize))
@@ -226,23 +235,74 @@ pub fn mount_point(file: *const u8) -> Option<*const u8> {
     field(mount, &OFF_MOUNT_POINT)
 }
 
-/// Whether the current process sees the mounts of the host, and not those of a
-/// container or another namespace. Also `true` if this cannot be found out.
+/// Where the current process can mount something.
+pub enum MountScope {
+    /// Its mounts are those of the host. Also used if this cannot be found out.
+    Host,
+    /// It is in a container or another namespace, but what it mounts on this path
+    /// appears on the host too.
+    SharedWithHost,
+    /// Only processes in its own or other namespaces see it.
+    Isolated,
+}
+
+/// What a mount on `path`, a `struct path`, by the current process would affect.
 #[inline(always)]
-pub fn is_in_host_mount_namespace() -> bool {
-    let current = current_task();
-    let mut task = current;
-    // The first process of the kernel is its own parent.
-    for _ in 0..MAX_PARENTS {
-        let Some(parent) = field(task, &OFF_TASK_PARENT) else {
+pub fn mount_scope(path: *const u8) -> MountScope {
+    let Some(host) = host_mount_namespace() else {
+        return MountScope::Host;
+    };
+    if mount_namespace(current_task()).is_none_or(|current| current == host) {
+        return MountScope::Host;
+    }
+    // A new filesystem goes on the one at `path`, or below it, on its parent.
+    let is_isolated = path_mount(path).is_some_and(|mount| {
+        !is_shared_with(mount, host)
+            && field(mount, &OFF_MOUNT_PARENT).is_some_and(|parent| !is_shared_with(parent, host))
+    });
+    if is_isolated {
+        MountScope::Isolated
+    } else {
+        MountScope::SharedWithHost
+    }
+}
+
+/// Whether what is mounted on `mount` is copied to the namespace `namespace`. Also
+/// `true` if this cannot be found out.
+///
+/// A new namespace starts with copies of all mounts. The kernel keeps copies that
+/// share what is mounted on them in a circular list.
+#[inline(always)]
+fn is_shared_with(mount: *const u8, namespace: u64) -> bool {
+    let mut peer = mount;
+    for _ in 0..MAX_PEERS {
+        if field(peer, &OFF_MOUNT_NS) == Some(namespace) {
+            return true;
+        }
+        let Some(next) = field::<*const u8>(peer, &OFF_MOUNT_SHARE) else {
             return true;
         };
+        peer = next.wrapping_sub(OFF_MOUNT_SHARE.load() as usize);
+        if peer == mount {
+            return false;
+        }
+    }
+    true
+}
+
+/// The mount namespace of the first process.
+#[inline(always)]
+fn host_mount_namespace() -> Option<u64> {
+    let mut task = current_task();
+    // The first process of the kernel is its own parent.
+    for _ in 0..MAX_PARENTS {
+        let parent = field(task, &OFF_TASK_PARENT)?;
         if parent == task {
-            return mount_namespace(current) == mount_namespace(task);
+            return mount_namespace(task);
         }
         task = parent;
     }
-    true
+    None
 }
 
 #[inline(always)]

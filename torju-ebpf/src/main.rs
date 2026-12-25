@@ -23,6 +23,8 @@ use torju_common::{
     RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress, TaskScan,
 };
 
+use crate::kernel::MountScope;
+
 const EPERM: i32 = 1;
 const EAGAIN: i32 = 11;
 
@@ -351,7 +353,17 @@ pub fn sb_mount(ctx: LsmContext) -> i32 {
     if previous != 0 {
         return previous;
     }
-    protect_mounts(ctx.arg(1))
+    protect_mounts(ctx.arg(1), adds_a_mount(ctx.arg(3)))
+}
+
+/// Whether `mount` with these flags does not only change an existing mount.
+#[inline(always)]
+fn adds_a_mount(flags: u64) -> bool {
+    const REMOUNT: u64 = 1 << 5;
+    const BIND: u64 = 1 << 12;
+    // Unbindable, private, slave and shared.
+    const PROPAGATION: u64 = 0b1111 << 17;
+    flags & REMOUNT == 0 && (flags & BIND != 0 || flags & PROPAGATION == 0)
 }
 
 /// Like `sb_mount`, for the newer system calls.
@@ -361,16 +373,23 @@ pub fn move_mount(ctx: LsmContext) -> i32 {
     if previous != 0 {
         return previous;
     }
-    protect_mounts(ctx.arg(1))
+    protect_mounts(ctx.arg(1), true)
 }
 
 /// Returns the kernel's answer to a mount on `path` by the current thread.
 ///
-/// What a service mounts in a namespace of its own does not affect other programs.
+/// What a service mounts in a namespace of its own does not affect other programs,
+/// unless that namespace shares it with the host. The first thing that programs such
+/// as `unshare` do there is to stop the sharing, which `adds_a_mount` tells apart.
 #[inline(always)]
-fn protect_mounts(path: *const u8) -> i32 {
-    if files_action() < ACTION_ALERT || !kernel::is_in_host_mount_namespace() {
+fn protect_mounts(path: *const u8, adds_a_mount: bool) -> i32 {
+    if files_action() < ACTION_ALERT {
         return 0;
+    }
+    match kernel::mount_scope(path) {
+        MountScope::Host => {}
+        MountScope::SharedWithHost if adds_a_mount => {}
+        _ => return 0,
     }
     match kernel::path_dentry(path) {
         Some(dentry) => deny_or_report(dentry, EVENT_MOUNT),
