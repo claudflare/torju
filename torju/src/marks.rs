@@ -38,8 +38,8 @@ const ONLY_BY_PATH: &str = "can only be matched by path";
 /// Device and inode number, as `stat` returns them.
 type FileId = (u64, u64);
 
-/// Files to mark, with their value.
-type Wanted<V> = HashMap<FileId, (OwnedFd, V)>;
+/// Files to mark, with their value. The file can only be missing if it has a mark.
+type Wanted<V> = HashMap<FileId, (Option<OwnedFd>, V)>;
 
 /// A map keyed by inode address, and the files it has entries for.
 struct Marks<V: Pod> {
@@ -71,11 +71,10 @@ impl<V: Pod + PartialEq> Marks<V> {
     fn set(&mut self, mut wanted: Wanted<V>, ebpf: &mut Ebpf, cookie: u64) -> Result<()> {
         let map = &mut self.map;
         self.marked.retain(|id, mark| {
-            let keep = wanted
-                .get(id)
-                .is_some_and(|(_, value)| *value == mark.value);
-            if keep {
-                wanted.remove(id);
+            if let Some((_, value)) = wanted.remove(id) {
+                if value != mark.value && map.insert(&mark.inode, &value, 0).is_ok() {
+                    mark.value = value;
+                }
                 return true;
             }
             // If this failed, closing the file would leave a dangling address.
@@ -86,6 +85,9 @@ impl<V: Pod + PartialEq> Marks<V> {
         }
         let mut identifier = Identifier::attach(ebpf, cookie)?;
         for (id, (file, value)) in wanted {
+            let Some(file) = file else {
+                continue;
+            };
             let inode = identifier.inode(&file)?;
             self.map
                 .insert(&inode, &value, 0)
@@ -106,6 +108,17 @@ struct FileMarks {
     inodes: Marks<u32>,
     map: maps::HashMap<MapData, FileName, u32>,
     names: HashMap<FileName, u32>,
+    /// What the last successful lookup of each path gave.
+    located: HashMap<String, Located>,
+}
+
+/// The files of an entry of the `files` list.
+#[derive(Clone, Default)]
+struct Located {
+    /// With their `INODE_*` and `DIR_*` flags.
+    inodes: Vec<(FileId, u32)>,
+    /// The directory that contains it, the name in there, and its `NAME_*` value.
+    names: Vec<(FileId, String, u32)>,
 }
 
 impl FileMarks {
@@ -117,6 +130,7 @@ impl FileMarks {
             inodes: Marks::new(ebpf, "PROTECTED_INODES")?,
             map: maps::HashMap::try_from(map)?,
             names: HashMap::new(),
+            located: HashMap::new(),
         })
     }
 
@@ -130,7 +144,8 @@ impl FileMarks {
         ebpf: &mut Ebpf,
         cookie: u64,
     ) -> Result<()> {
-        self.inodes.set(inodes, ebpf, cookie)?;
+        // The other names must not depend on whether this works.
+        let result = self.inodes.set(inodes, ebpf, cookie);
         let anywhere = anywhere.iter();
         let mut wanted: HashMap<FileName, u32> = anywhere
             .map(|name| (file_name(0, name), NAME_PROTECTED))
@@ -152,7 +167,7 @@ impl FileMarks {
                 self.names.insert(name, value);
             }
         }
-        Ok(())
+        result
     }
 }
 
@@ -275,7 +290,7 @@ impl AllMarks {
         for path in &config.builtin.trusted_runtimes {
             match open_caller(path) {
                 Some((id, file, true)) => {
-                    callers.insert(id, (file, 1));
+                    callers.insert(id, (Some(file), 1));
                 }
                 Some((_, _, false)) => {
                     let path = path.to_string_lossy();
@@ -302,33 +317,33 @@ impl AllMarks {
         files: &FilePolicy,
         output: &mut Output,
     ) -> Result<()> {
-        let Protected {
-            entries,
-            existing,
-            leading,
-            problems,
-        } = files.locate();
-        for (path, problem) in problems {
-            self.report(output, &path, &format!("is not protected: {problem}"));
-        }
         let mut wanted: Wanted<u32> = HashMap::new();
-        for (paths, flag) in [
-            (existing, INODE_PROTECTED),
-            (leading, DIR_LEADS_TO_PROTECTED),
-        ] {
-            for path in paths {
-                if let Some((id, file)) = self.open(&path, "cannot be protected", output) {
-                    wanted.entry(id).or_insert((file, 0)).1 |= flag;
-                }
-            }
-        }
         let mut names = Vec::new();
-        for ((directory, name), value) in entries {
-            if let Some((id, file)) = self.open(&directory, "cannot be protected", output) {
-                wanted.entry(id).or_insert((file, 0)).1 |= DIR_HAS_NAMES;
-                names.push((id, name, value));
+        for (path, protected) in files.locate() {
+            for (path, problem) in &protected.problems {
+                self.report(output, path, &format!("is not protected: {problem}"));
             }
+            let (located, failure) = open_protected(protected, &mut wanted);
+            if let Some(failure) = failure {
+                // A service can cause this, for example with a filesystem that only it
+                // can read. That must not remove a protection.
+                let text = format!("cannot be looked up, its protection stays the same: {failure}");
+                self.report(output, path, &text);
+                let previous = self.files.located.get(path).cloned();
+                self.files
+                    .located
+                    .insert(path.to_owned(), previous.unwrap_or(located));
+            } else {
+                self.files.located.insert(path.to_owned(), located);
+            }
+            let located = &self.files.located[path];
+            for &(id, flags) in &located.inodes {
+                wanted.entry(id).or_insert((None, 0)).1 |= flags;
+            }
+            names.extend(located.names.iter().cloned());
         }
+        // Files that were opened, but not used after a failure.
+        wanted.retain(|_, (_, flags)| *flags != 0);
         self.files
             .set(wanted, &names, files.names(), ebpf, self.cookie)
     }
@@ -357,7 +372,7 @@ impl AllMarks {
                 .get(&id)
                 .is_none_or(|(_, other)| other.action < value.action)
             {
-                wanted.insert(id, (file, value));
+                wanted.insert(id, (Some(file), value));
             }
         }
         wanted
@@ -372,7 +387,7 @@ impl AllMarks {
         let mut wanted = HashMap::new();
         for (path, value) in paths {
             if let Some((id, file)) = self.open(&path, ONLY_BY_PATH, output) {
-                wanted.entry(id).or_insert((file, value));
+                wanted.entry(id).or_insert((Some(file), value));
             }
         }
         wanted
@@ -397,6 +412,40 @@ impl AllMarks {
             output.log(format_args!("{path} {text}"));
         }
     }
+}
+
+/// Opens the files of an entry, and keeps them in `opened`. Also returns why the result
+/// is incomplete, if it is.
+fn open_protected(protected: Protected, opened: &mut Wanted<u32>) -> (Located, Option<String>) {
+    let mut located = Located::default();
+    let mut failure = protected.failure;
+    let mut open = |path: &str, flags| match open_marked(path) {
+        Ok((id, file)) => {
+            opened.entry(id).or_insert((None, 0)).0 = Some(file);
+            located.inodes.push((id, flags));
+            Some(id)
+        }
+        // It was replaced just now. The next refresh will find it.
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+        Err(error) => {
+            failure = Some(error.to_string());
+            None
+        }
+    };
+    for path in &protected.existing {
+        open(path, INODE_PROTECTED);
+    }
+    for path in &protected.leading {
+        open(path, DIR_LEADS_TO_PROTECTED);
+    }
+    let mut names = Vec::new();
+    for ((directory, name), value) in protected.entries {
+        if let Some(id) = open(&directory, DIR_HAS_NAMES) {
+            names.push((id, name, value));
+        }
+    }
+    located.names = names;
+    (located, failure)
 }
 
 /// Opens a file or, if `path` ends with `/`, a directory. Fails if any part of

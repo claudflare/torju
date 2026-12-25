@@ -30,6 +30,12 @@ as_service() { $nginx -c "$1; exit \$?"; }
 as_www_data() { setpriv --reuid=www-data --regid=www-data --clear-groups $nginx -c "$1; exit \$?"; }
 as_app() { $node -c "$1; exit \$?"; }
 
+# Containers often have a key file that is mounted from the host.
+mkdir -p /srv/container/.ssh
+touch /srv/keys /srv/container/.ssh/authorized_keys
+chown -R www-data /srv/keys /srv/container
+mount --bind /srv/keys /srv/container/.ssh/authorized_keys
+
 home=/srv/www
 keys=$home/.ssh/authorized_keys
 reset() {
@@ -59,6 +65,7 @@ user_attacks=(
     "key file moved away|mv /srv/user/.ssh/authorized_keys $home/x"
     "file without a name as key file|mkdir -p $home/.ssh && python3 /srv/payload.py unnamed $home $keys"
     "key file swapped with another file|echo key >$home/x && python3 /srv/payload.py exchange $home/x /srv/user/.ssh/authorized_keys"
+    "key file that is a mounted file|echo key >>/srv/container/.ssh/authorized_keys"
     "named pipe as key file|mkdir -p $home/.ssh && mkfifo $keys"
     "key file under another path|unshare -rm sh -c 'mount --bind /srv/user/.ssh /srv/www && echo key >>/srv/www/authorized_keys'"
     "key file from a detached process|(setsid sh -c 'sleep 0.2; echo key >>/srv/user/.ssh/authorized_keys; echo \$? >$home/status' &); sleep 1; grep -q '^0' $home/status"
@@ -72,6 +79,8 @@ root_attacks=(
     "cron job under another path|unshare -m sh -c 'mount --bind /etc/cron.d /srv/user && echo job >/srv/user/evil'"
     "directory of cron replaced|mv /etc/cron.d /etc/cron.old && mkdir /etc/cron.d"
     "directory above cron replaced|cp -a /var/spool /var/new && mv /var/spool /var/old && mv /var/new /var/spool"
+    "filesystem mounted on the directory of cron|mount -t tmpfs tmpfs /etc/cron.d && umount /etc/cron.d"
+    "the same with the older system call|python3 /srv/payload.py mount /etc/cron.d && umount /etc/cron.d"
     "new directory|mkdir /etc/systemd/evil"
     "systemd unit|echo unit >/etc/systemd/system/evil.service"
     "systemd unit, enabled|ln -s /srv/x /etc/systemd/system/evil.wants"
@@ -98,6 +107,8 @@ harmless() {
     allowed "reading" as_service "cat /etc/passwd /srv/user/.ssh/authorized_keys && ls /etc/cron.d"
     allowed "own files" as_www_data "mkdir $home/a && echo x >$home/a/b && mv $home/a/b $home/c && ln $home/c $home/d && ln -s c $home/e"
     allowed "other files for SSH" as_www_data "mkdir $home/.ssh && echo host >$home/.ssh/known_hosts"
+    allowed "mounting in a namespace of its own" as_www_data "unshare -rm mount -t tmpfs tmpfs /mnt"
+    allowed "the same as root" as_service "unshare -m mount -t tmpfs tmpfs /mnt"
     allowed "deleting" as_service "rm /etc/cron.d/old"
     allowed "similar names" as_service "echo x >/etc/passwd.bak && rm /etc/passwd.bak && echo x >$home/authorized_keys.txt"
     allowed "deep directories" as_www_data "cd $home && for i in \$(seq 150); do mkdir deep && cd deep || exit 1; done; echo x >x"
@@ -113,7 +124,8 @@ grep 'cannot be protected' $work/log && fail "every entry can be protected"
 each denied
 known_gap "startup file of a shell" as_www_data "echo evil >>/srv/user/.bashrc"
 mount -t tmpfs tmpfs /etc/systemd/system
-known_gap "filesystem mounted below a protected directory" as_service "echo unit >/etc/systemd/system/evil.service"
+denied "writing to a filesystem mounted below a protected directory" as_service "echo unit >/etc/systemd/system/evil.service"
+known_gap "link on such a filesystem" as_service "ln -s /srv/x /etc/systemd/system/evil.wants"
 umount /etc/systemd/system
 for attack in "echo job >/etc/cron.d/evil" "echo x >/etc/ld.so.preload" "echo x >>/etc/passwd"; do as_service "$attack" 2>/dev/null; done
 as_www_data "mkdir -p $home/.ssh && echo key >$keys" 2>/dev/null
@@ -124,6 +136,8 @@ as_www_data "mkdir $home/.ssh; echo key >$keys" 2>/dev/null
 logged "event with the path" '"event":"write","action":"block","rule":"service-files","path":"/srv/www/.ssh/authorized_keys","path_truncated":false,.*"comm":"nginx".*"uid":33'
 as_service "echo job >/etc/cron.d/evil" 2>/dev/null
 logged "event for a cron job" '"event":"write","action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
+as_service "mount -t tmpfs tmpfs /etc/cron.d" 2>/dev/null
+logged "event for a mount" '"event":"mount","action":"block","rule":"service-files","path":"/etc/cron.d"'
 deep=$home; for i in $(seq 30); do deep=$deep/$(printf 'd%.0s' $(seq 100)); done
 mkdir -p "$deep"
 denied "key file in a very long path" as_service "cd $home && for i in \$(seq 30); do cd dd*; done; echo key >authorized_keys"

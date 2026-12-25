@@ -1,7 +1,7 @@
 //! Decodes kernel events and formats them as JSON lines.
 
 use serde::Serialize;
-use torju_common::{ACTION_BLOCK, EVENT_WRITE, Event, PATH_LEN_UNKNOWN};
+use torju_common::{ACTION_BLOCK, EVENT_EXEC, EVENT_MOUNT, Event, PATH_LEN_UNKNOWN};
 
 use crate::{mounts::Mounts, policy::Policy};
 
@@ -37,8 +37,7 @@ pub fn decode(data: &[u8]) -> Option<Event> {
 
 impl<'a> Record<'a> {
     pub fn new(event: &Event, policy: &'a Policy, mounts: &mut Mounts) -> Self {
-        let is_write = event.kind == EVENT_WRITE;
-        let (path, path_truncated) = if is_write {
+        let (path, path_truncated) = if event.kind != EVENT_EXEC {
             let truncated = event.path_len == PATH_LEN_UNKNOWN;
             let path = path_from_names(&event.path);
             if truncated {
@@ -53,7 +52,11 @@ impl<'a> Record<'a> {
         };
         Self {
             time: format!("{:.3}", jiff::Timestamp::now()),
-            event: if is_write { "write" } else { "exec" },
+            event: match event.kind {
+                EVENT_EXEC => "exec",
+                EVENT_MOUNT => "mount",
+                _ => "write",
+            },
             action: if event.action == ACTION_BLOCK {
                 "block"
             } else {
@@ -97,7 +100,7 @@ fn lossy(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use torju_common::{
-        COMM_LEN, EVENT_EXEC, EVENT_PATH_LEN, RULE_SERVICE_FILES, RULE_UNRESOLVABLE_PATH,
+        COMM_LEN, EVENT_PATH_LEN, EVENT_WRITE, RULE_SERVICE_FILES, RULE_UNRESOLVABLE_PATH,
     };
 
     use super::*;

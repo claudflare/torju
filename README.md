@@ -31,7 +31,7 @@ sensitive files in this table:
 | `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
 | `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
 | `service-shells` | Shells and interpreters, such as `sh` and `python3`, started by a web server or PHP. **Only reported by default** |
-| `service-files` | Changes by a web server or PHP to files that would let an attacker come back: `authorized_keys`, cron jobs, systemd units, accounts, `sudo` rules and [others](dist/config.toml) |
+| `service-files` | Changes by a web server or PHP to files that would let an attacker come back: `authorized_keys`, cron jobs, systemd units, accounts, `sudo` rules and [others](dist/config.toml). Also mounting filesystems, which could contain such files |
 
 The last three cover everything the service starts, directly or not, and leave
 administrators alone. By default, a reverse shell or a downloaded script is

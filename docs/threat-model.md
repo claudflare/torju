@@ -9,8 +9,8 @@ would let them come back.
 
 - **An attacker with root privileges.** They can stop the agent. Torju aims to
   act before that point. The restrictions of a service still apply if one of its
-  processes becomes root, but root has other ways, such as mounting a filesystem
-  over `/etc/cron.d` or asking systemd to run a command.
+  processes becomes root, but root has other ways, such as asking systemd to run a
+  command.
 - **Kernel exploits.** An attacker who controls the kernel controls Torju.
 - **Code that runs inside the exploited process**, without executing a program or
   changing a protected file.
@@ -32,7 +32,7 @@ when one is closed.
 | Shells and interpreters started by a service, unless `service-shells = "block"` | ✓ | A reverse shell with `bash` |
 | Code that a service runs itself | ✓ | A web shell in PHP, PHP's `copy()` to download a file, or reading passwords from the site's configuration |
 | Files that run later and that the `files` list does not name | ✓ | `~/.bashrc`, `/etc/apt/apt.conf.d/`, or the site's own scripts that a cron job runs |
-| Filesystems mounted below a protected directory | ✓ | A separate filesystem on `/etc/systemd/system`; add its path to `files` |
+| Links, directories and renamed files on a filesystem that is mounted below a protected directory | ✓ | `ln -s` on a separate filesystem on `/etc/systemd/system`; add its path to `files` |
 | Protected names on filesystems that ignore case, and snapshots of btrfs | | `AUTHORIZED_KEYS` on ext4 with the `casefold` feature; a snapshot created with the name of a protected directory |
 | Tools that the lists of `[services]` do not name, or a copy of one | | `openssl s_client`, `git clone`, `cp /usr/bin/wget ~/x` |
 | `busybox` as a tool, because it counts as a shell | | `wget` in containers based on Alpine |
@@ -58,6 +58,8 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   them.
 - `service-files` looks at most 128 directories up from a file. What is deeper below a
   listed directory is not protected.
+- `service-files` stops services from mounting filesystems, but not in a container or
+  another mount namespace, where this does not affect the host.
 - In a container, `service-files` covers `authorized_keys`, and the directories of
   the host that the container can see, but not its own `/etc`.
 - What a web server starts is restricted like the web server, whatever it is. This

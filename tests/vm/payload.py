@@ -79,6 +79,14 @@ def exchange(first, second):
         raise OSError(error, os.strerror(error))
 
 
+def mount(directory):
+    """Mount with the older system call, which mount(8) may not use any more."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(b"tmpfs", directory.encode(), b"tmpfs", 0, None) < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 def unnamed(directory, target):
     """Give a name to a file that was created without one."""
     fd = os.open(directory, os.O_TMPFILE | os.O_WRONLY)

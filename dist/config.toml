@@ -29,7 +29,8 @@ service-shells = "alert"
 
 # Changes by a web server or PHP, or by anything they started, to files that would
 # let an attacker come back: SSH keys, cron jobs, systemd units, accounts and
-# similar files, see "files" below. Reading them is not affected. Use "alert" if your
+# similar files, see "files" below. Also mounting filesystems outside of containers,
+# because they could contain such files. Reading them is not affected. Use "alert" if your
 # sites manage such files on purpose, as control panels do, run crontab or at, or
 # store copies of them, such as the backup of a home directory.
 service-files = "block"

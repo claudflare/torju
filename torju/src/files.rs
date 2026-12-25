@@ -3,12 +3,12 @@
 //! These are the files that let an attacker come back, or become root later.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs, io,
     path::Path,
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Error, Result, ensure};
 use torju_common::{FILE_NAME_LEN, NAME_OF_LINK, NAME_PROTECTED};
 
 use crate::{
@@ -16,8 +16,12 @@ use crate::{
     policy::{Finding, resolve, validate},
 };
 
-/// Entries that the kernel's maps have room for, with the directories above them.
-const MAX_ENTRIES: usize = 128;
+const MAX_ENTRIES: usize = 256;
+
+/// Half of what the kernel's `PROTECTED_INODES` and `PROTECTED_NAMES` maps have room
+/// for, because replaced files can still be there.
+const MAX_INODES: usize = 2048;
+const MAX_NAMES: usize = 1024;
 
 /// The configured list.
 #[derive(Debug, Default)]
@@ -30,7 +34,7 @@ pub struct FilePolicy {
     trusted_uid: u32,
 }
 
-/// Where the protected files are at the moment.
+/// Where the file or directory of one entry is at the moment.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Protected {
     /// Files or directories, which may not exist, as the directory that contains
@@ -41,8 +45,11 @@ pub struct Protected {
     pub existing: BTreeSet<String>,
     /// The directories above the entries, which must stay in place.
     pub leading: BTreeSet<String>,
-    /// Paths that cannot be looked up, and why.
+    /// Paths that are not protected, and why.
     pub problems: BTreeMap<String, String>,
+    /// Why this is incomplete, if something could not be read. This may change, and
+    /// a service may have caused it.
+    pub failure: Option<String>,
 }
 
 impl FilePolicy {
@@ -93,34 +100,61 @@ impl FilePolicy {
 
     /// Looks up the paths. Links are followed each time, because they may have
     /// changed.
-    pub fn locate(&self) -> Protected {
-        let mut result = Protected::default();
+    pub fn locate(&self) -> Vec<(&str, Protected)> {
+        let mut inodes = HashSet::new();
+        let mut names = 0;
+        let mut located = Vec::new();
         for path in &self.paths {
-            // The name itself, which could be a link that a service replaces.
-            let (parent, name) = split(path);
-            if let Ok(parent) = resolve(&parent, self.trusted_uid) {
-                result.add_entry(parent.path, name, NAME_PROTECTED);
+            let mut protected = self.locate_path(path);
+            let parents = protected.entries.keys().map(|(parent, _)| parent);
+            let paths = protected.existing.iter().chain(&protected.leading);
+            let new: Vec<String> = paths.chain(parents).cloned().collect();
+            let count = new.iter().filter(|path| !inodes.contains(*path)).count();
+            // Without this, one entry could take the place of all the others.
+            if inodes.len() + count > MAX_INODES || names + protected.entries.len() > MAX_NAMES {
+                let text = "there are too many entries and directories above them";
+                protected = Protected::default();
+                protected.problems.insert(path.clone(), text.to_owned());
+            } else {
+                inodes.extend(new);
+                names += protected.entries.len();
             }
-            // What it leads to.
-            let target = match resolve(path, self.trusted_uid) {
-                Ok(target) => target,
-                Err(error) => {
-                    result.problems.insert(path.clone(), format!("{error:#}"));
-                    continue;
-                }
-            };
-            let (parent, name) = split(&target.path);
-            result.add_entry(parent, name, NAME_PROTECTED);
-            if is_directory(&target.path) {
+            located.push((path.as_str(), protected));
+        }
+        located
+    }
+
+    fn locate_path(&self, path: &str) -> Protected {
+        let mut result = Protected::default();
+        // The name itself, which could be a link that a service replaces.
+        let (parent, name) = split(path);
+        if let Ok(parent) = resolve(&parent, self.trusted_uid) {
+            result.add_entry(parent.path, name, NAME_PROTECTED);
+        }
+        // What it leads to.
+        let target = match resolve(path, self.trusted_uid) {
+            Ok(target) => target,
+            Err(error) => {
+                result.add_error(path, &error);
+                return result;
+            }
+        };
+        let (parent, name) = split(&target.path);
+        result.add_entry(parent, name, NAME_PROTECTED);
+        match kind(&target.path) {
+            Ok(Kind::Directory) => {
                 result.existing.insert(target.path + "/");
-            } else if fs::symlink_metadata(&target.path).is_ok() {
+            }
+            Ok(Kind::Other) => {
                 result.existing.insert(target.path);
             }
-            // A service could make a link on the way lead elsewhere.
-            for link in target.links.iter().filter_map(|link| link.to_str()) {
-                let (parent, name) = split(link);
-                result.add_entry(parent, name, NAME_OF_LINK);
-            }
+            Ok(Kind::Missing) => {}
+            Err(error) => result.add_error(path, &error.into()),
+        }
+        // A service could make a link on the way lead elsewhere.
+        for link in target.links.iter().filter_map(|link| link.to_str()) {
+            let (parent, name) = split(link);
+            result.add_entry(parent, name, NAME_OF_LINK);
         }
         result
     }
@@ -128,8 +162,11 @@ impl FilePolicy {
     /// Reports entries that have no effect, or that may be a typo. Few machines have
     /// all the defaults.
     pub fn check(&self) -> Vec<Finding> {
-        let problems = self.locate().problems;
-        let problems = problems.into_iter().map(|(path, error)| {
+        let problems = self.locate().into_iter().flat_map(|(path, protected)| {
+            let failure = protected.failure.map(|error| (path.to_owned(), error));
+            protected.problems.into_iter().chain(failure)
+        });
+        let problems = problems.map(|(path, error)| {
             let text = format!("[services] files: {path} is not protected: {error}");
             Finding::Problem(text)
         });
@@ -165,8 +202,13 @@ impl Protected {
     /// Without the directory, there is nothing to protect yet. Protecting its own
     /// name instead could stop a service from creating something harmless.
     fn add_entry(&mut self, parent: String, name: &str, value: u32) {
-        if name.is_empty() || !is_directory(&parent) {
-            return;
+        match kind(&parent) {
+            Ok(Kind::Directory) if !name.is_empty() => {}
+            Ok(_) => return,
+            Err(error) => {
+                self.add_error(&parent, &error.into());
+                return;
+            }
         }
         // The names in the configuration were checked, but links can lead to others.
         if let Err(error) = check_name(name) {
@@ -183,10 +225,32 @@ impl Protected {
         let strictest = entry.or_insert(value);
         *strictest = value.max(*strictest);
     }
+
+    fn add_error(&mut self, path: &str, error: &Error) {
+        let text = format!("{error:#}");
+        if error.is::<io::Error>() {
+            self.failure = Some(text);
+        } else {
+            self.problems.insert(path.to_owned(), text);
+        }
+    }
 }
 
-fn is_directory(path: &str) -> bool {
-    fs::symlink_metadata(Path::new(path)).is_ok_and(|metadata| metadata.is_dir())
+enum Kind {
+    Directory,
+    Other,
+    Missing,
+}
+
+fn kind(path: &str) -> io::Result<Kind> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => Ok(Kind::Directory),
+        Ok(_) => Ok(Kind::Other),
+        Err(error) => match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(Kind::Missing),
+            _ => Err(error),
+        },
+    }
 }
 
 /// The directory, with a final `/`, and the name of an absolute path.
@@ -242,7 +306,7 @@ mod tests {
         /// Looks up these names. Entries and directories are relative to the
         /// machine again.
         fn locate(&self, names: &[&str]) -> (Vec<(String, String)>, Vec<String>) {
-            let found = self.policy(names).locate();
+            let found = merged(&self.policy(names));
             assert!(found.problems.is_empty(), "{:?}", found.problems);
             let relative = |path: &String| path.strip_prefix(&self.path("")).unwrap().to_owned();
             let entries = found.entries.iter();
@@ -259,6 +323,18 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    fn merged(policy: &FilePolicy) -> Protected {
+        let mut result = Protected::default();
+        for (_, mut protected) in policy.locate() {
+            assert_eq!(protected.failure, None);
+            result.entries.append(&mut protected.entries);
+            result.existing.append(&mut protected.existing);
+            result.leading.append(&mut protected.leading);
+            result.problems.append(&mut protected.problems);
+        }
+        result
     }
 
     fn entry(directory: &str, name: &str) -> (String, String) {
@@ -293,7 +369,7 @@ mod tests {
         let existing = ["usr/lib/systemd/", "usr/passwd"].map(str::to_owned);
         assert_eq!(found, (entries, existing.to_vec()));
 
-        let entries = machine.policy(&["lib/systemd/"]).locate().entries;
+        let entries = merged(&machine.policy(&["lib/systemd/"])).entries;
         let value = |dir, name: &str| entries[&(machine.path(dir), name.to_owned())];
         assert_eq!(value("", "lib"), NAME_OF_LINK);
         assert_eq!(value("usr/lib/", "systemd"), NAME_PROTECTED);
@@ -306,7 +382,7 @@ mod tests {
         fs::write(machine.path(&long), "").unwrap();
         symlink(&long, machine.path("link")).unwrap();
         let policy = machine.policy(&["link"]);
-        let names = policy.locate().entries.into_keys().map(|(_, name)| name);
+        let names = merged(&policy).entries.into_keys().map(|(_, name)| name);
         assert_eq!(names.collect::<Vec<_>>(), ["link"]);
         assert!(matches!(policy.check()[..], [Finding::Problem(_)]));
     }
@@ -315,11 +391,53 @@ mod tests {
     fn directories_above_an_entry_stay_in_place() {
         let machine = Machine::new("leading");
         fs::create_dir_all(machine.path("a/b")).unwrap();
-        let leading = machine.policy(&["a/b/c"]).locate().leading;
+        let leading = merged(&machine.policy(&["a/b/c"])).leading;
         for (name, expected) in [("a/b/", true), ("a/", true), ("", true), ("a/b/c/", false)] {
             assert_eq!(leading.contains(&machine.path(name)), expected, "{name}");
         }
         assert!(!leading.contains("/"));
+    }
+
+    #[test]
+    fn an_entry_that_does_not_fit_leaves_the_others_alone() {
+        let machine = Machine::new("many");
+        let deep = |i| format!("{i}/{}", "d/".repeat(20));
+        let mut names: Vec<String> = (0..120).map(|i| deep(i) + "x").collect();
+        for i in 0..120 {
+            fs::create_dir_all(machine.path(&deep(i))).unwrap();
+        }
+        names.push("last".to_owned());
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let policy = machine.policy(&names);
+        let located = policy.locate();
+        let fits = |i: usize| located[i].1.problems.is_empty() && !located[i].1.entries.is_empty();
+        assert!(fits(0) && fits(90) && !fits(110) && fits(120));
+        let inodes = located.iter().flat_map(|(_, found)| &found.leading);
+        assert!(inodes.collect::<HashSet<_>>().len() <= MAX_INODES);
+        assert!(
+            policy
+                .check()
+                .iter()
+                .any(|f| matches!(f, Finding::Problem(_)))
+        );
+    }
+
+    #[test]
+    fn a_failed_lookup_is_not_a_missing_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let machine = Machine::new("failure");
+        fs::create_dir_all(machine.path("a/b")).unwrap();
+        let policy = machine.policy(&["a/b/c"]);
+        assert_eq!(policy.locate()[0].1.failure, None);
+        let set_mode = |mode| {
+            let mode = fs::Permissions::from_mode(mode);
+            fs::set_permissions(machine.path("a"), mode).unwrap();
+        };
+        set_mode(0);
+        let failure = policy.locate()[0].1.failure.clone();
+        let is_root = fs::read_dir(machine.path("a")).is_ok();
+        set_mode(0o755);
+        assert!(failure.is_some() || is_root);
     }
 
     #[test]
@@ -335,7 +453,7 @@ mod tests {
         policy.trusted_uid += 1;
         assert!(matches!(policy.check()[..], [Finding::Problem(_)]));
         // The link itself is still protected.
-        assert_eq!(policy.locate().entries.len(), 1);
+        assert_eq!(merged(&policy).entries.len(), 1);
 
         let mut findings = Vec::new();
         let policy = FilePolicy::new(&Services::default().files, 0, &mut findings);

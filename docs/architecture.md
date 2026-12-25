@@ -122,6 +122,13 @@ cannot move or remove them, or it could put a copy with other content in their
 place. The same goes for symbolic links on the way to the file. The walk does not
 depend on paths, so a bind mount or another root directory does not hide a file.
 
+A service could also mount a filesystem that already contains such a file. With
+`fusermount3`, this needs no privileges. So `sb_mount` and `move_mount` refuse every
+mount by a service in the mount namespace of the host.
+
+If the agent cannot look up a path, it keeps what it found before. A service that
+owns a directory on the way can cause such errors, and must not gain from them.
+
 `authorized_keys` is protected by its name alone, in any directory. Home directories
 can be anywhere, and that of `www-data` is often one that the site can write to.
 Protecting `.ssh` instead would break sites that use SSH as a client, for example to
@@ -134,6 +141,9 @@ kernel refuses them, the agent reports this and the other protections still work
 
 Most of these hooks do not receive a path. The program sends the names it finds up
 to the root of the filesystem, and the agent looks up where that is mounted.
+
+The kernel needs a moment to verify these programs. The agent loads them last, when
+program execution is already restricted, also for services that were running before.
 
 ### One path buffer per thread
 

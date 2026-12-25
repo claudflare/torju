@@ -123,6 +123,10 @@ pub const EVENT_EXEC: u32 = 0;
 /// with a NUL, and so does the list.
 pub const EVENT_WRITE: u32 = 1;
 
+/// A service mounted a filesystem on [`Event::path`], which is like that of
+/// `EVENT_WRITE`.
+pub const EVENT_MOUNT: u32 = 2;
+
 /// [`Event::path_len`] if the names did not fit.
 pub const PATH_LEN_UNKNOWN: u32 = u32::MAX;
 
@@ -141,7 +145,7 @@ pub struct Event {
     /// Length of the full path, without the terminating NUL. It can be more than
     /// what `path` holds.
     pub path_len: u32,
-    /// Device of the filesystem that contains the file, for `EVENT_WRITE`.
+    /// Device of the filesystem that contains the file, except for `EVENT_EXEC`.
     pub device: u32,
     pub comm: [u8; COMM_LEN],
     pub parent_comm: [u8; COMM_LEN],

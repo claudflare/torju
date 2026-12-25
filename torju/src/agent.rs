@@ -58,6 +58,8 @@ const FILE_HOOKS: &[&str] = &[
     "inode_symlink",
     "inode_link",
     "inode_rename",
+    "sb_mount",
+    "move_mount",
 ];
 
 const ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
@@ -121,13 +123,6 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
 
     // Attach last, once every map is filled in.
     attach_programs(&mut ebpf, HOOKS)?;
-    if policy.service_files().is_some()
-        && let Err(error) = protect_files(&mut ebpf)
-    {
-        output.log(format_args!(
-            "problem: service-files does not work on this kernel: {error:#}"
-        ));
-    }
     // The programs above follow services that start from now on.
     match processes::add_running(&mut ebpf, cookie, &policy.restrictions()) {
         Ok(Found { services, apps }) => {
@@ -140,6 +135,14 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
                 "services that are already running are not restricted: {error:#}"
             ));
         }
+    }
+    // The kernel takes a moment to verify these programs, so do this after the above.
+    if policy.service_files().is_some()
+        && let Err(error) = protect_files(&mut ebpf)
+    {
+        output.log(format_args!(
+            "problem: service-files does not work on this kernel: {error:#}"
+        ));
     }
     output.log(format_args!("protection active"));
     if let Err(error) = notify_systemd() {

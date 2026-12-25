@@ -15,7 +15,8 @@ project follows [Semantic Versioning](https://semver.org).
   configuration. If your sites manage such files, use `crontab` or `at`, or store
   files named `authorized_keys`, set it to `"alert"`, or change the new list `files`
   in `[services]`. A rule of yours that is called `service-files` needs another name.
-- Events with `"event":"write"` report these changes. `path` is the file.
+- Events with `"event":"write"` report these changes, and `"event":"mount"` an attempt
+  to mount a filesystem. `path` is the file or directory.
 
 ## [0.1.2] - 2026-12-25
 

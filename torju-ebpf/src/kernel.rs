@@ -25,6 +25,9 @@ const FMODE_WRITE: u32 = 2;
 /// Longest name of a file, with a NUL.
 const NAME_CAPACITY: usize = 256;
 
+/// Parents of a process that are followed at most.
+const MAX_PARENTS: usize = 64;
+
 /// Names written by [`names`] at most.
 const MAX_NAMES: usize = 32;
 
@@ -61,6 +64,8 @@ offsets!(
     OFF_TASK_MM,
     OFF_MM_EXE_FILE,
     OFF_TASK_PARENT,
+    OFF_TASK_NSPROXY,
+    OFF_NSPROXY_MNT_NS,
     OFF_TASK_TGID,
     OFF_TASK_COMM,
 );
@@ -200,10 +205,49 @@ pub fn is_open_for_writing(file: *const u8) -> bool {
 /// The `struct dentry` of an open file: its name and place in the filesystem.
 #[inline(always)]
 pub fn file_dentry(file: *const u8) -> Option<*const u8> {
-    field(
-        file.wrapping_add(OFF_FILE_PATH.load() as usize),
-        &OFF_PATH_DENTRY,
-    )
+    path_dentry(file.wrapping_add(OFF_FILE_PATH.load() as usize))
+}
+
+/// The `struct dentry` of a `struct path`.
+#[inline(always)]
+pub fn path_dentry(path: *const u8) -> Option<*const u8> {
+    field(path, &OFF_PATH_DENTRY)
+}
+
+/// What the filesystem that contains `file` is mounted on, or `None` if that is not
+/// mounted on anything. A single file can be mounted on another one too.
+#[inline(always)]
+pub fn mount_point(file: *const u8) -> Option<*const u8> {
+    let mount = file_mount(file)?;
+    let parent: *const u8 = field(mount, &OFF_MOUNT_PARENT)?;
+    if parent == mount {
+        return None;
+    }
+    field(mount, &OFF_MOUNT_POINT)
+}
+
+/// Whether the current process sees the mounts of the host, and not those of a
+/// container or another namespace. Also `true` if this cannot be found out.
+#[inline(always)]
+pub fn is_in_host_mount_namespace() -> bool {
+    let current = current_task();
+    let mut task = current;
+    // The first process of the kernel is its own parent.
+    for _ in 0..MAX_PARENTS {
+        let Some(parent) = field(task, &OFF_TASK_PARENT) else {
+            return true;
+        };
+        if parent == task {
+            return mount_namespace(current) == mount_namespace(task);
+        }
+        task = parent;
+    }
+    true
+}
+
+#[inline(always)]
+fn mount_namespace(task: *const u8) -> Option<u64> {
+    field(field(task, &OFF_TASK_NSPROXY)?, &OFF_NSPROXY_MNT_NS)
 }
 
 /// The place of the file that is really opened, if it is not that of `dentry`, the

@@ -17,7 +17,7 @@ use aya_ebpf::{
 };
 use torju_common::{
     ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, CLASS_APP, COMM_LEN, DIR_HAS_NAMES,
-    DIR_LEADS_TO_PROTECTED, EVENT_EXEC, EVENT_WRITE, Event, FILE_NAME_LEN,
+    DIR_LEADS_TO_PROTECTED, EVENT_EXEC, EVENT_MOUNT, EVENT_WRITE, Event, FILE_NAME_LEN,
     FLAG_EXEMPT_TRUSTED_CALLERS, FileName, INODE_PROTECTED, InodeAddress, MAX_DIRECTORY_DEPTH,
     NAME_OF_LINK, PATH_CAPACITY, PATH_LEN_UNKNOWN, RULE_PATH_LEN, RULE_SERVICE_FILES,
     RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress, TaskScan,
@@ -89,7 +89,7 @@ static SERVICE_TASKS: HashMap<TaskAddress, u32> = HashMap::with_max_entries(1, 0
 /// Files and directories that matter for what services must not change, and their
 /// `INODE_*` and `DIR_*` flags.
 #[map]
-static PROTECTED_INODES: HashMap<InodeAddress, u32> = HashMap::with_max_entries(2048, 0);
+static PROTECTED_INODES: HashMap<InodeAddress, u32> = HashMap::with_max_entries(4096, 0);
 
 /// Files and directories that services must not change, and `NAME_*`.
 ///
@@ -329,10 +329,51 @@ pub fn file_open(ctx: LsmContext) -> i32 {
         return 0;
     };
     if is_protected(dentry) {
-        return deny_or_report(dentry);
+        return deny_or_report(dentry, EVENT_WRITE);
     }
-    match kernel::underlying_dentry(file, dentry) {
-        Some(underlying) => protect(underlying),
+    if let Some(underlying) = kernel::underlying_dentry(file, dentry)
+        && is_protected(underlying)
+    {
+        return deny_or_report(underlying, EVENT_WRITE);
+    }
+    // For example a file mounted on `authorized_keys`, which has another name.
+    match kernel::mount_point(file) {
+        Some(mount_point) => protect(mount_point),
+        None => 0,
+    }
+}
+
+/// Stops services from mounting filesystems, which can contain any of the protected
+/// files. With `fusermount3`, this needs no privileges.
+#[lsm(hook = "sb_mount")]
+pub fn sb_mount(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(5);
+    if previous != 0 {
+        return previous;
+    }
+    protect_mounts(ctx.arg(1))
+}
+
+/// Like `sb_mount`, for the newer system calls.
+#[lsm(hook = "move_mount")]
+pub fn move_mount(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    protect_mounts(ctx.arg(1))
+}
+
+/// Returns the kernel's answer to a mount on `path` by the current thread.
+///
+/// What a service mounts in a namespace of its own does not affect other programs.
+#[inline(always)]
+fn protect_mounts(path: *const u8) -> i32 {
+    if files_action() < ACTION_ALERT || !kernel::is_in_host_mount_namespace() {
+        return 0;
+    }
+    match kernel::path_dentry(path) {
+        Some(dentry) => deny_or_report(dentry, EVENT_MOUNT),
         None => 0,
     }
 }
@@ -394,7 +435,7 @@ pub fn inode_unlink(ctx: LsmContext) -> i32 {
     if files_action() < ACTION_ALERT || !is_link_to_protected(dentry) {
         return 0;
     }
-    deny_or_report(dentry)
+    deny_or_report(dentry, EVENT_WRITE)
 }
 
 /// Services can delete files, but not the directories that lead to protected ones,
@@ -409,7 +450,7 @@ pub fn inode_rmdir(ctx: LsmContext) -> i32 {
     if files_action() < ACTION_ALERT || !leads_to_protected(dentry) {
         return 0;
     }
-    deny_or_report(dentry)
+    deny_or_report(dentry, EVENT_WRITE)
 }
 
 /// Another name for a protected file would be a way to write to it.
@@ -462,7 +503,7 @@ fn protect_both(from: *const u8, to: *const u8) -> i32 {
     } else {
         return 0;
     };
-    deny_or_report(dentry)
+    deny_or_report(dentry, EVENT_WRITE)
 }
 
 /// Returns the kernel's answer to a change of `dentry` by the current thread.
@@ -471,22 +512,23 @@ fn protect(dentry: *const u8) -> i32 {
     if files_action() < ACTION_ALERT || !is_protected(dentry) {
         return 0;
     }
-    deny_or_report(dentry)
+    deny_or_report(dentry, EVENT_WRITE)
 }
 
-/// Reports a change to a protected file, and returns the kernel's answer.
+/// Reports a change to `dentry`, and returns the kernel's answer. `kind` is one of the
+/// `EVENT_*` constants.
 ///
 /// The action is looked up again here. Otherwise, the verifier would have to go
 /// through the search above once for each action, which takes time at each start.
 #[inline(always)]
-fn deny_or_report(dentry: *const u8) -> i32 {
+fn deny_or_report(dentry: *const u8, kind: u32) -> i32 {
     let action = files_action();
     let rule = RuleValue {
         rule_id: RULE_SERVICE_FILES,
         action,
         flags: 0,
     };
-    report_event(&rule, EVENT_WRITE, |event| {
+    report_event(&rule, kind, |event| {
         // SAFETY: `event` is a reserved record, see `report_event`.
         unsafe {
             (*event).device = kernel::dentry_device(dentry);
@@ -501,8 +543,8 @@ fn deny_or_report(dentry: *const u8) -> i32 {
 ///
 /// Directories are recognised by their inode, whatever the path that leads to
 /// them. The search ends at the root of the filesystem, because most hooks do not
-/// tell where that is mounted. The agent also lists what is mounted on a protected
-/// file or directory, but not on one further below.
+/// tell where that is mounted; `file_open` checks the mount point separately. The
+/// agent also lists what is mounted on a protected file or directory.
 #[inline(always)]
 fn is_protected(dentry: *const u8) -> bool {
     if protected_name(0, dentry) != 0 {

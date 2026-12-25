@@ -53,6 +53,8 @@ const OFFSETS: &[(&str, &str, &str)] = &[
     ("OFF_TASK_MM", "task_struct", "mm"),
     ("OFF_MM_EXE_FILE", "mm_struct", "exe_file"),
     ("OFF_TASK_PARENT", "task_struct", "real_parent"),
+    ("OFF_TASK_NSPROXY", "task_struct", "nsproxy"),
+    ("OFF_NSPROXY_MNT_NS", "nsproxy", "mnt_ns"),
     ("OFF_TASK_TGID", "task_struct", "tgid"),
     ("OFF_TASK_COMM", "task_struct", "comm"),
 ];
