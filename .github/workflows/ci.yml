@@ -94,11 +94,13 @@ jobs:
       - run: .github/package.sh "$GITHUB_REF_NAME"
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
-          subject-path: target/release-files/*.tar.gz
+          subject-path: |
+            target/release-files/*.deb
+            target/release-files/*.tar.gz
       - name: Create the draft
         run: |
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
             --title "Torju $GITHUB_REF_NAME" --notes-file target/release-files/notes.md \
-            target/release-files/*.tar.gz target/release-files/SHA256SUMS
+            target/release-files/{*.deb,*.tar.gz,SHA256SUMS}
         env:
           GH_TOKEN: ${{ github.token }}

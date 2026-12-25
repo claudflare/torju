@@ -61,20 +61,28 @@ directories that are not separate filesystems, and a record of each attempt.
 
 ## Install
 
-Download the archive of the [latest release](https://github.com/claudflare/torju/releases/latest).
-It is for x86-64 systems with glibc 2.34 or newer, such as Debian 12 and
-Ubuntu 22.04. The [GitHub CLI](https://cli.github.com) can check that it was built
-from this repository:
+### Debian and Ubuntu
+
+For Debian 12, Ubuntu 22.04 and newer, on x86-64:
 
 ```sh
-gh attestation verify torju-*-x86_64-linux.tar.gz --repo claudflare/torju
+curl -fLO https://github.com/claudflare/torju/releases/latest/download/torju_amd64.deb
+sudo apt install ./torju_amd64.deb
 ```
 
-Then install it:
+Torju starts right away, and again after each reboot. If your system needs a
+kernel parameter first, as Ubuntu does by default, the installation prints what to do.
+
+To update, run the same two commands again. To remove it: `sudo apt remove torju`.
+
+### Other distributions
+
+With glibc 2.34 or newer, on x86-64:
 
 ```sh
-tar -xzf torju-*-x86_64-linux.tar.gz
-cd torju-*-x86_64-linux/
+curl -fLO https://github.com/claudflare/torju/releases/latest/download/torju-x86_64-linux.tar.gz
+tar -xzf torju-x86_64-linux.tar.gz
+cd torju-x86_64-linux
 
 sudo install -m 755 torju /usr/local/sbin/torju
 sudo install -D -m 644 config.toml /etc/torju/config.toml
@@ -82,7 +90,7 @@ sudo install -m 644 torju.service /etc/systemd/system/torju.service
 sudo systemctl enable --now torju
 ```
 
-To see it work:
+### Check that it works
 
 ```console
 $ cp /usr/bin/true /tmp/dropped && /tmp/dropped
@@ -99,6 +107,16 @@ Likewise, start with `service-tools = "alert"` if your sites may run tools such
 as `curl`, and add a rule that allows each one they need. If
 something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
+
+### Check the download
+
+This is optional. Each release has a `SHA256SUMS` file, and a signed proof that
+GitHub built the files from this repository. With the
+[GitHub CLI](https://cli.github.com):
+
+```sh
+gh attestation verify torju_amd64.deb --repo claudflare/torju
+```
 
 ### Build from source
 

@@ -1,0 +1,40 @@
+#!/bin/sh
+set -e
+[ "$1" = configure ] || exit 0
+
+new=
+if [ -e /run/torju-new-install ]; then
+    new=1
+    rm /run/torju-new-install
+fi
+# Not booted with systemd, for example in a container.
+[ -d /run/systemd/system ] || exit 0
+systemctl daemon-reload
+
+if [ -z "$new" ]; then
+    systemctl try-restart torju.service || true
+    exit 0
+fi
+
+lsms=$(cat /sys/kernel/security/lsm 2>/dev/null || true)
+case ",$lsms," in
+*,bpf,*)
+    if systemctl enable --now torju.service; then
+        echo "Torju is active. To see what it blocks: sudo journalctl -u torju -f"
+    else
+        echo "Torju could not start. To see why: sudo journalctl -u torju"
+    fi
+    ;;
+*)
+    cat <<EOF
+
+Torju is installed, but NOT ACTIVE: this system has to enable the BPF LSM first.
+
+  1. In /etc/default/grub, add this inside the quotes of GRUB_CMDLINE_LINUX="":
+         lsm=${lsms:+$lsms,}bpf
+  2. sudo update-grub && sudo reboot
+  3. sudo systemctl enable --now torju
+
+EOF
+    ;;
+esac

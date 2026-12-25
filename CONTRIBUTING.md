@@ -68,7 +68,7 @@ yours. Please do not test blocking rules directly on a machine you depend on.
    `Cargo.lock`, and give the `Unreleased` section of the changelog its version.
 2. After the merge, push a signed tag: `git tag -s v1.2.3 -m "Torju v1.2.3"`, then
    `git push origin v1.2.3`.
-3. CI runs all tests, builds the archive and drafts a release. Check it, and
+3. CI runs all tests, builds the package and archive, and drafts a release. Check it, and
    publish it.
 
 ## License
