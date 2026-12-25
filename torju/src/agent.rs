@@ -54,6 +54,7 @@ const FILE_HOOKS: &[&str] = &[
     "inode_mkdir",
     "inode_mknod",
     "inode_rmdir",
+    "inode_unlink",
     "inode_symlink",
     "inode_link",
     "inode_rename",
@@ -101,18 +102,6 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     let cookie = random().context("cannot get random data")?;
     let mut ebpf = load_maps(policy, cookie)?;
     load_programs(&mut ebpf, |name| !FILE_HOOKS.contains(&name))?;
-    let mut file_hooks: &[&str] = &[];
-    if policy.service_files().is_some() {
-        // The other protections do not need these.
-        match load_programs(&mut ebpf, |name| FILE_HOOKS.contains(&name)) {
-            Ok(()) => file_hooks = FILE_HOOKS,
-            Err(error) => {
-                output.log(format_args!(
-                    "problem: service-files does not work on this kernel: {error:#}"
-                ));
-            }
-        }
-    }
     let mut rules = Trie::new(&mut ebpf, "RULES")?;
     rules.set(policy.kernel_rules().collect())?;
     let mut lists = Lists {
@@ -130,17 +119,14 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
             .context("no DROPPED_EVENTS map")?,
     )?;
 
-    // Attach last, once every map is filled in. HOOKS is in the order needed.
-    for hook in HOOKS.iter().chain(file_hooks) {
-        let program = ebpf
-            .program_mut(hook)
-            .with_context(|| format!("no {hook} program"))?;
-        let attached = match program {
-            Program::BtfTracePoint(program) => program.attach().map(drop),
-            Program::Lsm(program) => program.attach().map(drop),
-            _ => bail!("{hook} has an unexpected type"),
-        };
-        attached.with_context(|| format!("cannot attach the {hook} program"))?;
+    // Attach last, once every map is filled in.
+    attach_programs(&mut ebpf, HOOKS)?;
+    if policy.service_files().is_some()
+        && let Err(error) = protect_files(&mut ebpf)
+    {
+        output.log(format_args!(
+            "problem: service-files does not work on this kernel: {error:#}"
+        ));
     }
     // The programs above follow services that start from now on.
     match processes::add_running(&mut ebpf, cookie, &policy.restrictions()) {
@@ -317,6 +303,38 @@ fn load_programs(ebpf: &mut Ebpf, wanted: impl Fn(&str) -> bool) -> Result<()> {
         loaded.with_context(|| format!("the kernel rejected the {name} program"))?;
     }
     Ok(())
+}
+
+/// Attaches these programs, in this order.
+fn attach_programs(ebpf: &mut Ebpf, hooks: &[&str]) -> Result<()> {
+    for hook in hooks {
+        let program = ebpf
+            .program_mut(hook)
+            .with_context(|| format!("no {hook} program"))?;
+        let attached = match program {
+            Program::BtfTracePoint(program) => program.attach().map(drop),
+            Program::Lsm(program) => program.attach().map(drop),
+            _ => bail!("{hook} has an unexpected type"),
+        };
+        attached.with_context(|| format!("cannot attach the {hook} program"))?;
+    }
+    Ok(())
+}
+
+/// Starts all the programs in `FILE_HOOKS`, or none. The other protections do not
+/// need them, and must work without.
+fn protect_files(ebpf: &mut Ebpf) -> Result<()> {
+    let result = load_programs(ebpf, |name| FILE_HOOKS.contains(&name))
+        .and_then(|()| attach_programs(ebpf, FILE_HOOKS));
+    if result.is_err() {
+        for hook in FILE_HOOKS {
+            if let Some(Program::Lsm(program)) = ebpf.program_mut(hook) {
+                // This fails for those that were not loaded.
+                let _ = program.unload();
+            }
+        }
+    }
+    result
 }
 
 /// Tells systemd that the machine is now protected, see `sd_notify(3)`. Until

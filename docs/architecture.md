@@ -119,8 +119,8 @@ name in it. The program walks up from the file, and compares each directory that
 passes. This also covers everything below a protected directory, and an attempt to
 replace the directory itself. The directories above it are marked too: a service
 cannot move or remove them, or it could put a copy with other content in their
-place. The walk does not depend on paths, so a bind mount or
-another root directory does not hide a file.
+place. The same goes for symbolic links on the way to the file. The walk does not
+depend on paths, so a bind mount or another root directory does not hide a file.
 
 `authorized_keys` is protected by its name alone, in any directory. Home directories
 can be anywhere, and that of `www-data` is often one that the site can write to.

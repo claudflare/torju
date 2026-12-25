@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use torju_common::FILE_NAME_LEN;
+use torju_common::{FILE_NAME_LEN, NAME_OF_LINK, NAME_PROTECTED};
 
 use crate::{
     config::Services,
@@ -34,11 +34,11 @@ pub struct FilePolicy {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Protected {
     /// Files or directories, which may not exist, as the directory that contains
-    /// them and their name. Paths of directories end with `/`.
-    pub entries: BTreeSet<(String, String)>,
-    /// Existing directories whose whole content is protected. An entry is not
-    /// enough if a filesystem is mounted there, because its root has no name.
-    pub directories: BTreeSet<String>,
+    /// them and their name. The value is `NAME_*`. Paths of directories end with `/`.
+    pub entries: BTreeMap<(String, String), u32>,
+    /// The files and directories that exist. An entry is not enough if something is
+    /// mounted there, because that has another name or none.
+    pub existing: BTreeSet<String>,
     /// The directories above the entries, which must stay in place.
     pub leading: BTreeSet<String>,
     /// Paths that cannot be looked up, and why.
@@ -99,7 +99,7 @@ impl FilePolicy {
             // The name itself, which could be a link that a service replaces.
             let (parent, name) = split(path);
             if let Ok(parent) = resolve(&parent, self.trusted_uid) {
-                result.add_entry(parent.path, name);
+                result.add_entry(parent.path, name, NAME_PROTECTED);
             }
             // What it leads to.
             let target = match resolve(path, self.trusted_uid) {
@@ -110,14 +110,16 @@ impl FilePolicy {
                 }
             };
             let (parent, name) = split(&target.path);
-            result.add_entry(parent, name);
+            result.add_entry(parent, name, NAME_PROTECTED);
             if is_directory(&target.path) {
-                result.directories.insert(target.path + "/");
+                result.existing.insert(target.path + "/");
+            } else if fs::symlink_metadata(&target.path).is_ok() {
+                result.existing.insert(target.path);
             }
             // A service could make a link on the way lead elsewhere.
             for link in target.links.iter().filter_map(|link| link.to_str()) {
                 let (parent, name) = split(link);
-                result.add_entry(parent, name);
+                result.add_entry(parent, name, NAME_OF_LINK);
             }
         }
         result
@@ -162,8 +164,14 @@ impl FilePolicy {
 impl Protected {
     /// Without the directory, there is nothing to protect yet. Protecting its own
     /// name instead could stop a service from creating something harmless.
-    fn add_entry(&mut self, parent: String, name: &str) {
+    fn add_entry(&mut self, parent: String, name: &str, value: u32) {
         if name.is_empty() || !is_directory(&parent) {
+            return;
+        }
+        // The names in the configuration were checked, but links can lead to others.
+        if let Err(error) = check_name(name) {
+            self.problems
+                .insert(format!("{parent}{name}"), error.to_string());
             return;
         }
         let mut leading = parent.as_str();
@@ -171,7 +179,9 @@ impl Protected {
             self.leading.insert(leading.to_owned());
             leading = &leading[..=above.len()];
         }
-        self.entries.insert((parent, name.to_owned()));
+        let entry = self.entries.entry((parent, name.to_owned()));
+        let strictest = entry.or_insert(value);
+        *strictest = value.max(*strictest);
     }
 }
 
@@ -238,9 +248,9 @@ mod tests {
             let entries = found.entries.iter();
             (
                 entries
-                    .map(|(dir, name)| (relative(dir), name.clone()))
+                    .map(|((dir, name), _)| (relative(dir), name.clone()))
                     .collect(),
-                found.directories.iter().map(relative).collect(),
+                found.existing.iter().map(relative).collect(),
             )
         }
     }
@@ -280,7 +290,25 @@ mod tests {
             entry("usr/", "passwd"),
             entry("usr/lib/", "systemd"),
         ];
-        assert_eq!(found, (entries, vec!["usr/lib/systemd/".to_owned()]));
+        let existing = ["usr/lib/systemd/", "usr/passwd"].map(str::to_owned);
+        assert_eq!(found, (entries, existing.to_vec()));
+
+        let entries = machine.policy(&["lib/systemd/"]).locate().entries;
+        let value = |dir, name: &str| entries[&(machine.path(dir), name.to_owned())];
+        assert_eq!(value("", "lib"), NAME_OF_LINK);
+        assert_eq!(value("usr/lib/", "systemd"), NAME_PROTECTED);
+    }
+
+    #[test]
+    fn links_to_long_names_are_a_problem() {
+        let machine = Machine::new("long");
+        let long = "a".repeat(FILE_NAME_LEN + 6);
+        fs::write(machine.path(&long), "").unwrap();
+        symlink(&long, machine.path("link")).unwrap();
+        let policy = machine.policy(&["link"]);
+        let names = policy.locate().entries.into_keys().map(|(_, name)| name);
+        assert_eq!(names.collect::<Vec<_>>(), ["link"]);
+        assert!(matches!(policy.check()[..], [Finding::Problem(_)]));
     }
 
     #[test]

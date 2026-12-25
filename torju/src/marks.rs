@@ -18,8 +18,8 @@ use rustix::{
     io::Errno,
 };
 use torju_common::{
-    ACTION_BLOCK, DIR_HAS_NAMES, DIR_LEADS_TO_PROTECTED, DIR_PROTECTED, FILE_NAME_LEN, FileName,
-    InodeAddress, RuleValue,
+    ACTION_BLOCK, DIR_HAS_NAMES, DIR_LEADS_TO_PROTECTED, FILE_NAME_LEN, FileName, INODE_PROTECTED,
+    InodeAddress, NAME_PROTECTED, RuleValue,
 };
 
 use crate::{
@@ -103,9 +103,9 @@ impl<V: Pod + PartialEq> Marks<V> {
 
 /// Files and directories that services must not change.
 struct FileMarks {
-    directories: Marks<u32>,
+    inodes: Marks<u32>,
     map: maps::HashMap<MapData, FileName, u32>,
-    names: HashSet<FileName>,
+    names: HashMap<FileName, u32>,
 }
 
 impl FileMarks {
@@ -114,40 +114,42 @@ impl FileMarks {
             .take_map("PROTECTED_NAMES")
             .context("no PROTECTED_NAMES map")?;
         Ok(Self {
-            directories: Marks::new(ebpf, "PROTECTED_DIRS")?,
+            inodes: Marks::new(ebpf, "PROTECTED_INODES")?,
             map: maps::HashMap::try_from(map)?,
-            names: HashSet::new(),
+            names: HashMap::new(),
         })
     }
 
-    /// Makes these the only protected files. `directories` must include the
-    /// directories of `entries`.
+    /// Makes these the only protected files. `inodes` must include the directories of
+    /// `entries`, which come with a name and its `NAME_*` value.
     fn set(
         &mut self,
-        directories: Wanted<u32>,
-        entries: &[(FileId, String)],
+        inodes: Wanted<u32>,
+        entries: &[(FileId, String, u32)],
         anywhere: &[String],
         ebpf: &mut Ebpf,
         cookie: u64,
     ) -> Result<()> {
-        self.directories.set(directories, ebpf, cookie)?;
-        let mut wanted: HashSet<FileName> =
-            anywhere.iter().map(|name| file_name(0, name)).collect();
-        for (directory, name) in entries {
-            if let Some(mark) = self.directories.marked.get(directory) {
-                wanted.insert(file_name(mark.inode, name));
+        self.inodes.set(inodes, ebpf, cookie)?;
+        let anywhere = anywhere.iter();
+        let mut wanted: HashMap<FileName, u32> = anywhere
+            .map(|name| (file_name(0, name), NAME_PROTECTED))
+            .collect();
+        for (directory, name, value) in entries {
+            if let Some(mark) = self.inodes.marked.get(directory) {
+                wanted.insert(file_name(mark.inode, name), *value);
             }
         }
         // Remove first, to make room. Try again later if this fails.
         let map = &mut self.map;
         self.names
-            .retain(|name| wanted.contains(name) || map.remove(name).is_err());
-        for name in wanted {
-            if !self.names.contains(&name) {
+            .retain(|name, _| wanted.contains_key(name) || map.remove(name).is_err());
+        for (name, value) in wanted {
+            if self.names.get(&name) != Some(&value) {
                 self.map
-                    .insert(&name, &1, 0)
+                    .insert(&name, &value, 0)
                     .context("cannot add a protected file")?;
-                self.names.insert(name);
+                self.names.insert(name, value);
             }
         }
         Ok(())
@@ -302,7 +304,7 @@ impl AllMarks {
     ) -> Result<()> {
         let Protected {
             entries,
-            directories,
+            existing,
             leading,
             problems,
         } = files.locate();
@@ -311,7 +313,7 @@ impl AllMarks {
         }
         let mut wanted: Wanted<u32> = HashMap::new();
         for (paths, flag) in [
-            (directories, DIR_PROTECTED),
+            (existing, INODE_PROTECTED),
             (leading, DIR_LEADS_TO_PROTECTED),
         ] {
             for path in paths {
@@ -321,10 +323,10 @@ impl AllMarks {
             }
         }
         let mut names = Vec::new();
-        for (directory, name) in entries {
+        for ((directory, name), value) in entries {
             if let Some((id, file)) = self.open(&directory, "cannot be protected", output) {
                 wanted.entry(id).or_insert((file, 0)).1 |= DIR_HAS_NAMES;
-                names.push((id, name));
+                names.push((id, name, value));
             }
         }
         self.files

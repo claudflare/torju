@@ -16,6 +16,9 @@ pub const EVENT_PATH_LEN: usize = 1024;
 
 pub const COMM_LEN: usize = 16;
 
+/// Offset of a field that this kernel does not have.
+pub const NO_OFFSET: u64 = u64::MAX;
+
 // Ordered by strictness.
 
 /// No rule matches: let the execution through silently.
@@ -30,8 +33,8 @@ pub const ACTION_BLOCK: u32 = 3;
 /// The rule does not apply to callers marked in the `TRUSTED_CALLERS` map.
 pub const FLAG_EXEMPT_TRUSTED_CALLERS: u32 = 1;
 
-/// Directory levels checked above a program. Deeper programs count as
-/// unresolvable.
+/// Directory levels checked above a file. Programs that are deeper count as
+/// unresolvable, and files that services change as not protected.
 pub const MAX_DIRECTORY_DEPTH: usize = 128;
 
 /// Rule id reported when the kernel could not resolve the program's path.
@@ -60,18 +63,21 @@ pub const CLASS_APP: u32 = 1;
 /// A web server or PHP.
 pub const CLASS_SERVICE: u32 = 2;
 
-/// Everything in this directory is protected from services. Values in
-/// `PROTECTED_DIRS` combine these flags.
-pub const DIR_PROTECTED: u32 = 1;
+/// This file, or everything in this directory, is protected from services. Values
+/// in `PROTECTED_INODES` combine these flags.
+pub const INODE_PROTECTED: u32 = 1;
 /// `PROTECTED_NAMES` has entries for this directory.
 pub const DIR_HAS_NAMES: u32 = 2;
 /// This directory leads to something protected, so services must not move or
 /// remove it. Otherwise, they could put another one in its place.
 pub const DIR_LEADS_TO_PROTECTED: u32 = 4;
 
-/// Directory levels checked above a file that a service changes. Nothing reads
-/// its configuration from deeper below a protected directory.
-pub const MAX_PROTECTED_DEPTH: usize = 32;
+/// The value of most entries in `PROTECTED_NAMES`: services must not change what
+/// has this name, but can delete it.
+pub const NAME_PROTECTED: u32 = 1;
+/// The name of a symbolic link that leads to a protected file. Services must not
+/// delete it either, or they could put a directory of their own in its place.
+pub const NAME_OF_LINK: u32 = 2;
 
 /// Size of a name in `PROTECTED_NAMES`, with at least one NUL at the end.
 pub const FILE_NAME_LEN: usize = 64;

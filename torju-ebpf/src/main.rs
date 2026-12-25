@@ -17,10 +17,10 @@ use aya_ebpf::{
 };
 use torju_common::{
     ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, CLASS_APP, COMM_LEN, DIR_HAS_NAMES,
-    DIR_LEADS_TO_PROTECTED, DIR_PROTECTED, EVENT_EXEC, EVENT_WRITE, Event, FILE_NAME_LEN,
-    FLAG_EXEMPT_TRUSTED_CALLERS, FileName, InodeAddress, MAX_PROTECTED_DEPTH, PATH_CAPACITY,
-    PATH_LEN_UNKNOWN, RULE_PATH_LEN, RULE_SERVICE_FILES, RULE_TOO_MANY_THREADS,
-    RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress, TaskScan,
+    DIR_LEADS_TO_PROTECTED, EVENT_EXEC, EVENT_WRITE, Event, FILE_NAME_LEN,
+    FLAG_EXEMPT_TRUSTED_CALLERS, FileName, INODE_PROTECTED, InodeAddress, MAX_DIRECTORY_DEPTH,
+    NAME_OF_LINK, PATH_CAPACITY, PATH_LEN_UNKNOWN, RULE_PATH_LEN, RULE_SERVICE_FILES,
+    RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress, TaskScan,
 };
 
 const EPERM: i32 = 1;
@@ -86,11 +86,12 @@ static SERVICE_MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entr
 #[map]
 static SERVICE_TASKS: HashMap<TaskAddress, u32> = HashMap::with_max_entries(1, 0);
 
-/// Directories that matter for what services must not change, and `DIR_*` flags.
+/// Files and directories that matter for what services must not change, and their
+/// `INODE_*` and `DIR_*` flags.
 #[map]
-static PROTECTED_DIRS: HashMap<InodeAddress, u32> = HashMap::with_max_entries(2048, 0);
+static PROTECTED_INODES: HashMap<InodeAddress, u32> = HashMap::with_max_entries(2048, 0);
 
-/// Files and directories that services must not change.
+/// Files and directories that services must not change, and `NAME_*`.
 ///
 /// They are known by name, because most programs replace a file instead of
 /// writing to it, and because some do not exist until an attacker creates them.
@@ -321,8 +322,17 @@ pub fn file_open(ctx: LsmContext) -> i32 {
     if !kernel::is_open_for_writing(file) {
         return 0;
     }
-    match kernel::file_dentry(file) {
-        Some(dentry) => protect(dentry),
+    if files_action() < ACTION_ALERT {
+        return 0;
+    }
+    let Some(dentry) = kernel::file_dentry(file) else {
+        return 0;
+    };
+    if is_protected(dentry) {
+        return deny_or_report(dentry);
+    }
+    match kernel::underlying_dentry(file, dentry) {
+        Some(underlying) => protect(underlying),
         None => 0,
     }
 }
@@ -370,6 +380,21 @@ pub fn inode_mknod(ctx: LsmContext) -> i32 {
         return previous;
     }
     protect(ctx.arg(1))
+}
+
+/// Services can delete files, but not the links that lead to protected ones, to
+/// put something else in their place.
+#[lsm(hook = "inode_unlink")]
+pub fn inode_unlink(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let dentry = ctx.arg(1);
+    if files_action() < ACTION_ALERT || !is_link_to_protected(dentry) {
+        return 0;
+    }
+    deny_or_report(dentry)
 }
 
 /// Services can delete files, but not the directories that lead to protected ones,
@@ -476,22 +501,22 @@ fn deny_or_report(dentry: *const u8) -> i32 {
 ///
 /// Directories are recognised by their inode, whatever the path that leads to
 /// them. The search ends at the root of the filesystem, because most hooks do not
-/// tell where that is mounted. The agent also lists the root of a filesystem that
-/// is mounted on a protected directory, but not of one mounted further below.
+/// tell where that is mounted. The agent also lists what is mounted on a protected
+/// file or directory, but not on one further below.
 #[inline(always)]
 fn is_protected(dentry: *const u8) -> bool {
-    if has_protected_name(0, dentry) {
+    if protected_name(0, dentry) != 0 {
         return true;
     }
     let mut child = dentry;
     let mut current = dentry;
-    for _ in 0..MAX_PROTECTED_DEPTH {
+    for _ in 0..MAX_DIRECTORY_DEPTH {
         let inode = kernel::dentry_inode(current).unwrap_or(0);
-        let flags = directory_flags(inode);
-        if flags & DIR_PROTECTED != 0 {
+        let flags = inode_flags(inode);
+        if flags & INODE_PROTECTED != 0 {
             return true;
         }
-        if flags & DIR_HAS_NAMES != 0 && has_protected_name(inode, child) {
+        if flags & DIR_HAS_NAMES != 0 && protected_name(inode, child) != 0 {
             return true;
         }
         let Some(parent) = kernel::dentry_parent(current) else {
@@ -507,23 +532,38 @@ fn is_protected(dentry: *const u8) -> bool {
 #[inline(always)]
 fn leads_to_protected(dentry: *const u8) -> bool {
     let inode = kernel::dentry_inode(dentry).unwrap_or(0);
-    directory_flags(inode) & DIR_LEADS_TO_PROTECTED != 0
+    inode_flags(inode) & DIR_LEADS_TO_PROTECTED != 0
 }
 
 #[inline(always)]
-fn directory_flags(inode: InodeAddress) -> u32 {
+fn inode_flags(inode: InodeAddress) -> u32 {
     // SAFETY: the value is copied.
-    unsafe { PROTECTED_DIRS.get(&inode) }.copied().unwrap_or(0)
+    unsafe { PROTECTED_INODES.get(&inode) }
+        .copied()
+        .unwrap_or(0)
 }
 
-/// Whether the name of `dentry` is listed for `directory`.
+/// Whether `dentry` is a symbolic link on the way to something protected.
 #[inline(always)]
-fn has_protected_name(directory: InodeAddress, dentry: *const u8) -> bool {
+fn is_link_to_protected(dentry: *const u8) -> bool {
+    let Some(directory) = kernel::dentry_parent(dentry).and_then(kernel::dentry_inode) else {
+        return false;
+    };
+    inode_flags(directory) & DIR_HAS_NAMES != 0 && protected_name(directory, dentry) == NAME_OF_LINK
+}
+
+/// The `NAME_*` value of `dentry` in `directory`, or zero if it is not listed.
+#[inline(always)]
+fn protected_name(directory: InodeAddress, dentry: *const u8) -> u32 {
     let mut key = FileName {
         directory,
         name: [0; FILE_NAME_LEN],
     };
-    kernel::read_name(dentry, &mut key.name) && PROTECTED_NAMES.get_ptr(&key).is_some()
+    if !kernel::read_name(dentry, &mut key.name) {
+        return 0;
+    }
+    // SAFETY: the value is copied.
+    unsafe { PROTECTED_NAMES.get(&key) }.copied().unwrap_or(0)
 }
 
 /// Tells the agent the address of an inode it has open.

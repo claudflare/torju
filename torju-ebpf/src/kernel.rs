@@ -15,8 +15,8 @@ use aya_ebpf::{
     },
 };
 use torju_common::{
-    COMM_LEN, EVENT_PATH_LEN, FILE_NAME_LEN, InodeAddress, MAX_DIRECTORY_DEPTH, PATH_CAPACITY,
-    TaskAddress,
+    COMM_LEN, EVENT_PATH_LEN, FILE_NAME_LEN, InodeAddress, MAX_DIRECTORY_DEPTH, NO_OFFSET,
+    PATH_CAPACITY, TaskAddress,
 };
 
 /// Set in `file.f_mode` if the file was opened for writing.
@@ -54,8 +54,10 @@ offsets!(
     OFF_DENTRY_PARENT,
     OFF_DENTRY_NAME,
     OFF_DENTRY_SB,
+    OFF_DENTRY_ALIAS,
     OFF_QSTR_NAME,
     OFF_SB_DEV,
+    OFF_INODE_DENTRY,
     OFF_TASK_MM,
     OFF_MM_EXE_FILE,
     OFF_TASK_PARENT,
@@ -202,6 +204,29 @@ pub fn file_dentry(file: *const u8) -> Option<*const u8> {
         file.wrapping_add(OFF_FILE_PATH.load() as usize),
         &OFF_PATH_DENTRY,
     )
+}
+
+/// The place of the file that is really opened, if it is not that of `dentry`, the
+/// one of the open file.
+///
+/// Before version 6.8, overlayfs opens the file on the underlying filesystem with
+/// the path that it has on the overlay.
+#[inline(always)]
+pub fn underlying_dentry(file: *const u8, dentry: *const u8) -> Option<*const u8> {
+    let (first, alias) = (OFF_INODE_DENTRY.load(), OFF_DENTRY_ALIAS.load());
+    if first == NO_OFFSET || alias == NO_OFFSET {
+        return None;
+    }
+    let inode = file_inode(file)?;
+    if dentry_inode(dentry) == Some(inode) {
+        return None;
+    }
+    // The inode has a list of its dentries, linked through a field of them.
+    let entry: *const u8 = field(inode as *const u8, &OFF_INODE_DENTRY)?;
+    if entry.is_null() {
+        return None;
+    }
+    Some(entry.wrapping_sub(alias as usize))
 }
 
 /// Inode of a dentry, or `None` if there is no file with that name.

@@ -56,6 +56,8 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - `service-files` covers changes to the content, name and place of files. A service
   that has the permission can still delete or empty them, or change who may write to
   them.
+- `service-files` looks at most 128 directories up from a file. What is deeper below a
+  listed directory is not protected.
 - In a container, `service-files` covers `authorized_keys`, and the directories of
   the host that the container can see, but not its own `/etc`.
 - What a web server starts is restricted like the web server, whatever it is. This

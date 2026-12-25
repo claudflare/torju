@@ -170,19 +170,30 @@ denied "cron job of a web server that an application started" as_app "$nginx -c 
 stop
 
 echo "== own list, applications restricted"
+deep=/srv/user/app/$(printf 'd/%.0s' $(seq 100))
+touch /srv/bound /srv/other
+chown www-data /srv/other
+mount --bind /srv/other /srv/bound
 own_list() {
     reset
-    mkdir -p /srv/user/app $home/site/app
+    mkdir -p "$deep" $home/site/app $home/release $home/low $home/work $home/merged
+    echo own >$home/site/config
+    ln -s release $home/current
+    ln -s "$(printf 'long%.0s' $(seq 20))" $home/long
     ln -s target $home/link
     ln -s /srv/user $home/foreign
     chown -hR www-data $home /srv/user/app
     # Torju does not follow the links of other users than root.
-    chown -h root $home/link
+    chown -h root $home/link $home/current $home/long
 }
 # What a service could do to a file in a directory that belongs to it.
 own_attacks=(
     "file in a directory|echo x >/srv/user/app/x"
+    "file deep in a directory|echo x >$deep/x"
     "name|echo x >$home/secret.conf"
+    "file mounted on the listed one|echo x >/srv/bound"
+    "file below an overlay|unshare -rm sh -c 'mount -t overlay -o lowerdir=$home/low,upperdir=$home/site,workdir=$home/work,userxattr overlay $home/merged && echo x >$home/merged/config'"
+    "link on the way to it deleted|rm $home/current && sleep 2.5 && mkdir $home/current && echo x >$home/current/config"
     "target of a link|echo x >$home/target"
     "link itself|ln -s other $home/new && mv $home/new $home/link"
     "file|echo x >$home/site/config"
@@ -203,11 +214,13 @@ service-apps = "block"
 [services]
 files = [
     "secret.conf", "/srv/user/app/", "$home/link", "$home/site/config",
+    "$home/current/config", "$home/long", "/srv/bound",
     "$home/foreign/x", "/srv/none/missing/x",
 ]
 EOF
 start --config $work/config.toml
 allowed "link of another user is reported" grep -q 'foreign/x is not protected: .*does not belong to root' $work/log
+allowed "link to a long name is reported" grep -q 'longlong is not protected: .* too long' $work/log
 denied "it passes the check" $torju --config $work/config.toml check
 each_own denied
 denied "file in a directory, application" as_app "echo x >/srv/user/app/x"

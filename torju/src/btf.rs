@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use torju_common::NO_OFFSET;
 
 const VMLINUX: &str = "/sys/kernel/btf/vmlinux";
 
@@ -56,16 +57,27 @@ const OFFSETS: &[(&str, &str, &str)] = &[
     ("OFF_TASK_COMM", "task_struct", "comm"),
 ];
 
+/// Like `OFFSETS`, for fields that the eBPF program can do without. Their offset is
+/// [`NO_OFFSET`] if they do not exist.
+const OPTIONAL_OFFSETS: &[(&str, &str, &str)] = &[
+    ("OFF_INODE_DENTRY", "inode", "i_dentry"),
+    ("OFF_DENTRY_ALIAS", "dentry", "d_u"),
+];
+
 /// Resolves every offset the eBPF program needs, by global variable name.
 pub fn kernel_offsets() -> Result<Vec<(&'static str, u64)>> {
     let data = std::fs::read(Path::new(VMLINUX)).with_context(|| {
         format!("cannot read {VMLINUX}; the kernel must be built with CONFIG_DEBUG_INFO_BTF=y")
     })?;
     let btf = Btf::parse(&data).context("cannot parse the kernel's BTF")?;
-    OFFSETS
+    let required = OFFSETS
         .iter()
-        .map(|&(global, structure, member)| Ok((global, btf.offset_of(structure, member)?)))
-        .collect()
+        .map(|&(global, structure, member)| Ok((global, btf.offset_of(structure, member)?)));
+    let optional = OPTIONAL_OFFSETS.iter().map(|&(global, structure, member)| {
+        let offset = btf.offset_of(structure, member).unwrap_or(NO_OFFSET);
+        Ok((global, offset))
+    });
+    required.chain(optional).collect()
 }
 
 struct Btf<'a> {
