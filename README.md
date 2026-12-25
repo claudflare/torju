@@ -9,6 +9,11 @@ drops a program in a temporary directory or in memory, and runs it. Torju
 refuses to run it. The decision is made inside the kernel, before the program
 starts, rather than by killing it afterwards.
 
+![An attacker downloads and runs a bot through a vulnerable PHP page. With Torju, both wget and the bot are blocked.](docs/demo/demo.gif)
+
+The [recording](docs/demo/guest.sh) runs in a disposable VM. The page stands in
+for an exploit such as PHP2Shell, and the bot is harmless.
+
 > [!WARNING]
 > Torju is at an early stage. It raises the cost of an attack, but there are
 > [known ways around it](docs/threat-model.md). Do not rely on it as your only
