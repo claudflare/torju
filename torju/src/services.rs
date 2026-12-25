@@ -5,13 +5,13 @@
 //! another alternative. So the lists are looked up again regularly.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
 
 use anyhow::{Result, ensure};
-use torju_common::{ACTION_ALLOW, CLASS_APP, CLASS_SERVICE, COMM_LEN, RuleValue};
+use torju_common::{ACTION_ALLOW, CLASS_APP, CLASS_SERVICE, COMM_LEN, RULE_PATH_LEN, RuleValue};
 
 use crate::{
     config::Services,
@@ -37,6 +37,10 @@ const MULTI_CALL: &[&str] = &["busybox", "toybox", "coreutils"];
 const MAX_PROGRAMS: usize = 1024;
 const MAX_RULES: usize = 2048;
 const MAX_MARKS: usize = 1024;
+
+/// Directories that an entry with `/*/` can stand for. More could never have a place
+/// in the maps above.
+const MAX_EXPANDED: usize = 2048;
 
 /// Length of a process name in `/proc`, which cuts longer ones.
 const COMM_MAX: usize = COMM_LEN - 1;
@@ -72,6 +76,12 @@ pub struct Restrictions {
     /// Their names, for processes that are already running.
     names: Vec<(String, u32)>,
     pub findings: Vec<Finding>,
+    /// The entries that were looked up so far. The last one is the current one.
+    entries: Vec<String>,
+    /// Which of them added each program, rule and mark.
+    program_entries: HashMap<Vec<u8>, usize>,
+    rule_entries: HashMap<Vec<u8>, usize>,
+    mark_entries: Vec<usize>,
 }
 
 /// One entry of a list.
@@ -148,9 +158,10 @@ impl ServicePolicy {
         };
 
         // The first to claim a pattern or file wins.
+        result.entries.push("rules for programs".to_owned());
         for path in exceptions {
             result.add_rule(&path, allow);
-            result.marks.push((path, allow));
+            result.add_mark(path, allow);
         }
 
         // A program can be both, as busybox is. Treating it as a tool would stop
@@ -160,7 +171,7 @@ impl ServicePolicy {
             let value = self.shells_value.unwrap_or(allow);
             for program in self.look_up(entry, &mut dirs, &mut result, value) {
                 result.add_rule(&program.target, value);
-                result.marks.push((program.target.clone(), value));
+                result.add_mark(program.target.clone(), value);
                 shell_files.insert(program.target);
             }
         }
@@ -171,7 +182,7 @@ impl ServicePolicy {
                         continue;
                     }
                     result.add_rule(&program.target, value);
-                    result.marks.push((program.target, value));
+                    result.add_mark(program.target, value);
                 }
             }
         }
@@ -193,6 +204,7 @@ impl ServicePolicy {
         result: &mut Restrictions,
         value: RuleValue,
     ) -> Vec<Program> {
+        result.entries.push(entry.text.clone());
         let paths = entry.expand(dirs);
         for path in &paths {
             result.add_rule(path, value);
@@ -210,6 +222,7 @@ impl ServicePolicy {
         shell_files: &HashSet<String>,
         result: &mut Restrictions,
     ) {
+        result.entries.push(entry.text.clone());
         let paths = entry.expand(dirs);
         let mut programs = self.existing(&paths, dirs);
         result.note_if_missing(entry, &programs);
@@ -236,8 +249,12 @@ impl ServicePolicy {
         let targets = programs.into_iter().map(|program| program.target);
         let targets: Vec<String> = targets.collect();
         for path in paths.iter().chain(&targets) {
-            let Ok(pattern) = service_pattern(path) else {
-                continue;
+            let pattern = match service_pattern(path) {
+                Ok(pattern) => pattern,
+                Err(error) => {
+                    result.problem(format_args!("{:?}: {error}", entry.text));
+                    continue;
+                }
             };
             let essential = self
                 .essential
@@ -249,7 +266,7 @@ impl ServicePolicy {
                 return;
             }
             // The class of the first list applies, which is stricter.
-            result.programs.entry(pattern).or_insert(class);
+            result.add_program(pattern, class);
         }
         for target in targets {
             result.found.entry(target).or_insert(class);
@@ -301,10 +318,27 @@ impl Restrictions {
         matching.map(|&(_, class)| class).max().unwrap_or(0)
     }
 
+    fn current_entry(&self) -> usize {
+        self.entries.len().saturating_sub(1)
+    }
+
+    fn add_program(&mut self, pattern: Vec<u8>, class: u32) {
+        let entry = self.current_entry();
+        self.program_entries.entry(pattern.clone()).or_insert(entry);
+        self.programs.entry(pattern).or_insert(class);
+    }
+
+    fn add_mark(&mut self, path: String, value: RuleValue) {
+        self.mark_entries.push(self.current_entry());
+        self.marks.push((path, value));
+    }
+
     fn add_rule(&mut self, path: &str, value: RuleValue) {
         // The length was checked for listed paths. Others can only be matched by
         // inode if they are too long.
         if let Ok(pattern) = service_pattern(path) {
+            let entry = self.current_entry();
+            self.rule_entries.entry(pattern.clone()).or_insert(entry);
             self.rules.entry(pattern).or_insert(value);
         }
     }
@@ -322,20 +356,75 @@ impl Restrictions {
         }
     }
 
+    /// Makes everything fit into the maps of the kernel side. Others may be able to
+    /// create directories that match an entry, so an entry with many matches must not
+    /// take the place of the others.
     fn limit(&mut self) {
-        let too_many = self.programs.len() > MAX_PROGRAMS
-            || self.rules.len() > MAX_RULES
-            || self.marks.len() > MAX_MARKS;
-        if too_many {
-            self.problem("too many programs, some are ignored");
-            while self.programs.len() > MAX_PROGRAMS {
-                self.programs.pop_last();
-            }
-            while self.rules.len() > MAX_RULES {
-                self.rules.pop_last();
-            }
-            self.marks.truncate(MAX_MARKS);
+        let mut programs = Quota::new(self.program_entries.values(), MAX_PROGRAMS);
+        self.programs
+            .retain(|pattern, _| programs.take(self.program_entries[pattern]));
+        let mut rules = Quota::new(self.rule_entries.values(), MAX_RULES);
+        self.rules
+            .retain(|pattern, _| rules.take(self.rule_entries[pattern]));
+        let mut marks = Quota::new(self.mark_entries.iter(), MAX_MARKS);
+        let mut entries = self.mark_entries.iter();
+        self.marks
+            .retain(|_| entries.next().is_some_and(|&entry| marks.take(entry)));
+
+        let exceeded = [programs, rules, marks].into_iter();
+        let exceeded: BTreeSet<usize> = exceeded.flat_map(|quota| quota.exceeded).collect();
+        for entry in exceeded {
+            let text = &self.entries[entry];
+            self.problem(format!(
+                "{text:?} matches too many programs, some are ignored"
+            ));
         }
+    }
+}
+
+/// Shares a limited number of places between entries. Those that need few get all of
+/// them, and the others get the same number each.
+struct Quota {
+    /// Places for each entry.
+    share: usize,
+    used: HashMap<usize, usize>,
+    /// Entries that did not get enough.
+    exceeded: BTreeSet<usize>,
+}
+
+impl Quota {
+    /// `wanted` has the entry that needs each place.
+    fn new<'a>(wanted: impl Iterator<Item = &'a usize>, mut places: usize) -> Self {
+        let mut counts: HashMap<usize, usize> = HashMap::new();
+        for &entry in wanted {
+            *counts.entry(entry).or_default() += 1;
+        }
+        let mut counts: Vec<usize> = counts.into_values().collect();
+        counts.sort_unstable();
+        let mut share = usize::MAX;
+        for (done, &count) in counts.iter().enumerate() {
+            let equal = places / (counts.len() - done);
+            if count > equal {
+                share = equal;
+                break;
+            }
+            places -= count;
+        }
+        Self {
+            share,
+            used: HashMap::new(),
+            exceeded: BTreeSet::new(),
+        }
+    }
+
+    fn take(&mut self, entry: usize) -> bool {
+        let used = self.used.entry(entry).or_default();
+        *used += 1;
+        let fits = *used <= self.share;
+        if !fits {
+            self.exceeded.insert(entry);
+        }
+        fits
     }
 }
 
@@ -383,6 +472,7 @@ impl Entry {
                     .flat_map(|dir| dirs.starting_with(&format!("{dir}/")))
                     .map(|dir| dir + part)
                     .filter(|dir| Path::new(dir).is_dir())
+                    .take(MAX_EXPANDED)
                     .collect();
             }
             expanded.extend(found.into_iter().map(|dir| format!("{dir}/{name}")));
@@ -428,7 +518,13 @@ impl Dirs {
 /// Like [`pattern`], with support for a final `*`.
 fn service_pattern(path: &str) -> Result<Vec<u8>> {
     match path.strip_suffix('*') {
-        Some(prefix) => Ok(prefix.as_bytes().to_vec()),
+        Some(prefix) => {
+            ensure!(
+                prefix.len() <= RULE_PATH_LEN,
+                "{path} is too long, at most {RULE_PATH_LEN} bytes are supported"
+            );
+            Ok(prefix.as_bytes().to_vec())
+        }
         None => pattern(path),
     }
 }
@@ -598,6 +694,57 @@ mod tests {
         ] {
             let result = restrict(&format!("programs = [{entry:?}]"));
             assert_eq!(problems(&result), 1, "{entry}");
+        }
+    }
+
+    #[test]
+    fn an_entry_with_many_matches_does_not_replace_others() {
+        let machine = Machine::new("many", &["a/v0/bin/node"], &[]);
+        for i in 0..MAX_PROGRAMS + 100 {
+            fs::create_dir_all(machine.0.join(format!("a/v{i}/bin"))).unwrap();
+        }
+        let apps = machine.list("apps", &["a/*/bin/node"]);
+        let result = restrict(&format!("{apps}programs = [\"nginx\", \"/zzz/server\"]"));
+        assert_eq!(result.programs.len(), MAX_PROGRAMS);
+        assert!(is_service(&result, "/usr/sbin/nginx"));
+        assert!(is_service(&result, "/zzz/server"));
+        assert_eq!(problems(&result), 1, "{:?}", result.findings);
+
+        let tools = machine.list("tools", &["a/*/bin/x", "a/*/bin/y", "a/*/bin/z"]);
+        let result = restrict(&format!("{tools}shells = [\"zsh\"]"));
+        assert_eq!(action(&result, "/usr/bin/zsh"), ACTION_ALERT);
+        assert!(result.rules.len() <= MAX_RULES);
+        assert_eq!(problems(&result), 3, "{:?}", result.findings);
+    }
+
+    #[test]
+    fn quotas_are_fair() {
+        let wanted = [[1; 5].as_slice(), &[2; 40], &[3; 90]].concat();
+        let kept = |places| {
+            let mut quota = Quota::new(wanted.iter(), places);
+            let kept = wanted.iter().filter(|&&entry| quota.take(entry));
+            let kept: Vec<usize> = kept.copied().collect();
+            let count = |entry| kept.iter().filter(|&&other| other == entry).count();
+            [count(1), count(2), count(3)]
+        };
+        assert_eq!(kept(200), [5, 40, 90]);
+        assert_eq!(kept(135), [5, 40, 90]);
+        assert_eq!(kept(100), [5, 40, 55]);
+        assert_eq!(kept(65), [5, 30, 30]);
+        assert_eq!(kept(6), [2, 2, 2]);
+    }
+
+    #[test]
+    fn long_directories_are_skipped() {
+        let long = "d".repeat(250);
+        let long = format!("{long}/bin/php-cgi");
+        let machine = Machine::new("long", &["v1/bin/php-cgi", &long], &[]);
+        for name in ["*/bin/php-cgi*", "*/bin/php-cgi"] {
+            let result = restrict(&machine.list("programs", &[name]));
+            assert!(is_service(&result, &machine.path("v1/bin/php-cgi")));
+            assert!(problems(&result) > 0);
+            let mut patterns = result.programs.keys().chain(result.rules.keys());
+            assert!(patterns.all(|pattern| pattern.len() <= RULE_PATH_LEN));
         }
     }
 
