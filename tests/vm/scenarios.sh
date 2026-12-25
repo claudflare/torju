@@ -220,6 +220,8 @@ mount -t tmpfs tmpfs /etc/systemd/system
 mount -t tmpfs tmpfs /usr/local/sbin
 install -m 755 "$torju" /usr/local/sbin/torju
 cp "$here/../../dist/torju.service" /etc/systemd/system/
+# On some distributions, this service empties /tmp.
+ln -s /dev/null /etc/systemd/system/systemd-tmpfiles-setup.service
 mkdir /etc/systemd/system/torju.service.d
 printf '[Service]\nStandardError=append:%s\n' $work/service.log >/etc/systemd/system/torju.service.d/log.conf
 unshare -pf --mount-proc env container=test /usr/lib/systemd/systemd --system --unit=basic.target >$work/systemd.log 2>&1 &
@@ -230,6 +232,7 @@ grep -qs 'protection active' $work/service.log || {
     in_systemd systemctl status torju --no-pager
     tail -n 20 $work/systemd.log $work/service.log
 }
+allowed "the test programs are still there" test -x /tmp/x -a -x /tmp/busybox
 denied "the service blocks /tmp" /tmp/x
 denied "the service blocks chroot to /tmp" in_chroot /tmp /busybox
 denied "the service blocks a bind mount of /tmp" in_bind_mount

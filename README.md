@@ -92,6 +92,8 @@ sudo install -m 644 torju.service /etc/systemd/system/torju.service
 sudo systemctl enable --now torju
 ```
 
+If `sudo` does not find `torju` later, use `sudo /usr/local/sbin/torju`.
+
 ### Check that it works
 
 ```console
