@@ -38,13 +38,13 @@ struct Scratch {
 #[map]
 static RULES: LpmTrie<[u8; RULE_PATH_LEN], RuleValue> = LpmTrie::with_max_entries(1024, 0);
 
-/// Directories covered by a rule in `RULES`.
+/// Directories and programs named by a rule in `RULES`.
 ///
 /// A path depends on the root directory and mounts of the calling process,
 /// which any user can change in a user namespace. The directories that contain a
 /// program do not.
 #[map]
-static DIRECTORIES: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024, 0);
+static MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entries(1024, 0);
 
 /// Executables whose processes are exempt from `FLAG_EXEMPT_TRUSTED_CALLERS`
 /// rules.
@@ -143,16 +143,24 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
     // avoid a block rule nor benefit from an allow rule.
     let complete = kernel::visit_ancestors(file, |inode| {
         // SAFETY: values never change, the agent only adds and removes entries.
-        let Some(by_directory) = (unsafe { DIRECTORIES.get(&inode) }) else {
+        let Some(by_mark) = (unsafe { MARKED.get(&inode) }) else {
             return false;
         };
-        if by_directory.action > rule.action {
-            rule = *by_directory;
+        if by_mark.action > rule.action {
+            rule = *by_mark;
         }
         true
     });
-    if !complete || kernel::is_unmounted(file) {
+    if !complete {
         rule = unresolvable();
+    } else if kernel::is_unmounted(file) {
+        let unmounted = RuleValue {
+            flags: FLAG_EXEMPT_TRUSTED_CALLERS,
+            ..unresolvable()
+        };
+        if unmounted.action > rule.action {
+            rule = unmounted;
+        }
     }
 
     if rule.action < ACTION_ALERT {

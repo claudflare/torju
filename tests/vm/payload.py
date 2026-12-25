@@ -48,9 +48,10 @@ def long_path(directory):
 
 def detached_mount(directory):
     """Run a file through a copy of a mount that is not attached anywhere."""
-    open_tree, at_fdcwd, clone, cloexec = 428, -100, 1, os.O_CLOEXEC
+    open_tree, at_fdcwd = 428, -100
+    clone, recursive, cloexec = 1, 0x8000, os.O_CLOEXEC
     libc = ctypes.CDLL(None, use_errno=True)
-    fd = libc.syscall(open_tree, at_fdcwd, directory.encode(), clone | cloexec)
+    fd = libc.syscall(open_tree, at_fdcwd, directory.encode(), clone | recursive | cloexec)
     if fd < 0:
         sys.exit("open_tree failed")
     os.execve(f"/proc/self/fd/{fd}/x", ["x"], {})

@@ -60,7 +60,16 @@ mkdir -p /tmp/ci /tmp/fake/tmp/ci
 cp /bin/busybox /tmp/busybox
 cp /bin/busybox /tmp/fake/tmp/ci/busybox
 in_chroot() { as_user unshare -r chroot "$1" "$2" true; }
-in_bind_mount() { as_user unshare -rm sh -c 'mount --bind /tmp /mnt && /mnt/x'; }
+in_bind_mount() { as_user unshare -rm sh -c 'mount --rbind /tmp /mnt && /mnt/x'; }
+mkdir -p /tmp/nested /tmp/sub
+mount -t tmpfs tmpfs /tmp/nested
+cp /bin/busybox /usr/bin/true /tmp/nested/
+cp /usr/bin/true /tmp/sub/
+in_nested_bind_mount() { as_user unshare -rm sh -c 'mount --bind /tmp/nested /mnt && /mnt/true'; }
+in_overlay() {
+    as_user unshare -rm sh -c 'mount -t tmpfs tmpfs /mnt && mkdir /mnt/e /mnt/m &&
+        mount -t overlay -o lowerdir=/tmp/sub:/mnt/e overlay /mnt/m && /mnt/m/true'
+}
 
 echo "== control: everything works without the agent"
 for dir in /tmp /var/tmp /dev/shm; do allowed "$dir/x" as_user $dir/x; done
@@ -76,6 +85,7 @@ allowed "/proc/self/root prefix" /proc/self/root/tmp/x
 allowed "memfd named like a system program" payload memfd /usr/bin/true
 allowed "chroot to /tmp" in_chroot /tmp /busybox
 allowed "chroot that imitates an allowed path" in_chroot /tmp/fake /tmp/ci/busybox
+allowed "chroot to a filesystem below /tmp" in_chroot /tmp/nested /busybox
 allowed "bind mount of /tmp" in_bind_mount
 allowed "detached mount" payload detached_mount /tmp
 allowed "detached mount as user" as_user unshare -rm python3 $work/payload.py detached_mount /tmp
@@ -94,6 +104,7 @@ denied "relative path" sh -c 'cd /tmp && exec ./x'
 denied "/proc/self/root prefix" /proc/self/root/tmp/x
 denied "deleted file in /tmp" payload deleted /tmp
 denied "chroot to /tmp" in_chroot /tmp /busybox
+denied "chroot to a filesystem below /tmp" in_chroot /tmp/nested /busybox
 denied "bind mount of /tmp" in_bind_mount
 denied "detached mount" payload detached_mount /tmp
 denied "detached mount as user" as_user unshare -rm python3 $work/payload.py detached_mount /tmp
@@ -125,6 +136,8 @@ echo "== known gaps"
 known_gap "interpreter given a script" sh /tmp/script
 known_gap "dynamic loader given a program" /lib64/ld-linux-x86-64.so.2 /tmp/x
 known_gap "new filesystem in a user namespace" as_user unshare -rm sh -c 'mount -t tmpfs tmpfs /mnt && cp /usr/bin/true /mnt/y && /mnt/y'
+known_gap "overlay in a user namespace" in_overlay
+known_gap "bind mount of a filesystem below /tmp" in_nested_bind_mount
 
 stop
 allowed "stopping the agent lifts the block" /tmp/x
@@ -138,13 +151,30 @@ ln -s /run/linedr-late /run/linedr-link
 cp "$(readlink -f /usr/bin/python3)" /opt/trusted
 cp /usr/bin/true /tmp/ci/x
 cp /usr/bin/true /opt/xy
+cp /usr/bin/true /tmp/tool
+cp /bin/busybox /opt/busybox
+mkdir -p /run/linedr-rel1 /run/linedr-rel2
+cp /usr/bin/true /run/linedr-rel2/x
+ln -s linedr-rel1 /run/linedr-current
 cat >$work/config.toml <<'EOF'
 [builtin]
-trusted-memfd-callers = ["/opt/trusted"]
+trusted-runtimes = ["/opt/trusted"]
 [[rule]]
 name = "ci"
 path = "/tmp/ci/"
 action = "allow"
+[[rule]]
+name = "tool"
+path = "/tmp/tool"
+action = "allow"
+[[rule]]
+name = "exact-static"
+path = "/opt/busybox"
+action = "block"
+[[rule]]
+name = "release"
+path = "/run/linedr-current/"
+action = "block"
 [[rule]]
 name = "exact"
 path = "/opt/x"
@@ -169,7 +199,9 @@ EOF
 start --config $work/config.toml
 allowed "allow rule inside a blocked directory" /tmp/ci/x
 denied "rest of the blocked directory" /tmp/x
+allowed "allow rule for one program in a blocked directory" /tmp/tool
 denied "exact rule" /opt/x
+denied "exact rule through chroot" in_chroot /opt /busybox
 allowed "exact rule does not match longer names" /opt/xy
 allowed "alert rule does not block" /var/tmp/x
 denied "chroot that imitates an allowed path" in_chroot /tmp/fake /tmp/ci/busybox
@@ -177,6 +209,10 @@ denied "blocked directory mounted elsewhere" /mnt/volume/x
 denied "memfd from an untrusted caller" payload memfd x
 allowed "memfd from a trusted caller" /opt/trusted $work/payload.py memfd x
 denied "memfd from a trusted caller run by a user" as_user /opt/trusted $work/payload.py memfd x
+allowed "unmounted filesystem from a trusted caller" /opt/trusted $work/payload.py unmounted /mnt
+denied "unmounted filesystem from an untrusted caller" payload unmounted /mnt
+ln -sfn linedr-rel2 /run/linedr-current; sleep 3
+denied "link of a rule that was changed" /run/linedr-current/x
 mkdir -p /run/linedr-late && cp /usr/bin/true /run/linedr-late/x
 denied "directory created after the start, through a link" /run/linedr-link/x
 grep -q 'could make this machine unusable' $work/log && pass "blocking /usr is refused" || fail "blocking /usr is refused"
@@ -197,8 +233,16 @@ mkfifo $work/fifo
 sleep 60 <>$work/fifo & reader=$!
 "$linedr" --config /dev/null run >$work/fifo 2>$work/log & agent=$!
 for _ in $(seq 50); do grep -q 'protection active' $work/log && break; sleep 0.1; done
-for _ in $(seq 400); do /tmp/x; done 2>/dev/null
+python3 -c "
+import subprocess, os
+for _ in range(6000):
+    try: os.posix_spawn(\"/tmp/x\", [\"x\"], {})
+    except PermissionError: pass
+"
 denied "blocking continues" /tmp/x
+timeout 3 cat <$work/fifo >/dev/null
+sleep 3
+grep -q 'events were lost' $work/log && pass "lost events are reported" || fail "lost events are reported"
 SECONDS=0
 stop
 [ $SECONDS -le 4 ] && pass "the agent stops" || fail "the agent took $SECONDS s to stop"
@@ -221,6 +265,8 @@ grep -qs 'protection active' $work/service.log || {
     tail -n 20 $work/systemd.log $work/service.log
 }
 denied "the service blocks /tmp" /tmp/x
+denied "the service blocks chroot to /tmp" in_chroot /tmp /busybox
+denied "the service blocks a bind mount of /tmp" in_bind_mount
 allowed "container under the service" container
 
 echo

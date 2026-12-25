@@ -52,9 +52,9 @@ impl Output {
         }
     }
 
-    /// Writes a message to standard error.
-    pub fn log(&mut self, message: fmt::Arguments<'_>) {
-        self.send(Line::Message(format!("linedr: {message}")));
+    /// Writes a message to standard error. Returns `false` if it was dropped.
+    pub fn log(&mut self, message: fmt::Arguments<'_>) -> bool {
+        self.send(Line::Message(format!("linedr: {message}")))
     }
 
     /// Number of events that could not be written so far.

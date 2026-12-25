@@ -58,9 +58,10 @@ pub struct Builtin {
     /// Programs whose location cannot be determined, for example because the
     /// path is longer than `PATH_MAX`.
     pub unresolvable_path: Mode,
-    /// Executables that may run programs from memory when started by root.
-    /// Container runtimes do this to protect themselves (CVE-2019-5736).
-    pub trusted_memfd_callers: Vec<PathBuf>,
+    /// Executables that may run programs from memory or from a filesystem that
+    /// is not mounted, when started by root. Container runtimes do this to
+    /// protect themselves (CVE-2019-5736).
+    pub trusted_runtimes: Vec<PathBuf>,
 }
 
 impl Default for Builtin {
@@ -69,7 +70,7 @@ impl Default for Builtin {
             world_writable_dirs: Mode::Block,
             memfd: Mode::Block,
             unresolvable_path: Mode::Block,
-            trusted_memfd_callers: [
+            trusted_runtimes: [
                 "/usr/bin/runc",
                 "/usr/sbin/runc",
                 "/usr/local/bin/runc",

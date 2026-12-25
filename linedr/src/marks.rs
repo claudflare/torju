@@ -14,7 +14,10 @@ use aya::{
     programs::{Lsm, lsm::LsmLinkId},
 };
 use linedr_common::{ACTION_BLOCK, InodeAddress, RuleValue};
-use rustix::fs::{CWD, FileType, Mode, OFlags, ResolveFlags, Stat, fstat, open, openat2};
+use rustix::{
+    fs::{FileType, Mode, OFlags, Stat, fstat, open, openat},
+    io::Errno,
+};
 
 use crate::{
     config::Config,
@@ -145,11 +148,13 @@ fn program(ebpf: &mut Ebpf) -> Result<&mut Lsm> {
         .try_into()?)
 }
 
-/// Marks on the directories covered by a rule, and on trusted memfd callers.
+/// Marks on the directories and programs named by a rule, and on trusted
+/// callers.
 pub struct AllMarks {
-    directories: Marks<RuleValue>,
+    named: Marks<RuleValue>,
     callers: Marks<u32>,
-    /// Directories that contain an essential program, and so are never blocked.
+    /// Essential programs and the directories that contain them, which are never
+    /// blocked.
     essential: HashSet<FileId>,
     /// Paths already reported, to do it only once.
     reported: HashSet<String>,
@@ -161,12 +166,12 @@ impl AllMarks {
     pub fn new(ebpf: &mut Ebpf, cookie: u64) -> Result<Self> {
         let essential = policy::essential_programs()
             .flat_map(|program| {
-                let parents = program.ancestors().skip(1);
-                parents.filter_map(directory_id).collect::<Vec<_>>()
+                let with_parents = program.ancestors();
+                with_parents.filter_map(id_of).collect::<Vec<_>>()
             })
             .collect();
         Ok(Self {
-            directories: Marks::new(ebpf, "DIRECTORIES")?,
+            named: Marks::new(ebpf, "MARKED")?,
             callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
             essential,
             reported: HashSet::new(),
@@ -182,27 +187,38 @@ impl AllMarks {
         policy: &Policy,
         output: &mut Output,
     ) -> Result<()> {
-        let mut directories: Wanted<RuleValue> = HashMap::new();
-        for (path, value) in policy.directories() {
-            let Some((id, file)) = open_directory(path) else {
-                continue;
+        let mut named: Wanted<RuleValue> = HashMap::new();
+        for (path, value) in policy.marked_paths() {
+            let (id, file) = match open_marked(&path) {
+                Ok(opened) => opened,
+                // It was replaced just now. The next refresh will find it.
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => continue,
+                Err(error) => {
+                    let text = format!("can only be matched by path: {error}");
+                    self.report(output, &path, &text);
+                    continue;
+                }
             };
             if value.action == ACTION_BLOCK && self.essential.contains(&id) {
-                self.report(output, path, "contains essential programs, not blocking it");
+                self.report(
+                    output,
+                    &path,
+                    "is essential or contains essential programs, not blocking it",
+                );
                 continue;
             }
-            // The same directory can have several paths. Apply the strictest rule.
-            if directories
+            // The same file can have several paths. Apply the strictest rule.
+            if named
                 .get(&id)
                 .is_none_or(|(_, other)| other.action < value.action)
             {
-                directories.insert(id, (file, value));
+                named.insert(id, (file, value));
             }
         }
-        self.directories.set(directories, ebpf, self.cookie)?;
+        self.named.set(named, ebpf, self.cookie)?;
 
         let mut callers = HashMap::new();
-        for path in &config.builtin.trusted_memfd_callers {
+        for path in &config.builtin.trusted_runtimes {
             match open_caller(path) {
                 Some((id, file, true)) => {
                     callers.insert(id, (file, 1));
@@ -228,13 +244,29 @@ impl AllMarks {
     }
 }
 
-/// Opens a directory without following symbolic links: the policy also has an
-/// entry for the resolved path. `O_PATH` needs no read permission.
-fn open_directory(path: &str) -> Option<(FileId, OwnedFd)> {
-    let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let file = openat2(CWD, path, flags, Mode::empty(), ResolveFlags::NO_SYMLINKS).ok()?;
-    let stat = fstat(&file).ok()?;
-    Some((file_id(&stat), file))
+/// Opens a file or, if `path` ends with `/`, a directory. Fails if any part of
+/// the path is a symbolic link, since the path is supposed to be resolved.
+///
+/// `openat2` could do this in one call, but systemd's `RestrictSUIDSGID=`
+/// prevents its use. `O_PATH` needs no read permission.
+fn open_marked(path: &str) -> rustix::io::Result<(FileId, OwnedFd)> {
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut file = open("/", flags | OFlags::DIRECTORY, Mode::empty())?;
+    let mut names = path.split('/').filter(|name| !name.is_empty()).peekable();
+    while let Some(name) = names.next() {
+        let is_directory = names.peek().is_some() || path.ends_with('/');
+        let kind = if is_directory {
+            OFlags::DIRECTORY
+        } else {
+            OFlags::empty()
+        };
+        file = openat(&file, name, flags | kind, Mode::empty())?;
+    }
+    let stat = fstat(&file)?;
+    if FileType::from_raw_mode(stat.st_mode).is_symlink() {
+        return Err(Errno::LOOP);
+    }
+    Ok((file_id(&stat), file))
 }
 
 /// Opens a program, and tells whether only root can modify it.
@@ -250,7 +282,7 @@ fn open_caller(path: &Path) -> Option<(FileId, OwnedFd, bool)> {
     Some((file_id(&stat), file, trusted))
 }
 
-fn directory_id(path: &Path) -> Option<FileId> {
+fn id_of(path: &Path) -> Option<FileId> {
     rustix::fs::stat(path).ok().map(|stat| file_id(&stat))
 }
 

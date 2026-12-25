@@ -29,6 +29,8 @@ offsets!(
     OFF_PATH_DENTRY,
     OFF_PATH_MNT,
     OFF_MOUNT_MNT,
+    OFF_MOUNT_PARENT,
+    OFF_MOUNT_POINT,
     OFF_MOUNT_NS,
     OFF_DENTRY_INODE,
     OFF_DENTRY_PARENT,
@@ -81,18 +83,21 @@ pub unsafe fn file_path(file: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> Optio
     }
 }
 
-/// Calls `visit` with the inode of `file` and of each directory above it, up to
-/// the root of its filesystem, until it returns `true`. Returns `false` if the
-/// walk could not be completed.
+/// Calls `visit` with the inode of `file` and of each directory above it, until
+/// it returns `true`. Returns `false` if the walk could not be completed.
 ///
-/// Unlike a path, this does not depend on the caller's root directory or on
-/// where the filesystem is mounted.
+/// At the root of a filesystem, the walk continues with the directory it is
+/// mounted on. Unlike a path, this does not depend on the caller's root
+/// directory, and it finds all the parents of a directory that is bind mounted.
 #[inline(always)]
 pub fn visit_ancestors(file: *const u8, mut visit: impl FnMut(InodeAddress) -> bool) -> bool {
-    // The hook runs in an RCU read-side critical section, so the dentries are
-    // not freed during the walk.
+    // The hook runs in an RCU read-side critical section, so dentries and
+    // mounts are not freed during the walk.
     let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
     let Some(mut dentry) = field::<*const u8>(path, &OFF_PATH_DENTRY) else {
+        return false;
+    };
+    let Some(mut mount) = file_mount(file) else {
         return false;
     };
     for _ in 0..MAX_DIRECTORY_DEPTH {
@@ -105,12 +110,32 @@ pub fn visit_ancestors(file: *const u8, mut visit: impl FnMut(InodeAddress) -> b
         let Some(parent) = field(dentry, &OFF_DENTRY_PARENT) else {
             return false;
         };
-        if parent == dentry {
+        if parent != dentry {
+            dentry = parent;
+            continue;
+        }
+        let Some(parent_mount) = field(mount, &OFF_MOUNT_PARENT) else {
+            return false;
+        };
+        if parent_mount == mount {
             return true;
         }
-        dentry = parent;
+        let Some(mount_point) = field(mount, &OFF_MOUNT_POINT) else {
+            return false;
+        };
+        dentry = mount_point;
+        mount = parent_mount;
     }
     false
+}
+
+/// The `struct mount` that `file` was opened through.
+#[inline(always)]
+fn file_mount(file: *const u8) -> Option<*const u8> {
+    let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
+    let vfsmount: *const u8 = field(path, &OFF_PATH_MNT)?;
+    // `struct vfsmount` is embedded in `struct mount`.
+    Some(vfsmount.wrapping_sub(OFF_MOUNT_MNT.load() as usize))
 }
 
 /// Whether `file` is on a filesystem that was unmounted while in use. Its path
@@ -118,12 +143,9 @@ pub fn visit_ancestors(file: *const u8, mut visit: impl FnMut(InodeAddress) -> b
 /// the file was.
 #[inline(always)]
 pub fn is_unmounted(file: *const u8) -> bool {
-    let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
-    let Some(vfsmount) = field::<*const u8>(path, &OFF_PATH_MNT) else {
+    let Some(mount) = file_mount(file) else {
         return true;
     };
-    // `struct vfsmount` is embedded in `struct mount`.
-    let mount = vfsmount.wrapping_sub(OFF_MOUNT_MNT.load() as usize);
     match field::<u64>(mount, &OFF_MOUNT_NS) {
         Some(namespace) => namespace == 0,
         None => true,

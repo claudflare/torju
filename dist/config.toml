@@ -17,10 +17,10 @@ memfd = "block"
 # 128 directory levels, or filesystems that were unmounted while in use.
 unresolvable-path = "block"
 
-# Programs allowed to run others from memory when started by root. Container
-# runtimes need this. Rootless containers are not covered: if you use them and
-# they fail to start, set memfd to "alert".
-trusted-memfd-callers = [
+# Programs allowed to run others from memory, or from a filesystem that is not
+# mounted, when started by root. Container runtimes need this. Rootless containers are not covered: if you use them and
+# they fail to start, set memfd and unresolvable-path to "alert".
+trusted-runtimes = [
     "/usr/bin/runc",
     "/usr/sbin/runc",
     "/usr/local/bin/runc",
@@ -30,8 +30,8 @@ trusted-memfd-callers = [
 
 # Your own rules. A path ending in "/" covers a directory and everything below
 # it; any other path is a single program. When several rules match, the longest
-# path wins. Actions: "block", "alert" or "allow". A filesystem that contains
-# the directory of a rule cannot be unmounted while the service runs.
+# path wins. Actions: "block", "alert" or "allow". A rule for a program also
+# applies to its hard links. A filesystem that contains the path of a rule cannot be unmounted while the service runs.
 #
 # [[rule]]
 # name = "no-exec-from-uploads"

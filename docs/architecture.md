@@ -4,7 +4,7 @@
               userspace                    │               kernel
                                            │
  config.toml ─► policy ─► rule table ──────┼─► RULES (LPM trie)
-                 └► open directories ──────┼─► DIRECTORIES (hash map)
+                 └► open files ───────────┼─► MARKED (hash map)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EPERM
@@ -45,18 +45,20 @@ the terminating NUL byte, which makes them exact matches.
 
 A path is relative to the root directory and mounts of the calling process, and
 any user can change those in a user namespace. After `unshare -r chroot /tmp`,
-the kernel calls `/tmp/x` just `/x`. So the program also walks up the directories
-that really contain the file, looking for one that has a rule. The strictest of
-the two results applies: a misleading path can neither avoid a block rule nor
-benefit from an allow rule. The path is still needed for containers, whose
-`/tmp` is a different directory.
+the kernel calls `/tmp/x` just `/x`. So the program also walks up from the file
+through the directories that really contain it, and from each filesystem to the
+directory it is mounted on, until it finds one that has a rule. The strictest of
+the two results applies: a misleading path cannot benefit from an allow rule,
+and avoids a block rule only in the cases listed as
+[known gaps](threat-model.md#known-gaps). The path is still needed for
+containers, whose `/tmp` is a different directory.
 
-Directories are recognised by the address of their inode in the kernel. Device
+Files and directories are recognised by the address of their inode in the kernel. Device
 and inode numbers would not work, because on overlayfs and btrfs those returned
 by `stat` are not the ones used internally. The agent learns the address through
 a second program, `file_fcntl`, attached only for that purpose. It then keeps the
-directory open, so that the kernel cannot reuse the address. Every two seconds,
-it checks whether the directory was replaced.
+file open, so that the kernel cannot reuse the address. Every two seconds, it
+checks whether the path of the rule leads to another file.
 
 BPF inode storage would be a more natural fit, but recent kernels do not let a
 program use it on inodes reached by walking up directories.
@@ -77,12 +79,12 @@ them in the running kernel's BTF and stores them in read-only globals. The
 verifier treats these as constants, so it still checks the type of every
 access.
 
-### Trusted memfd callers
+### Trusted container runtimes
 
-Some versions of `runc` protect themselves from CVE-2019-5736 by running a copy
-of themselves from a memfd, which the `memfd` protection would block. The
-exemption applies when the caller is root in the initial user namespace *and*
-runs a trusted executable, recognised by inode address like directories are.
+`runc` protects itself from CVE-2019-5736 by running a copy of itself, from a
+memfd or, in recent versions, from a filesystem that is not mounted anywhere.
+The `memfd` and `unresolvable-path` protections would block these. The exemption applies when the caller is root in the initial user namespace *and*
+runs a trusted executable, recognised by its inode address as above.
 Root is required because any user can start a trusted executable and influence
 it, for example with `LD_PRELOAD`.
 

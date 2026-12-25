@@ -64,7 +64,8 @@ $ sudo journalctl -u linedr -o cat -n 1
 ```
 
 Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
-and container builds that run scripts from their own `/tmp`. To see what would
+container builds that run scripts from their own `/tmp`, and containers whose
+volumes are stored in the host's `/tmp`. To see what would
 be affected on your server, start with `world-writable-dirs = "alert"`. If
 something you need is blocked, `sudo systemctl stop linedr` lifts every
 restriction immediately.

@@ -45,7 +45,7 @@ pub const RULE_UNRESOLVABLE_PATH: u32 = u32::MAX;
 /// the files open, so the kernel cannot reuse the address for another inode.
 pub type InodeAddress = u64;
 
-/// Value stored for each rule path, and for the directories it covers.
+/// Value stored for each rule path, and for the directory or program there.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RuleValue {

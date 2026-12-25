@@ -80,11 +80,13 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
 
         let in_kernel: u64 = dropped.get(&0, 0).map_or(0, |cpus| cpus.iter().sum());
         let drops = in_kernel + output.dropped();
-        if drops > reported_drops {
-            output.log(format_args!(
+        // Try again later if the message cannot be written either.
+        if drops > reported_drops
+            && output.log(format_args!(
                 "{} events were lost, blocking is not affected",
                 drops - reported_drops
-            ));
+            ))
+        {
             reported_drops = drops;
         }
         if last_refresh.elapsed() >= TICK {
@@ -192,7 +194,9 @@ fn forward_events(events: &mut RingBuf<MapData>, policy: &Policy, output: &mut O
             .and_then(|event| serde_json::to_string(&event::Record::new(&event, policy)).ok());
         match json {
             Some(json) => output.event(json),
-            None => output.log(format_args!("ignored a malformed event")),
+            None => {
+                output.log(format_args!("ignored a malformed event"));
+            }
         }
     }
 }

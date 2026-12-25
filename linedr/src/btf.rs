@@ -37,6 +37,8 @@ const OFFSETS: &[(&str, &str, &str)] = &[
     ("OFF_PATH_DENTRY", "path", "dentry"),
     ("OFF_PATH_MNT", "path", "mnt"),
     ("OFF_MOUNT_MNT", "mount", "mnt"),
+    ("OFF_MOUNT_PARENT", "mount", "mnt_parent"),
+    ("OFF_MOUNT_POINT", "mount", "mnt_mountpoint"),
     ("OFF_MOUNT_NS", "mount", "mnt_ns"),
     ("OFF_DENTRY_INODE", "dentry", "d_inode"),
     ("OFF_DENTRY_PARENT", "dentry", "d_parent"),

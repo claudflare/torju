@@ -28,6 +28,8 @@ const WORLD_WRITABLE_DIRS_RULE: &str = "world-writable-dirs";
 const MEMFD_RULE: &str = "memfd";
 const UNRESOLVABLE_PATH_RULE: &str = "unresolvable-path";
 
+const ROOT_UID: u32 = 0;
+
 /// Same limit as the kernel.
 const MAX_SYMLINKS: u32 = 40;
 
@@ -102,7 +104,7 @@ impl Policy {
     pub fn compile(config: &Config) -> Self {
         let host = Host {
             essential_programs: ESSENTIAL_PROGRAMS.iter().map(PathBuf::from).collect(),
-            trusted_uid: 0,
+            trusted_uid: ROOT_UID,
         };
         Self::compile_for(config, &host)
     }
@@ -138,9 +140,9 @@ impl Policy {
             let flags = FLAG_EXEMPT_TRUSTED_CALLERS;
             policy.add_builtin(MEMFD_RULE, action, flags, &[MEMFD_PREFIX], host);
         }
-        for caller in &config.builtin.trusted_memfd_callers {
+        for caller in &config.builtin.trusted_runtimes {
             if !caller.is_absolute() {
-                let text = format!("trusted-memfd-callers: {caller:?} is not an absolute path");
+                let text = format!("trusted-runtimes: {caller:?} is not an absolute path");
                 policy.findings.push(Finding::Problem(text));
             }
         }
@@ -302,13 +304,17 @@ impl Policy {
             .map(|(pattern, &index)| (pattern.as_slice(), self.kernel_value(index)))
     }
 
-    /// Directories covered by a rule, for the kernel's `DIRECTORIES` map.
-    pub fn directories(&self) -> impl Iterator<Item = (&str, RuleValue)> {
+    /// Current location of the directories and programs named by a rule, for the
+    /// kernel's `MARKED` map. Links are resolved each time, because they may
+    /// have changed.
+    pub fn marked_paths(&self) -> impl Iterator<Item = (String, RuleValue)> {
         self.patterns
             .iter()
-            .filter(|(pattern, _)| pattern.ends_with(b"/"))
+            .filter(|(pattern, _)| pattern.ends_with(b"/") || pattern.ends_with(b"\0"))
             .filter_map(|(pattern, &index)| {
-                Some((std::str::from_utf8(pattern).ok()?, self.kernel_value(index)))
+                let resolved = resolve(&display(pattern), ROOT_UID).ok()?;
+                let exists = resolved.missing_below.is_none();
+                exists.then(|| (resolved.path, self.kernel_value(index)))
             })
     }
 
