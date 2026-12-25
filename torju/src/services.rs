@@ -137,7 +137,7 @@ impl ServicePolicy {
     /// Looks up the lists. `exceptions` are programs that an own rule covers.
     pub fn resolve(&self, exceptions: impl Iterator<Item = String>) -> Restrictions {
         let mut result = Restrictions::default();
-        if self.shells_value.is_none() && self.tools_value.is_none() {
+        if self.programs.is_empty() && self.apps.is_empty() {
             return result;
         }
         let mut dirs = Dirs::default();
@@ -716,8 +716,10 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_restricted_when_both_are_off() {
+    fn services_are_followed_even_if_they_can_start_everything() {
         let result = restrict_with("", None, None, &[]);
-        assert!(result.programs.is_empty() && result.rules.is_empty() && result.marks.is_empty());
+        assert!(is_service(&result, "/usr/sbin/nginx"));
+        let mut values = result.rules.values();
+        assert!(values.all(|value| value.action == ACTION_ALLOW));
     }
 }

@@ -1,4 +1,5 @@
-//! Torju kernel side: decides whether a program may be executed.
+//! Torju kernel side: decides whether a program may be executed, and whether a
+//! service may change a file.
 #![no_std]
 #![no_main]
 
@@ -15,8 +16,10 @@ use aya_ebpf::{
     programs::{BtfTracePointContext, LsmContext},
 };
 use torju_common::{
-    ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, CLASS_APP, COMM_LEN, ExecEvent,
-    FLAG_EXEMPT_TRUSTED_CALLERS, InodeAddress, PATH_CAPACITY, RULE_PATH_LEN, RULE_TOO_MANY_THREADS,
+    ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, CLASS_APP, COMM_LEN, DIR_HAS_NAMES,
+    DIR_LEADS_TO_PROTECTED, DIR_PROTECTED, EVENT_EXEC, EVENT_WRITE, Event, FILE_NAME_LEN,
+    FLAG_EXEMPT_TRUSTED_CALLERS, FileName, InodeAddress, MAX_PROTECTED_DEPTH, PATH_CAPACITY,
+    PATH_LEN_UNKNOWN, RULE_PATH_LEN, RULE_SERVICE_FILES, RULE_TOO_MANY_THREADS,
     RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress, TaskScan,
 };
 
@@ -83,6 +86,17 @@ static SERVICE_MARKED: HashMap<InodeAddress, RuleValue> = HashMap::with_max_entr
 #[map]
 static SERVICE_TASKS: HashMap<TaskAddress, u32> = HashMap::with_max_entries(1, 0);
 
+/// Directories that matter for what services must not change, and `DIR_*` flags.
+#[map]
+static PROTECTED_DIRS: HashMap<InodeAddress, u32> = HashMap::with_max_entries(2048, 0);
+
+/// Files and directories that services must not change.
+///
+/// They are known by name, because most programs replace a file instead of
+/// writing to it, and because some do not exist until an attacker creates them.
+#[map]
+static PROTECTED_NAMES: HashMap<FileName, u32> = HashMap::with_max_entries(2048, 0);
+
 /// Thread of the agent that last used `file_fcntl`.
 #[map]
 static AGENT_TASK: Array<TaskAddress> = Array::with_max_entries(1, 0);
@@ -126,6 +140,10 @@ static UNRESOLVABLE_PATH_ACTION: Global<u32> = Global::new(ACTION_BLOCK);
 /// The strictest action for what applications start.
 #[unsafe(no_mangle)]
 static APP_ACTION_LIMIT: Global<u32> = Global::new(ACTION_ALERT);
+
+/// Action to take when a service changes a protected file.
+#[unsafe(no_mangle)]
+static SERVICE_FILES_ACTION: Global<u32> = Global::new(ACTION_BLOCK);
 
 #[lsm(hook = "bprm_check_security")]
 pub fn bprm_check_security(ctx: LsmContext) -> i32 {
@@ -289,6 +307,225 @@ unsafe fn check_service(bprm: *const u8, file: *const u8, scratch: *const Scratc
     rule
 }
 
+/// Stops a service from opening a protected file for writing.
+///
+/// This runs for every file that any program opens, so the checks that end it
+/// most often come first.
+#[lsm(hook = "file_open")]
+pub fn file_open(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(1);
+    if previous != 0 {
+        return previous;
+    }
+    let file = ctx.arg(0);
+    if !kernel::is_open_for_writing(file) {
+        return 0;
+    }
+    match kernel::file_dentry(file) {
+        Some(dentry) => protect(dentry),
+        None => 0,
+    }
+}
+
+// The hooks below stop other ways to put a file in a protected place. They all get
+// the directory entries that the operation creates, replaces or removes.
+
+/// Without this, a blocked attempt to write a new file would leave an empty one.
+#[lsm(hook = "inode_create")]
+pub fn inode_create(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    // Otherwise, `file_open` is about to report the same file.
+    if files_action() != ACTION_BLOCK {
+        return 0;
+    }
+    protect(ctx.arg(1))
+}
+
+#[lsm(hook = "inode_mkdir")]
+pub fn inode_mkdir(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    protect(ctx.arg(1))
+}
+
+#[lsm(hook = "inode_symlink")]
+pub fn inode_symlink(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    protect(ctx.arg(1))
+}
+
+/// For named pipes, which would keep an administrator from writing the file.
+#[lsm(hook = "inode_mknod")]
+pub fn inode_mknod(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(4);
+    if previous != 0 {
+        return previous;
+    }
+    protect(ctx.arg(1))
+}
+
+/// Services can delete files, but not the directories that lead to protected ones,
+/// to create them again with other content.
+#[lsm(hook = "inode_rmdir")]
+pub fn inode_rmdir(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(2);
+    if previous != 0 {
+        return previous;
+    }
+    let dentry = ctx.arg(1);
+    if files_action() < ACTION_ALERT || !leads_to_protected(dentry) {
+        return 0;
+    }
+    deny_or_report(dentry)
+}
+
+/// Another name for a protected file would be a way to write to it.
+#[lsm(hook = "inode_link")]
+pub fn inode_link(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(3);
+    if previous != 0 {
+        return previous;
+    }
+    protect_both(ctx.arg(0), ctx.arg(2))
+}
+
+#[lsm(hook = "inode_rename")]
+pub fn inode_rename(ctx: LsmContext) -> i32 {
+    let previous: i32 = ctx.arg(4);
+    if previous != 0 {
+        return previous;
+    }
+    protect_both(ctx.arg(1), ctx.arg(3))
+}
+
+/// What to do if the current thread changes a protected file.
+#[inline(always)]
+fn files_action() -> u32 {
+    // SAFETY: the value is copied.
+    let state = unsafe { SERVICE_TASKS.get(&kernel::current_task_address()) }.copied();
+    let active = state.unwrap_or(0) & ACTIVE_MASK;
+    if active == 0 {
+        return ACTION_NONE;
+    }
+    let action = SERVICE_FILES_ACTION.load();
+    let limit = APP_ACTION_LIMIT.load();
+    if active == CLASS_APP && action > limit {
+        limit
+    } else {
+        action
+    }
+}
+
+#[inline(always)]
+fn protect_both(from: *const u8, to: *const u8) -> i32 {
+    if files_action() < ACTION_ALERT {
+        return 0;
+    }
+    // The new name says more about what the service attempts.
+    let dentry = if leads_to_protected(to) || is_protected(to) {
+        to
+    } else if leads_to_protected(from) || is_protected(from) {
+        from
+    } else {
+        return 0;
+    };
+    deny_or_report(dentry)
+}
+
+/// Returns the kernel's answer to a change of `dentry` by the current thread.
+#[inline(always)]
+fn protect(dentry: *const u8) -> i32 {
+    if files_action() < ACTION_ALERT || !is_protected(dentry) {
+        return 0;
+    }
+    deny_or_report(dentry)
+}
+
+/// Reports a change to a protected file, and returns the kernel's answer.
+///
+/// The action is looked up again here. Otherwise, the verifier would have to go
+/// through the search above once for each action, which takes time at each start.
+#[inline(always)]
+fn deny_or_report(dentry: *const u8) -> i32 {
+    let action = files_action();
+    let rule = RuleValue {
+        rule_id: RULE_SERVICE_FILES,
+        action,
+        flags: 0,
+    };
+    report_event(&rule, EVENT_WRITE, |event| {
+        // SAFETY: `event` is a reserved record, see `report_event`.
+        unsafe {
+            (*event).device = kernel::dentry_device(dentry);
+            (*event).path_len =
+                kernel::names(dentry, &raw mut (*event).path).unwrap_or(PATH_LEN_UNKNOWN);
+        }
+    });
+    if action == ACTION_BLOCK { -EPERM } else { 0 }
+}
+
+/// Whether services must not change `dentry`, or something that contains it.
+///
+/// Directories are recognised by their inode, whatever the path that leads to
+/// them. The search ends at the root of the filesystem, because most hooks do not
+/// tell where that is mounted. The agent also lists the root of a filesystem that
+/// is mounted on a protected directory, but not of one mounted further below.
+#[inline(always)]
+fn is_protected(dentry: *const u8) -> bool {
+    if has_protected_name(0, dentry) {
+        return true;
+    }
+    let mut child = dentry;
+    let mut current = dentry;
+    for _ in 0..MAX_PROTECTED_DEPTH {
+        let inode = kernel::dentry_inode(current).unwrap_or(0);
+        let flags = directory_flags(inode);
+        if flags & DIR_PROTECTED != 0 {
+            return true;
+        }
+        if flags & DIR_HAS_NAMES != 0 && has_protected_name(inode, child) {
+            return true;
+        }
+        let Some(parent) = kernel::dentry_parent(current) else {
+            return false;
+        };
+        child = current;
+        current = parent;
+    }
+    false
+}
+
+/// Whether `dentry` is a directory that contains something protected, at any depth.
+#[inline(always)]
+fn leads_to_protected(dentry: *const u8) -> bool {
+    let inode = kernel::dentry_inode(dentry).unwrap_or(0);
+    directory_flags(inode) & DIR_LEADS_TO_PROTECTED != 0
+}
+
+#[inline(always)]
+fn directory_flags(inode: InodeAddress) -> u32 {
+    // SAFETY: the value is copied.
+    unsafe { PROTECTED_DIRS.get(&inode) }.copied().unwrap_or(0)
+}
+
+/// Whether the name of `dentry` is listed for `directory`.
+#[inline(always)]
+fn has_protected_name(directory: InodeAddress, dentry: *const u8) -> bool {
+    let mut key = FileName {
+        directory,
+        name: [0; FILE_NAME_LEN],
+    };
+    kernel::read_name(dentry, &mut key.name) && PROTECTED_NAMES.get_ptr(&key).is_some()
+}
+
 /// Tells the agent the address of an inode it has open.
 ///
 /// The agent attaches this only while it needs it, and then calls `fcntl` with
@@ -410,12 +647,34 @@ fn caller_is_trusted() -> bool {
     }
 }
 
+/// Reports an execution.
 #[inline(always)]
 fn report(rule: &RuleValue, path: Option<(*mut Scratch, u32)>) {
+    report_event(rule, EVENT_EXEC, |event| {
+        // SAFETY: `event` is a reserved record, see `report_event`.
+        unsafe {
+            (*event).device = 0;
+            (*event).path_len = 0;
+            (*event).path[0] = 0;
+            if let Some((scratch, path_len)) = path {
+                (*event).path_len = path_len;
+                let _ = bpf_probe_read_kernel_str_bytes(
+                    (&raw const (*scratch).path).cast(),
+                    &mut (*event).path,
+                );
+            }
+        }
+    });
+}
+
+/// Sends an event if the rule asks for it. `describe` fills in the fields `device`,
+/// `path_len` and `path`.
+#[inline(always)]
+fn report_event(rule: &RuleValue, kind: u32, describe: impl FnOnce(*mut Event)) {
     if rule.action < ACTION_ALERT {
         return;
     }
-    let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else {
+    let Some(mut entry) = EVENTS.reserve::<Event>(0) else {
         if let Some(dropped) = DROPPED_EVENTS.get_ptr_mut(0) {
             // SAFETY: valid map value. A lost update only skews a statistic.
             unsafe { *dropped += 1 };
@@ -427,9 +686,10 @@ fn report(rule: &RuleValue, path: Option<(*mut Scratch, u32)>) {
     let (ppid, parent_comm) = kernel::parent();
     let event = entry.as_mut_ptr();
     // SAFETY: `event` points to a reserved ring buffer record. Every field is
-    // written before submission, except the bytes after the path's NUL, which
+    // written before submission, except the bytes after the end of the path, which
     // userspace never reads.
     unsafe {
+        (*event).kind = kind;
         (*event).pid = (bpf_get_current_pid_tgid() >> 32) as u32;
         (*event).ppid = ppid;
         (*event).uid = uid_gid as u32;
@@ -438,16 +698,8 @@ fn report(rule: &RuleValue, path: Option<(*mut Scratch, u32)>) {
         (*event).action = rule.action;
         (*event).comm = bpf_get_current_comm().unwrap_or([0; COMM_LEN]);
         (*event).parent_comm = parent_comm;
-        (*event).path_len = 0;
-        (*event).path[0] = 0;
-        if let Some((scratch, path_len)) = path {
-            (*event).path_len = path_len;
-            let _ = bpf_probe_read_kernel_str_bytes(
-                (&raw const (*scratch).path).cast(),
-                &mut (*event).path,
-            );
-        }
     }
+    describe(event);
     entry.submit(0);
 }
 

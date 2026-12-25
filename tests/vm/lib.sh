@@ -32,7 +32,12 @@ start() {
     : >$work/events
     "$torju" "$@" run >$work/events 2>$work/log &
     agent=$!
-    for _ in $(seq 50); do grep -q 'protection active' $work/log && return; sleep 0.1; done
+    # Without KVM, the kernel takes seconds to verify the programs.
+    for _ in $(seq 200); do
+        grep -q 'protection active' $work/log && return
+        kill -0 $agent 2>/dev/null || break
+        sleep 0.1
+    done
     echo "the agent did not start:"; cat $work/log
     exit 1
 }

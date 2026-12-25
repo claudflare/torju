@@ -17,16 +17,23 @@ use rustix::{
     fs::{FileType, Mode, OFlags, Stat, fstat, open, openat},
     io::Errno,
 };
-use torju_common::{ACTION_BLOCK, InodeAddress, RuleValue};
+use torju_common::{
+    ACTION_BLOCK, DIR_HAS_NAMES, DIR_LEADS_TO_PROTECTED, DIR_PROTECTED, FILE_NAME_LEN, FileName,
+    InodeAddress, RuleValue,
+};
 
 use crate::{
     config::Config,
+    files::{FilePolicy, Protected},
     output::Output,
     policy::{self, Policy},
     services::Restrictions,
 };
 
 const IDENTIFY_HOOK: &str = "file_fcntl";
+
+/// What it means for a rule if its file cannot be opened.
+const ONLY_BY_PATH: &str = "can only be matched by path";
 
 /// Device and inode number, as `stat` returns them.
 type FileId = (u64, u64);
@@ -94,6 +101,69 @@ impl<V: Pod + PartialEq> Marks<V> {
     }
 }
 
+/// Files and directories that services must not change.
+struct FileMarks {
+    directories: Marks<u32>,
+    map: maps::HashMap<MapData, FileName, u32>,
+    names: HashSet<FileName>,
+}
+
+impl FileMarks {
+    fn new(ebpf: &mut Ebpf) -> Result<Self> {
+        let map = ebpf
+            .take_map("PROTECTED_NAMES")
+            .context("no PROTECTED_NAMES map")?;
+        Ok(Self {
+            directories: Marks::new(ebpf, "PROTECTED_DIRS")?,
+            map: maps::HashMap::try_from(map)?,
+            names: HashSet::new(),
+        })
+    }
+
+    /// Makes these the only protected files. `directories` must include the
+    /// directories of `entries`.
+    fn set(
+        &mut self,
+        directories: Wanted<u32>,
+        entries: &[(FileId, String)],
+        anywhere: &[String],
+        ebpf: &mut Ebpf,
+        cookie: u64,
+    ) -> Result<()> {
+        self.directories.set(directories, ebpf, cookie)?;
+        let mut wanted: HashSet<FileName> =
+            anywhere.iter().map(|name| file_name(0, name)).collect();
+        for (directory, name) in entries {
+            if let Some(mark) = self.directories.marked.get(directory) {
+                wanted.insert(file_name(mark.inode, name));
+            }
+        }
+        // Remove first, to make room. Try again later if this fails.
+        let map = &mut self.map;
+        self.names
+            .retain(|name| wanted.contains(name) || map.remove(name).is_err());
+        for name in wanted {
+            if !self.names.contains(&name) {
+                self.map
+                    .insert(&name, &1, 0)
+                    .context("cannot add a protected file")?;
+                self.names.insert(name);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// `name` must be shorter than `FILE_NAME_LEN`.
+fn file_name(directory: InodeAddress, name: &str) -> FileName {
+    let mut padded = [0; FILE_NAME_LEN];
+    padded[..name.len()].copy_from_slice(name.as_bytes());
+    FileName {
+        directory,
+        name: padded,
+    }
+}
+
 /// Finds the kernel address of inodes, with the help of the `file_fcntl`
 /// program. It is only attached for the lifetime of this value.
 pub struct Identifier<'a> {
@@ -149,12 +219,13 @@ fn program(ebpf: &mut Ebpf) -> Result<&mut Lsm> {
         .try_into()?)
 }
 
-/// Marks on the directories and programs named by a rule, and on trusted
-/// callers.
+/// Marks on the directories and programs named by a rule, on trusted callers, and
+/// on the files that services must not change.
 pub struct AllMarks {
     named: Marks<RuleValue>,
     service_programs: Marks<RuleValue>,
     callers: Marks<u32>,
+    files: FileMarks,
     /// Essential programs and the directories that contain them, which are never
     /// blocked.
     essential: HashSet<FileId>,
@@ -176,6 +247,7 @@ impl AllMarks {
             named: Marks::new(ebpf, "MARKED")?,
             service_programs: Marks::new(ebpf, "SERVICE_MARKED")?,
             callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
+            files: FileMarks::new(ebpf)?,
             essential,
             reported: HashSet::new(),
             cookie,
@@ -214,7 +286,49 @@ impl AllMarks {
                 None => {}
             }
         }
-        self.callers.set(callers, ebpf, self.cookie)
+        self.callers.set(callers, ebpf, self.cookie)?;
+
+        if let Some((_, files)) = policy.service_files() {
+            self.refresh_files(ebpf, files, output)?;
+        }
+        Ok(())
+    }
+
+    fn refresh_files(
+        &mut self,
+        ebpf: &mut Ebpf,
+        files: &FilePolicy,
+        output: &mut Output,
+    ) -> Result<()> {
+        let Protected {
+            entries,
+            directories,
+            leading,
+            problems,
+        } = files.locate();
+        for (path, problem) in problems {
+            self.report(output, &path, &format!("is not protected: {problem}"));
+        }
+        let mut wanted: Wanted<u32> = HashMap::new();
+        for (paths, flag) in [
+            (directories, DIR_PROTECTED),
+            (leading, DIR_LEADS_TO_PROTECTED),
+        ] {
+            for path in paths {
+                if let Some((id, file)) = self.open(&path, "cannot be protected", output) {
+                    wanted.entry(id).or_insert((file, 0)).1 |= flag;
+                }
+            }
+        }
+        let mut names = Vec::new();
+        for (directory, name) in entries {
+            if let Some((id, file)) = self.open(&directory, "cannot be protected", output) {
+                wanted.entry(id).or_insert((file, 0)).1 |= DIR_HAS_NAMES;
+                names.push((id, name));
+            }
+        }
+        self.files
+            .set(wanted, &names, files.names(), ebpf, self.cookie)
     }
 
     /// Opens the files that have a rule. The same file can have several paths, to
@@ -226,7 +340,7 @@ impl AllMarks {
     ) -> Wanted<RuleValue> {
         let mut wanted: Wanted<RuleValue> = HashMap::new();
         for (path, value) in paths {
-            let Some((id, file)) = self.open(&path, output) else {
+            let Some((id, file)) = self.open(&path, ONLY_BY_PATH, output) else {
                 continue;
             };
             if value.action == ACTION_BLOCK && self.essential.contains(&id) {
@@ -255,20 +369,21 @@ impl AllMarks {
     ) -> Wanted<RuleValue> {
         let mut wanted = HashMap::new();
         for (path, value) in paths {
-            if let Some((id, file)) = self.open(&path, output) {
+            if let Some((id, file)) = self.open(&path, ONLY_BY_PATH, output) {
                 wanted.entry(id).or_insert((file, value));
             }
         }
         wanted
     }
 
-    fn open(&mut self, path: &str, output: &mut Output) -> Option<(FileId, OwnedFd)> {
+    /// Opens a file, or reports that it `failed`.
+    fn open(&mut self, path: &str, failed: &str, output: &mut Output) -> Option<(FileId, OwnedFd)> {
         match open_marked(path) {
             Ok(opened) => Some(opened),
             // It was replaced just now. The next refresh will find it.
             Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
             Err(error) => {
-                let text = format!("can only be matched by path: {error}");
+                let text = format!("{failed}: {error}");
                 self.report(output, path, &text);
                 None
             }

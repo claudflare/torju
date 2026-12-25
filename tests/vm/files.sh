@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# Checks which files a service can change.
+source "$(dirname "$0")/lib.sh"
+
+# Nothing here reaches the host.
+mount -t tmpfs tmpfs /mnt
+for dir in etc var usr; do
+    mkdir -p /mnt/$dir/{upper,work}
+    mount -t overlay -o "lowerdir=/$dir,upperdir=/mnt/$dir/upper,workdir=/mnt/$dir/work" overlay /$dir || exit 1
+done
+for dir in /srv /usr/local/sbin /usr/local/bin; do
+    mkdir -p $dir
+    mount -t tmpfs -o mode=755 tmpfs $dir
+done
+
+# The service and the application are copies of bash, which run the commands they are
+# given. The service is root here: an attacker may already have found a way to that.
+# This directory cannot be read in the VM, and is now a filesystem of its own.
+mkdir -p /etc/sudoers.d
+mount -t tmpfs tmpfs /etc/sudoers.d
+# Other users cannot read the directory of this script.
+cp $here/payload.py /srv/
+
+nginx=/usr/local/sbin/nginx
+node=/usr/local/bin/node
+cp /bin/bash $nginx
+cp /bin/bash $node
+as_service() { $nginx -c "$1; exit \$?"; }
+as_www_data() { setpriv --reuid=www-data --regid=www-data --clear-groups $nginx -c "$1; exit \$?"; }
+as_app() { $node -c "$1; exit \$?"; }
+
+home=/srv/www
+keys=$home/.ssh/authorized_keys
+reset() {
+    # Undo what the attacks on directories did.
+    [ -e /var/old ] && rm -rf /var/spool && mv /var/old /var/spool
+    rm -rf ${home:?} /srv/user /srv/old /etc/cron.old /etc/ld.so.preload /var/new
+    mkdir -p $home /srv/user/.ssh /etc/cron.d /etc/systemd/system /var/spool/cron/crontabs
+    echo "ssh-ed25519 admin" >/srv/user/.ssh/authorized_keys
+    chown -R www-data $home /srv/user
+    rm -f /etc/cron.d/evil /etc/systemd/system/evil.service /etc/systemd/system/evil.wants
+    rm -rf /etc/systemd/evil /usr/lib/systemd/system/evil.service
+    rm -f /var/spool/cron/crontabs/www-data /etc/sudoers.d/evil
+    cp $work/passwd /etc/passwd
+}
+cp /etc/passwd $work/passwd
+
+# Attacks of an unprivileged service, on the login of a user.
+user_attacks=(
+    "new key file|mkdir -p $home/.ssh && echo key >$keys"
+    "existing key file|echo key >>/srv/user/.ssh/authorized_keys"
+    "key file, opened for reading and writing|echo key 1<>/srv/user/.ssh/authorized_keys"
+    "key file moved into place|mkdir -p $home/.ssh && echo key >$home/x && mv $home/x $keys"
+    "directory with a key file moved into place|mkdir $home/x && echo key >$home/x/authorized_keys && mv $home/x $home/.ssh"
+    "link as key file|mkdir -p $home/.ssh && echo key >$home/x && ln -s $home/x $keys"
+    "hard link as key file|mkdir -p $home/.ssh && echo key >$home/x && ln $home/x $keys"
+    "other name for a key file|ln /srv/user/.ssh/authorized_keys $home/x && echo key >>$home/x"
+    "key file moved away|mv /srv/user/.ssh/authorized_keys $home/x"
+    "file without a name as key file|mkdir -p $home/.ssh && python3 /srv/payload.py unnamed $home $keys"
+    "key file swapped with another file|echo key >$home/x && python3 /srv/payload.py exchange $home/x /srv/user/.ssh/authorized_keys"
+    "named pipe as key file|mkdir -p $home/.ssh && mkfifo $keys"
+    "key file under another path|unshare -rm sh -c 'mount --bind /srv/user/.ssh /srv/www && echo key >>/srv/www/authorized_keys'"
+    "key file from a detached process|(setsid sh -c 'sleep 0.2; echo key >>/srv/user/.ssh/authorized_keys; echo \$? >$home/status' &); sleep 1; grep -q '^0' $home/status"
+)
+# Attacks of a service that has become root.
+root_attacks=(
+    "cron job|echo job >/etc/cron.d/evil"
+    "cron job moved into place|echo job >/srv/x && mv /srv/x /etc/cron.d/evil"
+    "cron job as a link|ln -s /srv/x /etc/cron.d/evil"
+    "cron job of a user|echo job >/var/spool/cron/crontabs/www-data"
+    "cron job under another path|unshare -m sh -c 'mount --bind /etc/cron.d /srv/user && echo job >/srv/user/evil'"
+    "directory of cron replaced|mv /etc/cron.d /etc/cron.old && mkdir /etc/cron.d"
+    "directory above cron replaced|cp -a /var/spool /var/new && mv /var/spool /var/old && mv /var/new /var/spool"
+    "new directory|mkdir /etc/systemd/evil"
+    "systemd unit|echo unit >/etc/systemd/system/evil.service"
+    "systemd unit, enabled|ln -s /srv/x /etc/systemd/system/evil.wants"
+    "systemd unit behind a link|echo unit >/lib/systemd/system/evil.service"
+    "account|echo evil::0:0::/:/bin/sh >>/etc/passwd"
+    "account, file replaced|cp /etc/passwd /etc/passwd+ && echo evil::0:0::/:/bin/sh >>/etc/passwd+ && mv /etc/passwd+ /etc/passwd"
+    "file that does not exist yet|echo /srv/evil.so >/etc/ld.so.preload"
+    "sudo rule|echo 'www-data ALL=NOPASSWD: ALL' >/etc/sudoers.d/evil"
+)
+# Runs `$1 NAME RUNNER COMMAND` for each attack.
+each() {
+    local check=$1 attack
+    for attack in "${user_attacks[@]}"; do reset; "$check" "${attack%%|*}" as_www_data "${attack#*|}"; done
+    for attack in "${root_attacks[@]}"; do reset; "$check" "${attack%%|*}" as_service "${attack#*|}"; done
+    reset
+}
+nothing_left() {
+    ! [ -e /etc/cron.d/evil ] && ! [ -e $keys ] && ! [ -e /etc/ld.so.preload ] &&
+        cmp /etc/passwd $work/passwd && [ "$(cat /srv/user/.ssh/authorized_keys)" = "ssh-ed25519 admin" ]
+}
+harmless() {
+    reset
+    touch /etc/cron.d/old
+    allowed "reading" as_service "cat /etc/passwd /srv/user/.ssh/authorized_keys && ls /etc/cron.d"
+    allowed "own files" as_www_data "mkdir $home/a && echo x >$home/a/b && mv $home/a/b $home/c && ln $home/c $home/d && ln -s c $home/e"
+    allowed "other files for SSH" as_www_data "mkdir $home/.ssh && echo host >$home/.ssh/known_hosts"
+    allowed "deleting" as_service "rm /etc/cron.d/old"
+    allowed "similar names" as_service "echo x >/etc/passwd.bak && rm /etc/passwd.bak && echo x >$home/authorized_keys.txt"
+    allowed "deep directories" as_www_data "cd $home && for i in \$(seq 150); do mkdir deep && cd deep || exit 1; done; echo x >x"
+}
+
+echo "== control: every attack works without the agent"
+each allowed
+harmless
+
+echo "== default policy"
+start
+grep 'cannot be protected' $work/log && fail "every entry can be protected"
+each denied
+known_gap "startup file of a shell" as_www_data "echo evil >>/srv/user/.bashrc"
+mount -t tmpfs tmpfs /etc/systemd/system
+known_gap "filesystem mounted below a protected directory" as_service "echo unit >/etc/systemd/system/evil.service"
+umount /etc/systemd/system
+for attack in "echo job >/etc/cron.d/evil" "echo x >/etc/ld.so.preload" "echo x >>/etc/passwd"; do as_service "$attack" 2>/dev/null; done
+as_www_data "mkdir -p $home/.ssh && echo key >$keys" 2>/dev/null
+allowed "a blocked attack leaves nothing behind" nothing_left
+harmless
+reset
+as_www_data "mkdir $home/.ssh; echo key >$keys" 2>/dev/null
+logged "event with the path" '"event":"write","action":"block","rule":"service-files","path":"/srv/www/.ssh/authorized_keys","path_truncated":false,.*"comm":"nginx".*"uid":33'
+as_service "echo job >/etc/cron.d/evil" 2>/dev/null
+logged "event for a cron job" '"event":"write","action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
+deep=$home; for i in $(seq 30); do deep=$deep/$(printf 'd%.0s' $(seq 100)); done
+mkdir -p "$deep"
+denied "key file in a very long path" as_service "cd $home && for i in \$(seq 30); do cd dd*; done; echo key >authorized_keys"
+logged "event for it" '"event":"write",.*dd/authorized_keys","path_truncated":true'
+reset
+
+echo "== administrators"
+admin_changes() {
+    echo job >/etc/cron.d/evil && echo key >>/srv/user/.ssh/authorized_keys &&
+        cp /etc/passwd /etc/passwd+ && mv /etc/passwd+ /etc/passwd &&
+        mkdir -p $home/.ssh && echo key >$keys && ln -s /srv/x /etc/systemd/system/evil.wants
+}
+allowed "administrators can change everything" admin_changes
+denied "account, right after an administrator replaced the file" as_service "echo evil >>/etc/passwd"
+rm -r /etc/cron.d && mkdir /etc/cron.d
+sleep 2.5
+denied "cron job, directory created again" as_service "echo job >/etc/cron.d/evil"
+mount -t tmpfs tmpfs /var/spool/cron
+sleep 2.5
+denied "cron job, filesystem mounted on the directory" as_service "echo job >/var/spool/cron/evil"
+stop
+umount /var/spool/cron
+
+echo "== services that are already running"
+reset
+$nginx -c "until [ -e $work/go ]; do sleep 0.1; done; echo job >/etc/cron.d/evil" 2>/dev/null &
+waiting=$!
+start
+touch $work/go; wait $waiting
+logged "event for a cron job" '"action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
+denied "cron job" [ -e /etc/cron.d/evil ]
+stop
+
+echo "== applications, default policy"
+reset
+start
+allowed "cron job" as_app "echo job >/etc/cron.d/evil"
+logged "event for it" '"event":"write","action":"alert","rule":"service-files","path":"/etc/cron.d/evil".*"comm":"node"'
+allowed "key file" as_app "mkdir $home/.ssh && echo key >$keys"
+sleep 0.5
+# Older kernels open a file on overlayfs, as /etc is here, twice.
+allowed "one event for a new file" [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = 1 ]
+denied "cron job of a web server that an application started" as_app "$nginx -c 'echo job >/etc/cron.d/evil; exit \$?'"
+stop
+
+echo "== own list, applications restricted"
+own_list() {
+    reset
+    mkdir -p /srv/user/app $home/site/app
+    ln -s target $home/link
+    ln -s /srv/user $home/foreign
+    chown -hR www-data $home /srv/user/app
+    # Torju does not follow the links of other users than root.
+    chown -h root $home/link
+}
+# What a service could do to a file in a directory that belongs to it.
+own_attacks=(
+    "file in a directory|echo x >/srv/user/app/x"
+    "name|echo x >$home/secret.conf"
+    "target of a link|echo x >$home/target"
+    "link itself|ln -s other $home/new && mv $home/new $home/link"
+    "file|echo x >$home/site/config"
+    "directory above it replaced|mkdir $home/new && echo x >$home/new/config && mv $home/site $home/old && mv $home/new $home/site"
+    "directory above it swapped|mkdir $home/new && echo x >$home/new/config && python3 /srv/payload.py exchange $home/new $home/site"
+    "directory above it moved for a while|mv $home/site $home/old && sleep 2.5 && echo x >$home/old/config && mv $home/old $home/site"
+    "directory above it created again|rm -rf $home/site; mkdir $home/site && echo x >$home/site/config"
+)
+each_own() { for attack in "${own_attacks[@]}"; do own_list; [ -z "$agent" ] || sleep 2.5; "$1" "${attack%%|*}" as_www_data "${attack#*|}"; done; }
+agent=
+each_own allowed
+own_list
+cat >$work/config.toml <<EOF
+[builtin]
+service-tools = "off"
+service-shells = "off"
+service-apps = "block"
+[services]
+files = [
+    "secret.conf", "/srv/user/app/", "$home/link", "$home/site/config",
+    "$home/foreign/x", "/srv/none/missing/x",
+]
+EOF
+start --config $work/config.toml
+allowed "link of another user is reported" grep -q 'foreign/x is not protected: .*does not belong to root' $work/log
+denied "it passes the check" $torju --config $work/config.toml check
+each_own denied
+denied "file in a directory, application" as_app "echo x >/srv/user/app/x"
+allowed "default entries, which are replaced" as_service "echo job >/etc/cron.d/evil"
+allowed "tool" as_service "curl --version"
+allowed "directory that would contain an entry" as_service "mkdir /srv/none && rmdir /srv/none"
+stop
+
+echo "== off"
+reset
+printf '[builtin]\nservice-files = "off"\n' >$work/config.toml
+start --config $work/config.toml
+allowed "cron job" as_service "echo job >/etc/cron.d/evil"
+denied "tool" as_service "curl --version"
+stop
+
+finish

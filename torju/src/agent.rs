@@ -22,13 +22,14 @@ use rustix::{
     process::{Resource, Rlimit, getrlimit, setrlimit},
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
-use torju_common::RuleValue;
+use torju_common::{ACTION_NONE, RuleValue};
 
 use crate::{
     btf,
     config::Config,
     event,
     marks::AllMarks,
+    mounts::Mounts,
     output::Output,
     policy::{Policy, kernel_action},
     processes::{self, Found},
@@ -44,6 +45,18 @@ const HOOKS: &[&str] = &[
     "task_alloc",
     "bprm_committed_creds",
     "bprm_check_security",
+];
+
+/// Programs that are only attached if services must not change some files.
+const FILE_HOOKS: &[&str] = &[
+    "file_open",
+    "inode_create",
+    "inode_mkdir",
+    "inode_mknod",
+    "inode_rmdir",
+    "inode_symlink",
+    "inode_link",
+    "inode_rename",
 ];
 
 const ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
@@ -86,7 +99,20 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     }
 
     let cookie = random().context("cannot get random data")?;
-    let mut ebpf = load(policy, cookie)?;
+    let mut ebpf = load_maps(policy, cookie)?;
+    load_programs(&mut ebpf, |name| !FILE_HOOKS.contains(&name))?;
+    let mut file_hooks: &[&str] = &[];
+    if policy.service_files().is_some() {
+        // The other protections do not need these.
+        match load_programs(&mut ebpf, |name| FILE_HOOKS.contains(&name)) {
+            Ok(()) => file_hooks = FILE_HOOKS,
+            Err(error) => {
+                output.log(format_args!(
+                    "problem: service-files does not work on this kernel: {error:#}"
+                ));
+            }
+        }
+    }
     let mut rules = Trie::new(&mut ebpf, "RULES")?;
     rules.set(policy.kernel_rules().collect())?;
     let mut lists = Lists {
@@ -105,7 +131,7 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     )?;
 
     // Attach last, once every map is filled in. HOOKS is in the order needed.
-    for hook in HOOKS {
+    for hook in HOOKS.iter().chain(file_hooks) {
         let program = ebpf
             .program_mut(hook)
             .with_context(|| format!("no {hook} program"))?;
@@ -134,11 +160,12 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
         output.log(format_args!("cannot notify systemd: {error}"));
     }
 
+    let mut mounts = Mounts::default();
     let mut reported_drops = 0;
     let mut last_refresh = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         wait_for_events(&events, &mut output);
-        forward_events(&mut events, policy, &mut output);
+        forward_events(&mut events, policy, &mut mounts, &mut output);
 
         let in_kernel: u64 = dropped.get(&0, 0).map_or(0, |cpus| cpus.iter().sum());
         let drops = in_kernel + output.dropped();
@@ -255,27 +282,33 @@ fn max_threads() -> u32 {
     limit.unwrap_or(32768_u32).saturating_add(1024)
 }
 
-fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
+fn load_maps(policy: &Policy, cookie: u64) -> Result<Ebpf> {
     let offsets = btf::kernel_offsets()?;
     let unresolvable_path_action = policy.unresolvable_path_action();
     let app_action_limit = kernel_action(policy.app_action_limit());
     let mut loader = EbpfLoader::new();
     loader.override_global("UNRESOLVABLE_PATH_ACTION", &unresolvable_path_action, true);
     loader.override_global("APP_ACTION_LIMIT", &app_action_limit, true);
+    let files_action = policy.service_files();
+    let files_action = files_action.map_or(ACTION_NONE, |(action, _)| kernel_action(*action));
+    loader.override_global("SERVICE_FILES_ACTION", &files_action, true);
     loader.override_global("IDENTIFY_COOKIE", &cookie, true);
     loader.map_max_entries("SERVICE_TASKS", max_threads());
     for (name, offset) in &offsets {
         loader.override_global(name, offset, true);
     }
-    let mut ebpf = loader
+    loader
         .load(aya::include_bytes_aligned!(concat!(
             env!("OUT_DIR"),
             "/torju-ebpf"
         )))
-        .context("cannot create the eBPF maps, is torju root and the BPF LSM active?")?;
+        .context("cannot create the eBPF maps, is torju root and the BPF LSM active?")
+}
 
+/// Hands the programs that `wanted` selects to the kernel, which verifies them.
+fn load_programs(ebpf: &mut Ebpf, wanted: impl Fn(&str) -> bool) -> Result<()> {
     let btf = Btf::from_sys_fs().context("cannot load the kernel's BTF")?;
-    for (name, program) in ebpf.programs_mut() {
+    for (name, program) in ebpf.programs_mut().filter(|(name, _)| wanted(name)) {
         let loaded = match program {
             Program::BtfTracePoint(program) => program.load(name, &btf),
             Program::Lsm(program) => program.load(name, &btf),
@@ -283,7 +316,7 @@ fn load(policy: &Policy, cookie: u64) -> Result<Ebpf> {
         };
         loaded.with_context(|| format!("the kernel rejected the {name} program"))?;
     }
-    Ok(ebpf)
+    Ok(())
 }
 
 /// Tells systemd that the machine is now protected, see `sd_notify(3)`. Until
@@ -310,13 +343,19 @@ fn wait_for_events(events: &RingBuf<MapData>, output: &mut Output) {
     }
 }
 
-fn forward_events(events: &mut RingBuf<MapData>, policy: &Policy, output: &mut Output) {
+fn forward_events(
+    events: &mut RingBuf<MapData>,
+    policy: &Policy,
+    mounts: &mut Mounts,
+    output: &mut Output,
+) {
     for _ in 0..MAX_EVENTS_PER_TURN {
         let Some(item) = events.next() else {
             return;
         };
-        let json = event::decode(&item)
-            .and_then(|event| serde_json::to_string(&event::Record::new(&event, policy)).ok());
+        let json = event::decode(&item).and_then(|event| {
+            serde_json::to_string(&event::Record::new(&event, policy, mounts)).ok()
+        });
         match json {
             Some(json) => output.event(json),
             None => {

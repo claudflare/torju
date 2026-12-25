@@ -11,8 +11,7 @@ pub const PATH_CAPACITY: usize = 4096;
 /// the kernel accepts for an LPM trie, and so the longest possible rule.
 pub const RULE_PATH_LEN: usize = 256;
 
-/// Bytes of the path copied into an event. Longer paths are truncated, and
-/// [`ExecEvent::path_len`] still holds the real length.
+/// Bytes of the path copied into an event. Longer paths are truncated.
 pub const EVENT_PATH_LEN: usize = 1024;
 
 pub const COMM_LEN: usize = 16;
@@ -42,6 +41,9 @@ pub const RULE_UNRESOLVABLE_PATH: u32 = u32::MAX;
 /// threads.
 pub const RULE_TOO_MANY_THREADS: u32 = u32::MAX - 1;
 
+/// Rule id reported when a service changes a protected file.
+pub const RULE_SERVICE_FILES: u32 = u32::MAX - 2;
+
 /// Address of a `struct inode`, which identifies a file regardless of its path.
 ///
 /// Device and inode numbers would not do: on overlayfs and btrfs, those that
@@ -57,6 +59,32 @@ pub type TaskAddress = u64;
 pub const CLASS_APP: u32 = 1;
 /// A web server or PHP.
 pub const CLASS_SERVICE: u32 = 2;
+
+/// Everything in this directory is protected from services. Values in
+/// `PROTECTED_DIRS` combine these flags.
+pub const DIR_PROTECTED: u32 = 1;
+/// `PROTECTED_NAMES` has entries for this directory.
+pub const DIR_HAS_NAMES: u32 = 2;
+/// This directory leads to something protected, so services must not move or
+/// remove it. Otherwise, they could put another one in its place.
+pub const DIR_LEADS_TO_PROTECTED: u32 = 4;
+
+/// Directory levels checked above a file that a service changes. Nothing reads
+/// its configuration from deeper below a protected directory.
+pub const MAX_PROTECTED_DEPTH: usize = 32;
+
+/// Size of a name in `PROTECTED_NAMES`, with at least one NUL at the end.
+pub const FILE_NAME_LEN: usize = 64;
+
+/// A file or directory that services must not change, which may not exist.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileName {
+    /// The directory that contains it, or zero for a file in any directory.
+    pub directory: InodeAddress,
+    /// Padded with NULs.
+    pub name: [u8; FILE_NAME_LEN],
+}
 
 /// What the agent and the `task_getpgid` program tell each other.
 #[repr(C)]
@@ -82,21 +110,36 @@ pub struct RuleValue {
     pub flags: u32,
 }
 
-/// Reported to userspace for each execution matching an alert or block rule.
+/// A program was executed. [`Event::path`] is its path, NUL-terminated.
+pub const EVENT_EXEC: u32 = 0;
+/// A service changed a protected file. [`Event::path`] holds the names of the file
+/// and of the directories above it, up to the root of the filesystem. Each one ends
+/// with a NUL, and so does the list.
+pub const EVENT_WRITE: u32 = 1;
+
+/// [`Event::path_len`] if the names did not fit.
+pub const PATH_LEN_UNKNOWN: u32 = u32::MAX;
+
+/// Reported to userspace for each action matching an alert or block rule.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct ExecEvent {
+pub struct Event {
+    /// One of the `EVENT_*` constants.
+    pub kind: u32,
     pub pid: u32,
     pub ppid: u32,
     pub uid: u32,
     pub gid: u32,
     pub rule_id: u32,
     pub action: u32,
-    /// Length of the full path, without the terminating NUL.
+    /// Length of the full path, without the terminating NUL. It can be more than
+    /// what `path` holds.
     pub path_len: u32,
+    /// Device of the filesystem that contains the file, for `EVENT_WRITE`.
+    pub device: u32,
     pub comm: [u8; COMM_LEN],
     pub parent_comm: [u8; COMM_LEN],
-    /// NUL-terminated, possibly truncated path.
+    /// Possibly truncated.
     pub path: [u8; EVENT_PATH_LEN],
 }
 
@@ -106,6 +149,8 @@ mod pod {
     unsafe impl aya::Pod for super::RuleValue {}
     // SAFETY: as above.
     unsafe impl aya::Pod for super::TaskScan {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for super::FileName {}
 }
 
 #[cfg(test)]
@@ -115,9 +160,7 @@ mod tests {
     #[test]
     fn shared_structs_have_no_padding() {
         assert_eq!(size_of::<RuleValue>(), 3 * 4);
-        assert_eq!(
-            size_of::<ExecEvent>(),
-            7 * 4 + 2 * COMM_LEN + EVENT_PATH_LEN
-        );
+        assert_eq!(size_of::<FileName>(), 8 + FILE_NAME_LEN);
+        assert_eq!(size_of::<Event>(), 9 * 4 + 2 * COMM_LEN + EVENT_PATH_LEN);
     }
 }

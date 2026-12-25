@@ -40,9 +40,10 @@ run_vm() {
 if [[ $kernel == v* ]] && ! compgen -G "$HOME/.cache/virtme-ng/$kernel/*/boot/vmlinuz*" >/dev/null; then
     timeout 600 script -qec "vng --run $kernel -- true" /dev/null </dev/null >/dev/null 2>&1 || true
 fi
-tests=(scenarios services)
+tests=(scenarios services files)
 run_vm scenarios scenarios.sh &
 run_vm services services.sh &
+run_vm files files.sh &
 if [ -z "${SKIP_PHP:-}" ]; then
     tests+=(php-fpm php-apache)
     php=$PWD/target/vm/php

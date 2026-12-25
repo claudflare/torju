@@ -5,17 +5,19 @@
                                            │
  config.toml ─► policy ─► rule table ──────┼─► RULES (LPM trie)
                  ├► open files ────────────┼─► MARKED (hash map)
-                 └► services ──────────────┼─► SERVICE_* (tries and hash maps)
+                 ├► services ──────────────┼─► SERVICE_* (tries and hash maps)
+                 └► protected files ───────┼─► PROTECTED_* (hash maps)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EPERM
+                                           │   file_open, inode_*  ─► allow / EPERM
                                            │        │
  JSON lines ◄── event loop ◄───────────────┼── EVENTS (ring buffer)
 ```
 
 | Crate | Role |
 | --- | --- |
-| `torju-ebpf` | The eBPF programs. They decide whether a program may run. |
+| `torju-ebpf` | The eBPF programs. They decide whether a program may run, or a file may change. |
 | `torju` | The agent. Compiles the policy, loads the program, prints events. |
 | `torju-common` | Data layouts shared by the two. |
 
@@ -102,6 +104,36 @@ every two seconds, because packages and `update-alternatives` change what a name
 leads to. One file can have several roles: on systems based on BusyBox, `wget`
 and `sh` are the same program. Your own rules come first, then shells, then
 tools, so that a rule for a tool never blocks every shell.
+
+### Protect files by directory and name
+
+`service-files` stops services from changing the files that would let an attacker
+come back. `file_open` refuses to open them for writing. Creating, renaming and
+linking have their own hooks, because a file can also be prepared elsewhere and
+moved into place.
+
+Such a file cannot be recognised by its inode, as programs are. `passwd` replaces
+`/etc/passwd` with a new file each time, and `/etc/ld.so.preload` does not exist until
+an attacker creates it. So `PROTECTED_NAMES` holds the inode of the directory and the
+name in it. The program walks up from the file, and compares each directory that it
+passes. This also covers everything below a protected directory, and an attempt to
+replace the directory itself. The directories above it are marked too: a service
+cannot move or remove them, or it could put a copy with other content in their
+place. The walk does not depend on paths, so a bind mount or
+another root directory does not hide a file.
+
+`authorized_keys` is protected by its name alone, in any directory. Home directories
+can be anywhere, and that of `www-data` is often one that the site can write to.
+Protecting `.ssh` instead would break sites that use SSH as a client, for example to
+deploy with git, and would not stop an attacker from renaming a directory to `.ssh`.
+
+`file_open` runs for every file that any program opens. It first checks whether the
+file is opened for writing, then whether a service does it, and only then looks at
+the names. With `service-files = "off"`, these programs are not loaded at all. If a
+kernel refuses them, the agent reports this and the other protections still work.
+
+Most of these hooks do not receive a path. The program sends the names it finds up
+to the root of the filesystem, and the agent looks up where that is mounted.
 
 ### One path buffer per thread
 

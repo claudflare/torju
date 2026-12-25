@@ -4,7 +4,9 @@ mod agent;
 mod btf;
 mod config;
 mod event;
+mod files;
 mod marks;
+mod mounts;
 mod output;
 mod policy;
 mod processes;
@@ -19,7 +21,7 @@ use torju_common::CLASS_SERVICE;
 
 use crate::{
     config::Config,
-    policy::{Finding, Policy},
+    policy::{Finding, Policy, SERVICE_FILES_RULE},
 };
 
 #[derive(Parser)]
@@ -75,10 +77,10 @@ fn check(policy: &Policy) -> Result<()> {
         writeln!(stdout, "{action:<6} {path}  ({name})")?;
     }
     let restrictions = policy.restrictions();
-    if !restrictions.rules.is_empty() {
+    if !restrictions.programs.is_empty() {
         writeln!(
             stdout,
-            "\nServices on this machine, and rules for what they start:"
+            "\nServices on this machine, and rules for what they start or change:"
         )?;
         for (program, &class) in &restrictions.found {
             if class == CLASS_SERVICE {
@@ -98,14 +100,21 @@ fn check(policy: &Policy) -> Result<()> {
                 writeln!(stdout, "{action:<7} {path}  ({name})")?;
             }
         }
+        if let Some((action, files)) = policy.service_files() {
+            let action = format!("{action:?}").to_lowercase();
+            for path in files.describe() {
+                writeln!(stdout, "{action:<7} {path}  ({SERVICE_FILES_RULE})")?;
+            }
+        }
     }
-    for finding in policy.findings() {
+    // The agent looks this up itself, and again when files change.
+    let files = policy.service_files().map(|(_, files)| files.check());
+    let findings = policy.findings().iter().chain(files.iter().flatten());
+    let mut problems = 0;
+    for finding in findings {
         eprintln!("{finding}");
+        problems += u32::from(matches!(finding, Finding::Problem(_)));
     }
-    let is_problem = |finding: &Finding| matches!(finding, Finding::Problem(_));
-    ensure!(
-        !policy.findings().iter().any(is_problem),
-        "the configuration has problems"
-    );
+    ensure!(problems == 0, "the configuration has problems");
     Ok(())
 }

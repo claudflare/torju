@@ -9,9 +9,24 @@
 use aya_ebpf::{
     Global,
     bindings::path,
-    helpers::{bpf_d_path, bpf_get_current_task, bpf_probe_read_kernel},
+    helpers::{
+        bpf_d_path, bpf_get_current_task, bpf_probe_read_kernel,
+        generated::bpf_probe_read_kernel_str,
+    },
 };
-use torju_common::{COMM_LEN, InodeAddress, MAX_DIRECTORY_DEPTH, PATH_CAPACITY, TaskAddress};
+use torju_common::{
+    COMM_LEN, EVENT_PATH_LEN, FILE_NAME_LEN, InodeAddress, MAX_DIRECTORY_DEPTH, PATH_CAPACITY,
+    TaskAddress,
+};
+
+/// Set in `file.f_mode` if the file was opened for writing.
+const FMODE_WRITE: u32 = 2;
+
+/// Longest name of a file, with a NUL.
+const NAME_CAPACITY: usize = 256;
+
+/// Names written by [`names`] at most.
+const MAX_NAMES: usize = 32;
 
 macro_rules! offsets {
     ($($name:ident),* $(,)?) => {
@@ -28,6 +43,7 @@ offsets!(
     OFF_BPRM_INTERP,
     OFF_FILE_PATH,
     OFF_FILE_INODE,
+    OFF_FILE_MODE,
     OFF_PATH_DENTRY,
     OFF_PATH_MNT,
     OFF_MOUNT_MNT,
@@ -36,6 +52,10 @@ offsets!(
     OFF_MOUNT_NS,
     OFF_DENTRY_INODE,
     OFF_DENTRY_PARENT,
+    OFF_DENTRY_NAME,
+    OFF_DENTRY_SB,
+    OFF_QSTR_NAME,
+    OFF_SB_DEV,
     OFF_TASK_MM,
     OFF_MM_EXE_FILE,
     OFF_TASK_PARENT,
@@ -168,6 +188,109 @@ pub fn is_unmounted(file: *const u8) -> bool {
 #[inline(always)]
 pub fn file_inode(file: *const u8) -> Option<InodeAddress> {
     field(file, &OFF_FILE_INODE)
+}
+
+#[inline(always)]
+pub fn is_open_for_writing(file: *const u8) -> bool {
+    field::<u32>(file, &OFF_FILE_MODE).unwrap_or(0) & FMODE_WRITE != 0
+}
+
+/// The `struct dentry` of an open file: its name and place in the filesystem.
+#[inline(always)]
+pub fn file_dentry(file: *const u8) -> Option<*const u8> {
+    field(
+        file.wrapping_add(OFF_FILE_PATH.load() as usize),
+        &OFF_PATH_DENTRY,
+    )
+}
+
+/// Inode of a dentry, or `None` if there is no file with that name.
+#[inline(always)]
+pub fn dentry_inode(dentry: *const u8) -> Option<InodeAddress> {
+    field(dentry, &OFF_DENTRY_INODE).filter(|&inode| inode != 0)
+}
+
+/// The directory that contains a dentry, or `None` at the root of the filesystem.
+#[inline(always)]
+pub fn dentry_parent(dentry: *const u8) -> Option<*const u8> {
+    field(dentry, &OFF_DENTRY_PARENT).filter(|&parent| parent != dentry)
+}
+
+#[inline(always)]
+fn dentry_name(dentry: *const u8) -> Option<*const u8> {
+    field(
+        dentry.wrapping_add(OFF_DENTRY_NAME.load() as usize),
+        &OFF_QSTR_NAME,
+    )
+}
+
+/// Writes the name of a dentry to `name`, cut to its size and with a final NUL.
+/// The rest of `name` does not change.
+#[inline(always)]
+pub fn read_name(dentry: *const u8, name: &mut [u8; FILE_NAME_LEN]) -> bool {
+    let Some(source) = dentry_name(dentry) else {
+        return false;
+    };
+    // SAFETY: `name` has this size, and the helper fails cleanly on a bad source.
+    unsafe {
+        bpf_probe_read_kernel_str(
+            name.as_mut_ptr().cast(),
+            FILE_NAME_LEN as u32,
+            source.cast(),
+        ) > 0
+    }
+}
+
+/// Device of the filesystem of a dentry.
+#[inline(always)]
+pub fn dentry_device(dentry: *const u8) -> u32 {
+    field(dentry, &OFF_DENTRY_SB)
+        .and_then(|superblock: *const u8| field(superblock, &OFF_SB_DEV))
+        .unwrap_or(0)
+}
+
+/// Writes the names of `dentry` and of the directories above it to `buf`, each
+/// followed by a NUL, and then another NUL. Returns the length without the last
+/// one, or `None` if some are missing.
+///
+/// # Safety
+///
+/// `buf` must be writable.
+#[inline(always)]
+pub unsafe fn names(mut dentry: *const u8, buf: *mut [u8; EVENT_PATH_LEN]) -> Option<u32> {
+    let mut len = 0_usize;
+    let mut complete = false;
+    for _ in 0..MAX_NAMES {
+        let Some(parent) = dentry_parent(dentry) else {
+            complete = true;
+            break;
+        };
+        // One more name and the last NUL must fit.
+        if len >= EVENT_PATH_LEN - NAME_CAPACITY {
+            break;
+        }
+        let Some(name) = dentry_name(dentry) else {
+            break;
+        };
+        // SAFETY: the length was checked above.
+        let written = unsafe {
+            bpf_probe_read_kernel_str(
+                buf.cast::<u8>().add(len).cast(),
+                NAME_CAPACITY as u32,
+                name.cast(),
+            )
+        };
+        if written <= 0 || written > NAME_CAPACITY as i64 {
+            break;
+        }
+        len += written as usize;
+        dentry = parent;
+    }
+    if len < EVENT_PATH_LEN {
+        // SAFETY: just checked.
+        unsafe { *buf.cast::<u8>().add(len) = 0 };
+    }
+    complete.then_some(len as u32)
 }
 
 /// Inode of the file the current process was started from.

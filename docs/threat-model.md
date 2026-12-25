@@ -2,14 +2,18 @@
 
 Torju protects a server against an attacker who has gained code execution in a
 service, or a login as an unprivileged user, and who tries to run their own
-programs.
+programs. It also stops an attacker in a service from changing the files that
+would let them come back.
 
 ## Out of scope
 
 - **An attacker with root privileges.** They can stop the agent. Torju aims to
-  act before that point.
+  act before that point. The restrictions of a service still apply if one of its
+  processes becomes root, but root has other ways, such as mounting a filesystem
+  over `/etc/cron.d` or asking systemd to run a command.
 - **Kernel exploits.** An attacker who controls the kernel controls Torju.
-- **Code that runs inside the exploited process**, without executing a program.
+- **Code that runs inside the exploited process**, without executing a program or
+  changing a protected file.
 
 ## Known gaps
 
@@ -26,10 +30,13 @@ when one is closed.
 | Shared libraries in blocked directories | | `LD_PRELOAD=/tmp/x.so ls` |
 | Files opened by handle, which needs `CAP_DAC_READ_SEARCH` | | `open_by_handle_at` |
 | Shells and interpreters started by a service, unless `service-shells = "block"` | ✓ | A reverse shell with `bash` |
-| Code that a service runs itself | ✓ | A web shell in PHP, PHP's `copy()` to download a file, or writing `~/.ssh/authorized_keys` to log in later |
+| Code that a service runs itself | ✓ | A web shell in PHP, PHP's `copy()` to download a file, or reading passwords from the site's configuration |
+| Files that run later and that the `files` list does not name | ✓ | `~/.bashrc`, `/etc/apt/apt.conf.d/`, or the site's own scripts that a cron job runs |
+| Filesystems mounted below a protected directory | ✓ | A separate filesystem on `/etc/systemd/system`; add its path to `files` |
+| Protected names on filesystems that ignore case, and snapshots of btrfs | | `AUTHORIZED_KEYS` on ext4 with the `casefold` feature; a snapshot created with the name of a protected directory |
 | Tools that the lists of `[services]` do not name, or a copy of one | | `openssl s_client`, `git clone`, `cp /usr/bin/wget ~/x` |
 | `busybox` as a tool, because it counts as a shell | | `wget` in containers based on Alpine |
-| Processes that another service starts on request | | `cron`, `at`, `ssh localhost`, the Docker socket |
+| Processes that another service starts on request | | `systemd-run`, `ssh localhost`, the Docker socket |
 | Processes of the same user that no service started, by attaching to them | | `ptrace` on a cron job of `www-data`; prevented by `sysctl kernel.yama.ptrace_scope=1` |
 | Other writable directories | | `~/x`, `/run/lock/x`; add rules for those that matter to you |
 
@@ -46,6 +53,14 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   Applications in Python, Ruby or Go are not followed.
 - Node.js installed with nvm for a user other than root must be added with its
   path, and so must a Java that comes with an application, as with Elasticsearch.
+- `service-files` covers changes to the content, name and place of files. A service
+  that has the permission can still delete or empty them, or change who may write to
+  them.
+- In a container, `service-files` covers `authorized_keys`, and the directories of
+  the host that the container can see, but not its own `/etc`.
+- What a web server starts is restricted like the web server, whatever it is. This
+  includes applications in Python or Ruby that Apache or nginx start themselves, as
+  Phusion Passenger does.
 - With `service-apps`, everything that runs on Node.js or Java counts as an
   application, including `npm`, build tools and editors. On a development machine,
   this causes many reports.

@@ -21,7 +21,8 @@ for an exploit such as PHP2Shell, and the bot is harmless.
 
 ## What it does today
 
-Without any configuration, Torju blocks and reports the execution of:
+Without any configuration, Torju blocks and reports the programs and changes to
+sensitive files in this table:
 
 | Protection | Applies to |
 | --- | --- |
@@ -30,8 +31,9 @@ Without any configuration, Torju blocks and reports the execution of:
 | `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
 | `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
 | `service-shells` | Shells and interpreters, such as `sh` and `python3`, started by a web server or PHP. **Only reported by default** |
+| `service-files` | Changes by a web server or PHP to files that would let an attacker come back: `authorized_keys`, cron jobs, systemd units, accounts, `sudo` rules and [others](dist/config.toml) |
 
-The last two cover everything the service starts, directly or not, and leave
+The last three cover everything the service starts, directly or not, and leave
 administrators alone. By default, a reverse shell or a downloaded script is
 therefore only reported. Set `service-shells = "block"` to stop them, unless your
 sites use CGI scripts or the PHP functions `mail()`, `exec()`, `system()`,
@@ -40,14 +42,15 @@ sites use CGI scripts or the PHP functions `mail()`, `exec()`, `system()`,
 The [tests](tests/vm/php.sh) run commands like those reported after PHP2Shell
 (CVE-2026-109618 and CVE-2026-109619) from PHP pages, with PHP-FPM and with
 Apache. They do not run the exploit. Torju limits what an attacker can do next,
-but code that runs inside PHP, such as a web shell, can still read and write
-files. Install the updates too.
+but code that runs inside PHP, such as a web shell, can still read files and
+change those of the site. Install the updates too.
 
 Applications that run on **Node.js or Java** are followed in the same way, but
-what they start is only reported by default: many use such tools on purpose, and
+what they start or change is only reported by default, unless a web server
+started them: many use such tools on purpose, and
 so do `npm` and other development tools. Set `service-apps = "block"` to treat
-them like web servers. Code that runs inside the application itself is not
-affected.
+them like web servers. Apart from changes to these files, code that runs inside the
+application itself is not affected.
 
 You can add rules for your own paths, and switch each protection to alert-only
 or off.
@@ -130,7 +133,10 @@ container builds that run scripts from their own `/tmp`, and containers whose
 volumes are stored in the host's `/tmp`. To see what would
 be affected on your server, start with `world-writable-dirs = "alert"`.
 Likewise, start with `service-tools = "alert"` if your sites may run tools such
-as `curl`, and add a rule that allows each one they need. If
+as `curl`, and add a rule that allows each one they need. If your
+sites manage cron jobs or accounts, use `crontab` or `at`, or store files named
+`authorized_keys`, as a backup of a home directory in Nextcloud can, set
+`service-files = "alert"` or shorten the `files` list. If
 something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
 
@@ -196,7 +202,8 @@ changes.
 1. **Program execution**: path rules, memfd *(done)*
 2. **Process ancestry**: restrict what web servers, PHP, Node.js and Java can start *(done)*
 3. **Close the known gaps**: the dynamic loader, libraries, interpreters
-4. **Sensitive files**: SSH keys, `/etc/shadow`, cron and systemd units
+4. **Sensitive files**: changes to SSH keys, accounts, cron and systemd units by
+   services *(done)*, and reading private keys and `/etc/shadow`
 5. **Outbound connections**: reverse shells and command-and-control traffic
 
 ## Related projects

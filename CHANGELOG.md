@@ -6,6 +6,17 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Added
+
+- `service-files` stops web servers and PHP, and everything they start, from changing
+  files that would let an attacker come back: `authorized_keys`, cron jobs, systemd
+  units, accounts, `sudo` rules and others. For Node.js and Java, this is only
+  reported by default. **It is active after an update**, even with an existing
+  configuration. If your sites manage such files, use `crontab` or `at`, or store
+  files named `authorized_keys`, set it to `"alert"`, or change the new list `files`
+  in `[services]`. A rule of yours that is called `service-files` needs another name.
+- Events with `"event":"write"` report these changes. `path` is the file.
+
 ## [0.1.2] - 2026-12-25
 
 If you updated from 0.1.0 to 0.1.1, check that `systemctl is-enabled torju` says
