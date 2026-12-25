@@ -20,7 +20,8 @@ use torju_common::{
     DIR_LEADS_TO_PROTECTED, EVENT_EXEC, EVENT_MOUNT, EVENT_WRITE, Event, FILE_NAME_LEN,
     FLAG_EXEMPT_TRUSTED_CALLERS, FileName, INODE_PROTECTED, InodeAddress, MAX_DIRECTORY_DEPTH,
     NAME_OF_LINK, PATH_CAPACITY, PATH_LEN_UNKNOWN, RULE_PATH_LEN, RULE_SERVICE_FILES,
-    RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue, TaskAddress, TaskScan,
+    RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue, SCAN_ADDED, SCAN_FAILED,
+    SCAN_UNCHANGED, TaskAddress, TaskScan,
 };
 
 use crate::kernel::MountScope;
@@ -683,6 +684,22 @@ pub fn task_alloc(ctx: LsmContext) -> i32 {
     0
 }
 
+/// Lets a new thread or process inherit restrictions that its parent got from the agent
+/// after `task_alloc`. The child has not run yet, but can already be seen in `/proc`.
+///
+/// Only attached while the agent looks for services that are already running.
+#[btf_tracepoint(function = "sched_process_fork")]
+pub fn sched_process_fork(ctx: BtfTracePointContext) -> i32 {
+    let (parent, child): (TaskAddress, TaskAddress) = (ctx.arg(0), ctx.arg(1));
+    // SAFETY: the values are copied.
+    let state = |task| unsafe { SERVICE_TASKS.get(&task) }.copied().unwrap_or(0) & ACTIVE_MASK;
+    let class = state(parent);
+    if class > state(child) {
+        track(child, class);
+    }
+    0
+}
+
 /// Forgets a thread that ends, and so cannot execute or create anything any more.
 ///
 /// `task_free` can be much later: an open io_uring keeps the thread that created
@@ -715,10 +732,15 @@ pub fn task_getpgid(ctx: LsmContext) -> i32 {
         // calls.
         unsafe {
             (*scan).executable = kernel::executable(task as *const u8).unwrap_or(0);
+            (*scan).outcome = SCAN_UNCHANGED;
             let class = (*scan).restrict;
             let state = SERVICE_TASKS.get(&task).copied().unwrap_or(0);
             if class > state & ACTIVE_MASK {
-                (*scan).failed = u32::from(!track(task, class));
+                (*scan).outcome = if track(task, class) {
+                    SCAN_ADDED
+                } else {
+                    SCAN_FAILED
+                };
             }
         }
     }

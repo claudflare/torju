@@ -92,6 +92,12 @@ impl Default for Builtin {
                 "/usr/local/bin/runc",
                 "/usr/local/sbin/runc",
                 "/usr/bin/crun",
+                // Those that come with K3s, RKE2, and the Docker and MicroK8s snaps.
+                "/var/lib/rancher/k3s/data/current/bin/runc",
+                "/var/lib/rancher/k3s/data/previous/bin/runc",
+                "/var/lib/rancher/rke2/bin/runc",
+                "/snap/docker/current/bin/runc",
+                "/snap/microk8s/current/bin/runc",
             ]
             .map(PathBuf::from)
             .to_vec(),

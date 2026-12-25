@@ -42,14 +42,22 @@ service-files = "block"
 service-apps = "alert"
 
 # Programs allowed to run others from memory, or from a filesystem that is not
-# mounted, when started by root. Container runtimes need this. Rootless containers are not covered: if you use them and
-# they fail to start, set memfd and unresolvable-path to "alert".
+# mounted, when started by root. Container runtimes need this. If containers do not
+# start, add the path of their runtime. `sudo find / -name runc -o -name crun` finds
+# it. The list can have 64 entries. Rootless containers are not covered: if you use
+# them and they fail to start, set memfd and unresolvable-path to "alert".
 trusted-runtimes = [
     "/usr/bin/runc",
     "/usr/sbin/runc",
     "/usr/local/bin/runc",
     "/usr/local/sbin/runc",
     "/usr/bin/crun",
+    # Those that come with K3s, RKE2, and the Docker and MicroK8s snaps.
+    "/var/lib/rancher/k3s/data/current/bin/runc",
+    "/var/lib/rancher/k3s/data/previous/bin/runc",
+    "/var/lib/rancher/rke2/bin/runc",
+    "/snap/docker/current/bin/runc",
+    "/snap/microk8s/current/bin/runc",
 ]
 
 # What the service protections apply to. A name is looked up in /bin, /sbin,
@@ -104,7 +112,10 @@ shells = [
 # it. It does not have to exist yet, but the directory that contains it does.
 # Services cannot replace the directories above it either. The rules at the end of
 # this file do not apply: to let services change something, remove it from this
-# list. `torju check` reports entries that have no effect.
+# list. Mounting filesystems is blocked whatever this list contains: only setting
+# service-files to "alert" or "off" allows it. `torju check` reports entries that have
+# no effect. A filesystem that contains one of these paths cannot be unmounted while
+# the service runs, except with `umount --lazy`.
 files = [
     "authorized_keys", "authorized_keys2", "/etc/ssh/",
     "/etc/crontab", "/etc/anacrontab", "/etc/cron.d/", "/etc/cron.hourly/",

@@ -4,7 +4,7 @@ use std::{
     collections::{HashMap, HashSet},
     io,
     os::fd::{AsRawFd, OwnedFd},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -23,14 +23,17 @@ use torju_common::{
 };
 
 use crate::{
-    config::Config,
+    config::{Builtin, Config},
     files::{FilePolicy, Protected},
     output::Output,
-    policy::{self, Policy},
+    policy::{self, Finding, Policy},
     services::Restrictions,
 };
 
 const IDENTIFY_HOOK: &str = "file_fcntl";
+
+/// Capacity of the kernel's `TRUSTED_CALLERS` map.
+const MAX_CALLERS: usize = 64;
 
 /// What it means for a rule if its file cannot be opened.
 const ONLY_BY_PATH: &str = "can only be matched by path";
@@ -281,34 +284,28 @@ impl AllMarks {
         output: &mut Output,
     ) -> Result<()> {
         let named = self.open_strictest(policy.marked_paths(), output);
-        self.named.set(named, ebpf, self.cookie)?;
-        let service_programs = self.open_first(restrictions.marks, output);
-        self.service_programs
-            .set(service_programs, ebpf, self.cookie)?;
+        let named = self.named.set(named, ebpf, self.cookie);
 
-        let mut callers = HashMap::new();
-        for path in &config.builtin.trusted_runtimes {
-            match open_caller(path) {
-                Some((id, file, true)) => {
-                    callers.insert(id, (Some(file), 1));
-                }
-                Some((_, _, false)) => {
-                    let path = path.to_string_lossy();
-                    self.report(
-                        output,
-                        &path,
-                        "is not trusted, others than root can modify it",
-                    );
-                }
-                None => {}
+        let service_programs = self.open_first(restrictions.marks, output);
+        let service_programs = self
+            .service_programs
+            .set(service_programs, ebpf, self.cookie);
+
+        let (callers, findings) = open_callers(&config.builtin.trusted_runtimes);
+        for finding in findings {
+            let text = finding.to_string();
+            if !self.reported.contains(&text) && output.log(format_args!("{text}")) {
+                self.reported.insert(text);
             }
         }
-        self.callers.set(callers, ebpf, self.cookie)?;
+        let callers = self.callers.set(callers, ebpf, self.cookie);
 
-        if let Some((_, files)) = policy.service_files() {
-            self.refresh_files(ebpf, files, output)?;
-        }
-        Ok(())
+        let files = match policy.service_files() {
+            Some((_, files)) => self.refresh_files(ebpf, files, output),
+            None => Ok(()),
+        };
+        // One that fails must not stop the others.
+        named.and(service_programs).and(callers).and(files)
     }
 
     fn refresh_files(
@@ -471,6 +468,42 @@ fn open_marked(path: &str) -> rustix::io::Result<(FileId, OwnedFd)> {
         return Err(Errno::LOOP);
     }
     Ok((file_id(&stat), file))
+}
+
+/// What is wrong with the list of trusted runtimes.
+pub fn check_callers(paths: &[PathBuf]) -> Vec<Finding> {
+    open_callers(paths).1
+}
+
+/// Opens the trusted runtimes that are on this machine.
+fn open_callers(paths: &[PathBuf]) -> (Wanted<u32>, Vec<Finding>) {
+    let default = Builtin::default().trusted_runtimes;
+    let mut callers: Wanted<u32> = HashMap::new();
+    let mut findings = Vec::new();
+    // The policy reports the others.
+    for path in paths.iter().filter(|path| path.is_absolute()) {
+        let name = path.display();
+        match open_caller(path) {
+            Some((_, _, false)) => findings.push(Finding::Problem(format!(
+                "trusted-runtimes: {name} is ignored, because others than root can modify it"
+            ))),
+            Some((id, file, true)) => {
+                if callers.len() < MAX_CALLERS || callers.contains_key(&id) {
+                    callers.insert(id, (Some(file), 1));
+                } else {
+                    findings.push(Finding::Problem(format!(
+                        "trusted-runtimes: {name} is ignored, because there are more than \
+                         {MAX_CALLERS}"
+                    )));
+                }
+            }
+            None if !default.contains(path) => findings.push(Finding::Note(format!(
+                "trusted-runtimes: {name} is not on this machine"
+            ))),
+            None => {}
+        }
+    }
+    (callers, findings)
 }
 
 /// Opens a program, and tells whether only root can modify it.

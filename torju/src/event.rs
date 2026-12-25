@@ -3,7 +3,7 @@
 use serde::Serialize;
 use torju_common::{ACTION_BLOCK, EVENT_EXEC, EVENT_MOUNT, Event, PATH_LEN_UNKNOWN};
 
-use crate::{mounts::Mounts, policy::Policy};
+use crate::{mounts::Mounts, output::printable, policy::Policy};
 
 /// One line of output. Field names are a stable interface for log pipelines.
 #[derive(Serialize)]
@@ -36,6 +36,14 @@ pub fn decode(data: &[u8]) -> Option<Event> {
 }
 
 impl<'a> Record<'a> {
+    /// The event as one line of JSON.
+    pub fn to_json(&self) -> Option<String> {
+        // This leaves some control characters as they are, but only within strings.
+        serde_json::to_string(self)
+            .ok()
+            .map(|json| printable(&json))
+    }
+
     pub fn new(event: &Event, policy: &'a Policy, mounts: &mut Mounts) -> Self {
         let (path, path_truncated) = if event.kind != EVENT_EXEC {
             let truncated = event.path_len == PATH_LEN_UNKNOWN;
@@ -127,7 +135,9 @@ mod tests {
 
     fn json(event: &Event) -> String {
         let policy = Policy::compile(&Config::default());
-        serde_json::to_string(&Record::new(event, &policy, &mut Mounts::default())).unwrap()
+        Record::new(event, &policy, &mut Mounts::default())
+            .to_json()
+            .unwrap()
     }
 
     #[test]
@@ -135,6 +145,16 @@ mod tests {
         let json = json(&event(b"/tmp/a\n{\"action\":\"allow\"}\xff", 27));
         assert!(!json.contains('\n'));
         assert!(json.contains(r#""path":"/tmp/a\n{\"action\":\"allow\"}"#));
+    }
+
+    #[test]
+    fn terminals_do_not_act_on_paths() {
+        let path = "/tmp/a\u{9b}31m\u{7f}\u{202e}\u{e9}\u{1b}";
+        let json = json(&event(path.as_bytes(), path.len() as u32));
+        assert!(json.contains(r#""path":"/tmp/a\u009b31m\u007f\u202e"#));
+        assert!(!json.chars().any(char::is_control));
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value["path"], path);
     }
 
     #[test]

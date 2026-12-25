@@ -100,9 +100,15 @@ pub struct TaskScan {
     pub executable: InodeAddress,
     /// Set by the agent: `CLASS_*` to restrict the thread, or zero.
     pub restrict: u32,
-    /// Whether the last request to restrict a thread failed.
-    pub failed: u32,
+    /// Set by the program: what a request to restrict the thread did, `SCAN_*`.
+    pub outcome: u32,
 }
+
+/// Nothing, or the thread was restricted before.
+pub const SCAN_UNCHANGED: u32 = 0;
+pub const SCAN_ADDED: u32 = 1;
+/// There are too many threads.
+pub const SCAN_FAILED: u32 = 2;
 
 /// Value stored for each rule path, and for the directory or program there.
 #[repr(C)]

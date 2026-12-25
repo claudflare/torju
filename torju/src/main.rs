@@ -5,10 +5,12 @@ mod btf;
 mod config;
 mod event;
 mod files;
+mod limiter;
 mod marks;
 mod mounts;
 mod output;
 mod policy;
+mod preemption;
 mod processes;
 mod services;
 mod tries;
@@ -21,6 +23,7 @@ use torju_common::CLASS_SERVICE;
 
 use crate::{
     config::Config,
+    output::printable,
     policy::{Finding, Policy, SERVICE_FILES_RULE},
 };
 
@@ -66,11 +69,11 @@ fn run() -> Result<()> {
     let policy = Policy::compile(&config);
     match cli.command {
         Command::Run => agent::run(&config, &policy),
-        Command::Check => check(&policy),
+        Command::Check => check(&config, &policy),
     }
 }
 
-fn check(policy: &Policy) -> Result<()> {
+fn check(config: &Config, policy: &Policy) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     for (path, action, name) in policy.describe() {
         let action = format!("{action:?}").to_lowercase();
@@ -109,11 +112,15 @@ fn check(policy: &Policy) -> Result<()> {
     }
     // The agent looks this up itself, and again when files change.
     let files = policy.service_files().map(|(_, files)| files.check());
+    let runtimes = marks::check_callers(&config.builtin.trusted_runtimes);
     let findings = policy.findings().iter().chain(files.iter().flatten());
     let mut problems = 0;
-    for finding in findings {
-        eprintln!("{finding}");
+    for finding in findings.chain(&runtimes) {
+        eprintln!("{}", printable(&finding.to_string()));
         problems += u32::from(matches!(finding, Finding::Problem(_)));
+    }
+    if preemption::can_skip_checks() {
+        eprintln!("note: {}", agent::SKIPPED_CHECKS);
     }
     ensure!(problems == 0, "the configuration has problems");
     Ok(())

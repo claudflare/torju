@@ -27,7 +27,7 @@ sensitive files in this table:
 | Protection | Applies to |
 | --- | --- |
 | `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm` |
-| `memfd` | Programs that only exist in memory, except when started by a container runtime running as root |
+| `memfd` | Programs that only exist in memory, except when started by root with one of the container runtimes in [`trusted-runtimes`](dist/config.toml) |
 | `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
 | `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
 | `service-shells` | Shells and interpreters, such as `sh` and `python3`, started by a web server or PHP. **Only reported by default** |
@@ -57,13 +57,15 @@ or off.
 
 Mounting `/tmp` with `noexec` is a good idea too. Torju adds coverage for
 programs in memory, exceptions for specific directories, protection of
-directories that are not separate filesystems, and a record of each attempt.
+directories that are not separate filesystems, and a record of the attempts.
 
 ## Requirements
 
 - Linux with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The end-to-end
   tests have passed on 6.1, 6.12 and 6.18, on x86-64. Blocking was also checked
-  on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14).
+  on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14). A kernel that is
+  older than 6.1.54 and fully preemptible, such as `linux-lowlatency`, can
+  [skip checks under load](docs/threat-model.md#limitations). Torju warns about it.
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
   `lsm=` kernel parameter and reboot. Torju prints the exact value to use.
   Debian 13, and RHEL 9 and 10, need no change.
@@ -85,7 +87,13 @@ kernel parameter first, as Ubuntu does by default, the installation prints what 
 A notice at the end that the download was "performed unsandboxed" is harmless: it
 only means that `apt` could not read your home directory as a restricted user.
 
-To update, run the same two commands again. Your configuration is kept.
+To update, run the same two commands again. If you have changed the configuration,
+`apt` can ask what to do with it. The default answer keeps yours. In a script, nobody
+can answer, and the update would stop half-way. Use this command there:
+
+```sh
+sudo apt-get install -y -o Dpkg::Options::=--force-confold ./torju_amd64.deb
+```
 
 To remove it: `sudo apt remove torju`. With `purge` instead of `remove`, this also
 deletes `/etc/torju/config.toml`, even if a Torju installed by hand uses it.
@@ -136,8 +144,9 @@ Likewise, start with `service-tools = "alert"` if your sites may run tools such
 as `curl`, and add a rule that allows each one they need. If your
 sites manage cron jobs or accounts, use `crontab` or `at`, or store files named
 `authorized_keys`, as a backup of a home directory in Nextcloud can, set
-`service-files = "alert"` or shorten the `files` list. If
-something you need is blocked, `sudo systemctl stop torju` lifts every
+`service-files = "alert"` or shorten the `files` list. If they mount filesystems, for
+example with `sshfs` or `rclone mount`, only `service-files = "alert"` or `"off"`
+helps. If something you need is blocked, `sudo systemctl stop torju` lifts every
 restriction immediately.
 
 ### Check the download

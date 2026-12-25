@@ -18,8 +18,14 @@ we can agree on the approach. Please report vulnerabilities
 
 ## Setup
 
-Follow the build steps in the [README](README.md#build-from-source). The
-end-to-end tests also need KVM and
+Follow the build steps in the [README](README.md#build-from-source). Clippy for the
+eBPF programs needs another component:
+
+```sh
+rustup component add clippy --toolchain nightly-2026-12-24
+```
+
+The end-to-end tests also need KVM and
 [virtme-ng](https://github.com/arighi/virtme-ng), plus `runc`, `busybox-static`,
 `python3`, `wget` and `curl`. On Debian 13 or newer:
 

@@ -13,6 +13,9 @@ Restart=always
 RestartSec=1
 # The BPF LSM is off, and only a reboot can change that.
 RestartPreventExitStatus=78
+# The agent has a limit for each rule and user. The one of the journal would let any
+# user hide the events of others.
+LogRateLimitIntervalSec=0
 OOMScoreAdjust=-900
 
 # CAP_DAC_READ_SEARCH lets the agent look up the paths of rules anywhere.

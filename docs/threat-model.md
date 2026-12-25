@@ -59,7 +59,15 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - `service-files` looks at most 128 directories up from a file. What is deeper below a
   listed directory is not protected.
 - `service-files` stops services from mounting filesystems, but not in a container or
-  another mount namespace, where this does not affect the host.
+  another mount namespace, unless what they mount there also appears on the host.
+- Before version 6.2, the kernel allows an operation without a check if the same check is
+  interrupted on the same processor. This only happens if the kernel is fully
+  preemptible: `linux-lowlatency`, real-time kernels, or `preempt=full`. Under heavy
+  load, some blocked programs then run. Version 6.1.54 also has the fix. Torju logs a
+  warning at the start, and cannot prevent this.
+- After 1000 events with the same rule and user within 30 seconds, the others are only
+  counted. An attacker can hide which program they started among many reports of the
+  same rule, but not that something happened.
 - In a container, `service-files` covers `authorized_keys`, and the directories of
   the host that the container can see, but not its own `/etc`.
 - What a web server starts is restricted like the web server, whatever it is. This
@@ -84,7 +92,8 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - Paths are seen from the calling process's root directory. In a container, a
   rule for `/tmp/` therefore covers the container's own `/tmp`.
 - Rootless container runtimes that run themselves from a memfd or an unmounted
-  filesystem are blocked, because they do not run as root.
+  filesystem are blocked, because they do not run as root. So are those in a directory
+  that `trusted-runtimes` does not list. Their containers then do not start.
 - After a file, directory or link named by a rule is replaced, it can take two
   seconds until the rule fully applies again.
 - The agent keeps the files and directories of rules open, so a filesystem that contains
