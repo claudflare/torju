@@ -11,7 +11,7 @@ mod processes;
 mod services;
 mod tries;
 
-use std::{collections::BTreeMap, io::Write as _, path::PathBuf};
+use std::{collections::BTreeMap, io::Write as _, path::PathBuf, process::ExitCode};
 
 use anyhow::{Result, ensure};
 use clap::{Parser, Subcommand};
@@ -43,7 +43,22 @@ enum Command {
     Check,
 }
 
-fn main() -> Result<()> {
+/// `torju.service` does not start the agent again after this status.
+const EXIT_LSM_INACTIVE: u8 = 78;
+
+fn main() -> ExitCode {
+    let Err(error) = run() else {
+        return ExitCode::SUCCESS;
+    };
+    eprintln!("Error: {error:?}");
+    if error.is::<agent::LsmInactive>() {
+        ExitCode::from(EXIT_LSM_INACTIVE)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     let config = Config::load(cli.config.as_deref())?;
     let policy = Policy::compile(&config);

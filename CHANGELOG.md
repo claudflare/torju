@@ -6,6 +6,22 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-25
+
+If you followed the steps of 0.1.0 to enable the BPF LSM, add `integrity` before
+`bpf` in the `lsm=` parameter, then run `sudo update-grub`. Without it, kernels
+that use an IMA policy may not boot.
+
+### Fixed
+
+- The `lsm=` parameter that Torju prints no longer turns off `integrity`.
+- The package enables the service when systemd is not running, for example while
+  building an image, and after an installation that was interrupted.
+- The package says when a version that was installed by hand is still used, and
+  when the service is disabled.
+- After the reboot that enables the BPF LSM, the service starts by itself.
+- While the BPF LSM is off, the service no longer restarts every second.
+
 ## [0.1.0] - 2026-12-25
 
 The first release. It is at an early stage: try it on a test machine first, and
@@ -24,5 +40,6 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/claudflare/torju/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/claudflare/torju/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/claudflare/torju/releases/tag/v0.1.0

@@ -2,5 +2,5 @@
 set -e
 # An upgrade restarts the service at the end instead, to keep the gap short.
 if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
-    systemctl disable --now torju.service || true
+    deb-systemd-invoke stop torju.service || true
 fi

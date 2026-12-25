@@ -1,7 +1,0 @@
-#!/bin/sh
-set -e
-# Tells postinst that this is not an upgrade. Its own arguments look the same when
-# the package was removed before and its configuration was kept.
-if [ "$1" = install ]; then
-    touch /run/torju-new-install
-fi
