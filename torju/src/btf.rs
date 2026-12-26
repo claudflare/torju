@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use torju_common::NO_OFFSET;
 
 const VMLINUX: &str = "/sys/kernel/btf/vmlinux";
 
@@ -36,19 +37,34 @@ const OFFSETS: &[(&str, &str, &str)] = &[
     ("OFF_BPRM_INTERP", "linux_binprm", "interp"),
     ("OFF_FILE_PATH", "file", "f_path"),
     ("OFF_FILE_INODE", "file", "f_inode"),
+    ("OFF_FILE_MODE", "file", "f_mode"),
     ("OFF_PATH_DENTRY", "path", "dentry"),
     ("OFF_PATH_MNT", "path", "mnt"),
     ("OFF_MOUNT_MNT", "mount", "mnt"),
     ("OFF_MOUNT_PARENT", "mount", "mnt_parent"),
     ("OFF_MOUNT_POINT", "mount", "mnt_mountpoint"),
     ("OFF_MOUNT_NS", "mount", "mnt_ns"),
+    ("OFF_MOUNT_SHARE", "mount", "mnt_share"),
     ("OFF_DENTRY_INODE", "dentry", "d_inode"),
     ("OFF_DENTRY_PARENT", "dentry", "d_parent"),
+    ("OFF_DENTRY_NAME", "dentry", "d_name"),
+    ("OFF_DENTRY_SB", "dentry", "d_sb"),
+    ("OFF_QSTR_NAME", "qstr", "name"),
+    ("OFF_SB_DEV", "super_block", "s_dev"),
     ("OFF_TASK_MM", "task_struct", "mm"),
     ("OFF_MM_EXE_FILE", "mm_struct", "exe_file"),
     ("OFF_TASK_PARENT", "task_struct", "real_parent"),
+    ("OFF_TASK_NSPROXY", "task_struct", "nsproxy"),
+    ("OFF_NSPROXY_MNT_NS", "nsproxy", "mnt_ns"),
     ("OFF_TASK_TGID", "task_struct", "tgid"),
     ("OFF_TASK_COMM", "task_struct", "comm"),
+];
+
+/// Like `OFFSETS`, for fields that the eBPF program can do without. Their offset is
+/// [`NO_OFFSET`] if they do not exist.
+const OPTIONAL_OFFSETS: &[(&str, &str, &str)] = &[
+    ("OFF_INODE_DENTRY", "inode", "i_dentry"),
+    ("OFF_DENTRY_ALIAS", "dentry", "d_u"),
 ];
 
 /// Resolves every offset the eBPF program needs, by global variable name.
@@ -57,10 +73,14 @@ pub fn kernel_offsets() -> Result<Vec<(&'static str, u64)>> {
         format!("cannot read {VMLINUX}; the kernel must be built with CONFIG_DEBUG_INFO_BTF=y")
     })?;
     let btf = Btf::parse(&data).context("cannot parse the kernel's BTF")?;
-    OFFSETS
+    let required = OFFSETS
         .iter()
-        .map(|&(global, structure, member)| Ok((global, btf.offset_of(structure, member)?)))
-        .collect()
+        .map(|&(global, structure, member)| Ok((global, btf.offset_of(structure, member)?)));
+    let optional = OPTIONAL_OFFSETS.iter().map(|&(global, structure, member)| {
+        let offset = btf.offset_of(structure, member).unwrap_or(NO_OFFSET);
+        Ok((global, offset))
+    });
+    required.chain(optional).collect()
 }
 
 struct Btf<'a> {

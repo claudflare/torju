@@ -11,11 +11,12 @@ use std::{
 use anyhow::{Context as _, Result, bail, ensure};
 use torju_common::{
     ACTION_ALERT, ACTION_ALLOW, ACTION_BLOCK, FLAG_EXEMPT_TRUSTED_CALLERS, RULE_PATH_LEN,
-    RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue,
+    RULE_SERVICE_FILES, RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue,
 };
 
 use crate::{
     config::{Action, Config, Mode},
+    files::FilePolicy,
     services::{Restrictions, ServicePolicy},
 };
 
@@ -33,6 +34,7 @@ const UNRESOLVABLE_PATH_RULE: &str = "unresolvable-path";
 const TOO_MANY_THREADS_RULE: &str = "too-many-service-threads";
 const SERVICE_TOOLS_RULE: &str = "service-tools";
 const SERVICE_SHELLS_RULE: &str = "service-shells";
+pub const SERVICE_FILES_RULE: &str = "service-files";
 
 const RESERVED_NAMES: &[&str] = &[
     WORLD_WRITABLE_DIRS_RULE,
@@ -41,12 +43,13 @@ const RESERVED_NAMES: &[&str] = &[
     TOO_MANY_THREADS_RULE,
     SERVICE_TOOLS_RULE,
     SERVICE_SHELLS_RULE,
+    SERVICE_FILES_RULE,
 ];
 
 const ROOT_UID: u32 = 0;
 
 /// Same limit as the kernel.
-const MAX_SYMLINKS: u32 = 40;
+const MAX_SYMLINKS: usize = 40;
 
 /// Programs without which the machine could not be used or repaired. Rules
 /// never block them.
@@ -99,7 +102,10 @@ pub struct Policy {
     patterns: BTreeMap<Vec<u8>, usize>,
     unresolvable_path: Action,
     services: ServicePolicy,
-    /// The strictest action for what applications start.
+    /// What services must not change, and what happens if they try. `None` if this
+    /// is off.
+    service_files: Option<(Action, FilePolicy)>,
+    /// The strictest action for what applications start or change.
     app_action_limit: Action,
     findings: Vec<Finding>,
 }
@@ -137,6 +143,7 @@ impl Policy {
                 .action()
                 .unwrap_or(Action::Allow),
             services: ServicePolicy::default(),
+            service_files: None,
             app_action_limit: config
                 .builtin
                 .service_apps
@@ -190,7 +197,12 @@ impl Policy {
         };
         let shells = value(SERVICE_SHELLS_RULE, config.builtin.service_shells);
         let tools = value(SERVICE_TOOLS_RULE, config.builtin.service_tools);
-        if shells.is_none() && tools.is_none() {
+        self.service_files = config.builtin.service_files.action().map(|action| {
+            let list = &config.services.files;
+            let files = FilePolicy::new(list, host.trusted_uid, &mut self.findings);
+            (action, files)
+        });
+        if shells.is_none() && tools.is_none() && self.service_files.is_none() {
             return;
         }
         let essential = host
@@ -409,6 +421,10 @@ impl Policy {
         self.app_action_limit
     }
 
+    pub fn service_files(&self) -> Option<&(Action, FilePolicy)> {
+        self.service_files.as_ref()
+    }
+
     pub fn findings(&self) -> &[Finding] {
         &self.findings
     }
@@ -420,6 +436,9 @@ impl Policy {
         }
         if id == RULE_TOO_MANY_THREADS {
             return TOO_MANY_THREADS_RULE;
+        }
+        if id == RULE_SERVICE_FILES {
+            return SERVICE_FILES_RULE;
         }
         self.rules
             .get(id as usize)
@@ -513,6 +532,8 @@ pub struct Resolved {
     pub path: String,
     /// Deepest existing directory, if the path does not exist.
     missing_below: Option<PathBuf>,
+    /// The symbolic links on the way.
+    pub links: Vec<PathBuf>,
 }
 
 /// Resolves the symbolic links in `path`, as far as it exists, keeping the
@@ -523,7 +544,7 @@ pub struct Resolved {
 pub fn resolve(path: &str, trusted_uid: u32) -> Result<Resolved> {
     let mut resolved = PathBuf::from("/");
     let mut missing_below = None;
-    let mut links = 0;
+    let mut links = Vec::new();
     let mut pending: VecDeque<OsString> = names(Path::new(path)).collect();
 
     while let Some(name) = pending.pop_front() {
@@ -543,9 +564,9 @@ pub fn resolve(path: &str, trusted_uid: u32) -> Result<Resolved> {
                     "{} is a symbolic link that does not belong to root",
                     next.display()
                 );
-                links += 1;
-                ensure!(links <= MAX_SYMLINKS, "too many symbolic links");
+                ensure!(links.len() < MAX_SYMLINKS, "too many symbolic links");
                 let target = fs::read_link(&next)?;
+                links.push(next);
                 if target.is_absolute() {
                     resolved = PathBuf::from("/");
                 }
@@ -574,6 +595,7 @@ pub fn resolve(path: &str, trusted_uid: u32) -> Result<Resolved> {
     Ok(Resolved {
         path,
         missing_below,
+        links,
     })
 }
 
@@ -782,6 +804,20 @@ mod tests {
             problems(&compile_with(&rule("r", "/usr/", "alert"), &["/bin/sh"])),
             0
         );
+    }
+
+    #[test]
+    fn services_are_only_followed_if_something_applies_to_them() {
+        let off = |names: &[&str]| {
+            let lines = names.iter().map(|name| format!("{name} = \"off\"\n"));
+            compile(&format!("[builtin]\n{}", lines.collect::<String>()))
+        };
+        let policy = off(&["service-tools", "service-shells"]);
+        assert!(policy.service_files().is_some());
+        assert!(!policy.restrictions().programs.is_empty());
+        let policy = off(&["service-tools", "service-shells", "service-files"]);
+        assert!(policy.service_files().is_none());
+        assert!(policy.restrictions().programs.is_empty());
     }
 
     #[test]

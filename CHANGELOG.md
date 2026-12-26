@@ -6,6 +6,52 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+**This version blocks more by default**, see `service-files` below. If you have changed
+the configuration, `apt` can ask what to do with it. The default answer keeps yours, and
+the new protection is active anyway.
+
+### Added
+
+- `service-files` stops web servers and PHP, and everything they start, from changing
+  files that would let an attacker come back: `authorized_keys`, cron jobs, systemd
+  units, accounts, `sudo` rules and others. For Node.js and Java, this is only
+  reported by default. **It is active after an update**, even with an existing
+  configuration. If your sites manage such files, use `crontab` or `at`, or store
+  files named `authorized_keys`, set it to `"alert"`, or change the new list `files`
+  in `[services]`. If they mount filesystems, only `"alert"` or `"off"` helps. A rule
+  of yours that is called `service-files` needs another name.
+- Events with `"event":"write"` report these changes, and `"event":"mount"` an attempt
+  to mount a filesystem. `path` is the file or directory.
+- The container runtimes of K3s, RKE2, and of the Docker and MicroK8s snaps are trusted
+  by default. If you have set `trusted-runtimes`, add the ones that you need.
+- A warning on kernels that can skip checks under load: those older than 6.1.54 that
+  are fully preemptible.
+
+### Changed
+
+- After 1000 events with the same rule and user within 30 seconds, the agent only
+  counts the others and logs their number. Before, the limit of the journal applied to
+  all events together, so that any user could hide those of others.
+- Control characters in names are written as `\u009b`, for example, so that a terminal
+  does not act on them.
+
+### Fixed
+
+- An entry of `[services]` with `/*/` that matches very many directories no longer
+  replaces others, such as nginx. This is also logged now. The user who owns the
+  directory, for example that of nvm, could cause this.
+- An entry with `/*/` and a final `*` no longer ends the agent if a directory has a
+  very long name.
+- Services that start new processes very quickly are followed completely when the agent
+  starts.
+- After a file or directory is replaced, the rules apply to it again after two seconds,
+  and not up to four.
+- `torju check` reports `trusted-runtimes` that are ignored. More than 64 no longer
+  prevent other updates of the lists.
+- A very high `kernel.threads-max` no longer takes a lot of memory or prevents the start.
+
 ## [0.1.2] - 2026-12-25
 
 If you updated from 0.1.0 to 0.1.1, check that `systemctl is-enabled torju` says
@@ -57,7 +103,8 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/claudflare/torju/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/claudflare/torju/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/claudflare/torju/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/claudflare/torju/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/claudflare/torju/releases/tag/v0.1.0

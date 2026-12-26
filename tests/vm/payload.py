@@ -1,7 +1,7 @@
-"""Execution techniques that are awkward to write in shell.
+"""Techniques that are awkward to write in shell.
 
-Each one replaces this process with /usr/bin/true, so the exit status is 0 if
-the execution went through and 1 if it was denied.
+The exit status is 0 if the technique worked and 1 if it was denied. Most of them
+replace this process with /usr/bin/true.
 """
 
 import ctypes
@@ -68,6 +68,35 @@ def unmounted(directory):
     fd = os.open(path + "/x", os.O_RDONLY)
     subprocess.run(["umount", "-l", path], check=True)
     os.execve(fd, ["x"], {})
+
+
+def exchange(first, second):
+    """Swap two files or directories in one step."""
+    at_fdcwd, rename_exchange = -100, 2
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.renameat2(at_fdcwd, first.encode(), at_fdcwd, second.encode(), rename_exchange) < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def mount(directory):
+    """Mount with the older system call, which mount(8) may not use any more."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(b"tmpfs", directory.encode(), b"tmpfs", 0, None) < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def unnamed(directory, target):
+    """Give a name to a file that was created without one."""
+    fd = os.open(directory, os.O_TMPFILE | os.O_WRONLY)
+    os.write(fd, b"key\n")
+    at_fdcwd, at_symlink_follow = -100, 0x400
+    libc = ctypes.CDLL(None, use_errno=True)
+    source = f"/proc/self/fd/{fd}".encode()
+    if libc.linkat(at_fdcwd, source, at_fdcwd, target.encode(), at_symlink_follow) < 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
 
 
 try:

@@ -63,7 +63,9 @@ pub struct Builtin {
     pub service_tools: Mode,
     /// Shells and interpreters, when started by a service.
     pub service_shells: Mode,
-    /// How strictly the two above apply to applications: at most this action.
+    /// Changes by a service to files that let an attacker come back.
+    pub service_files: Mode,
+    /// How strictly the three above apply to applications: at most this action.
     pub service_apps: Mode,
     /// Executables that may run programs from memory or from a filesystem that
     /// is not mounted, when started by root. Container runtimes do this to
@@ -80,6 +82,7 @@ impl Default for Builtin {
             service_tools: Mode::Block,
             // PHP's mail() and many applications need a shell.
             service_shells: Mode::Alert,
+            service_files: Mode::Block,
             // Unlike web servers, many applications start tools on purpose, and
             // administrators and developers use the same runtimes.
             service_apps: Mode::Alert,
@@ -89,6 +92,12 @@ impl Default for Builtin {
                 "/usr/local/bin/runc",
                 "/usr/local/sbin/runc",
                 "/usr/bin/crun",
+                // Those that come with K3s, RKE2, and the Docker and MicroK8s snaps.
+                "/var/lib/rancher/k3s/data/current/bin/runc",
+                "/var/lib/rancher/k3s/data/previous/bin/runc",
+                "/var/lib/rancher/rke2/bin/runc",
+                "/snap/docker/current/bin/runc",
+                "/snap/microk8s/current/bin/runc",
             ]
             .map(PathBuf::from)
             .to_vec(),
@@ -110,6 +119,9 @@ pub struct Services {
     pub apps: Vec<String>,
     pub tools: Vec<String>,
     pub shells: Vec<String>,
+    /// Files and directories that `service_files` protects. Unlike in the other
+    /// lists, a name stands for a file in any directory, and `*` is not supported.
+    pub files: Vec<String>,
 }
 
 impl Default for Services {
@@ -178,6 +190,44 @@ impl Default for Services {
                 "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
                 "python*", "perl*", "ruby*", "lua*", "node", "nodejs", "php", "php5*", "php7*",
                 "php8*",
+            ]),
+            files: list(&[
+                "authorized_keys",
+                "authorized_keys2",
+                "/etc/ssh/",
+                "/etc/crontab",
+                "/etc/anacrontab",
+                "/etc/cron.d/",
+                "/etc/cron.hourly/",
+                "/etc/cron.daily/",
+                "/etc/cron.weekly/",
+                "/etc/cron.monthly/",
+                "/var/spool/cron/",
+                "/var/spool/at/",
+                "/etc/systemd/",
+                "/run/systemd/system/",
+                "/usr/lib/systemd/",
+                "/usr/local/lib/systemd/",
+                "/lib/systemd/",
+                "/etc/init.d/",
+                "/etc/rc.d/",
+                "/etc/rc.local",
+                "/etc/passwd",
+                "/etc/shadow",
+                "/etc/group",
+                "/etc/gshadow",
+                "/etc/sudoers",
+                "/etc/sudoers.d/",
+                "/etc/pam.d/",
+                "/etc/ld.so.preload",
+                "/etc/ld.so.conf",
+                "/etc/ld.so.conf.d/",
+                "/etc/environment",
+                "/etc/profile",
+                "/etc/profile.d/",
+                "/etc/bash.bashrc",
+                "/etc/bashrc",
+                "/etc/torju/",
             ]),
         }
     }

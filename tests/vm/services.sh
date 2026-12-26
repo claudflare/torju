@@ -223,6 +223,45 @@ denied "tool of a web server" $nginx -c 'curl --version; exit $?'
 if grep -q '"comm":"node"' $work/events; then fail "nothing is reported"; else pass "nothing is reported"; fi
 stop
 
+echo "== directories that others create"
+# The user of an application owns the directory that the star stands for.
+nvm=/srv/deploy/.nvm/versions/node
+mkdir -p $nvm
+cat >$work/config.toml <<EOF
+[services]
+apps = ["node", "$nvm/*/bin/node", "$nvm/*/bin/node-*"]
+EOF
+start --config $work/config.toml
+python3 -c "import os
+for i in range(1100): os.makedirs(f'$nvm/v{i}/bin')
+os.makedirs('$nvm/' + 'd' * 250 + '/bin')"
+for _ in $(seq 100); do grep -q 'too many programs' $work/log && break; sleep 0.1; done
+grep -q '"/srv/deploy/.*too many programs' $work/log && pass "the entry is reported" || fail "the entry is reported"
+grep -q 'd/bin/node-\* is too long' $work/log && pass "a long path is reported" || fail "a long path is reported"
+sleep 3
+denied "tool of a web server" $nginx -c 'curl --version; exit $?'
+stop
+start --config $work/config.toml
+denied "tool of a web server, after a restart" $nginx -c 'curl --version; exit $?'
+stop
+rm -r /srv/deploy
+
+echo "== many trusted runtimes"
+runtimes=
+for i in $(seq 65); do touch /srv/runtime-$i; runtimes="$runtimes\"/srv/runtime-$i\", "; done
+printf '[builtin]\ntrusted-runtimes = [%s]\n' "$runtimes" >$work/config.toml
+denied "torju check" "$torju" --config $work/config.toml check
+start --config $work/config.toml
+grep -q 'more than 64' $work/log && pass "they are reported" || fail "they are reported"
+denied "file of a web server" $nginx -c 'echo key >/srv/authorized_keys; exit $?'
+stop
+chmod 666 /srv/runtime-1
+printf '[builtin]\ntrusted-runtimes = ["/srv/runtime-1"]\n' >$work/config.toml
+denied "torju check, a runtime that others can modify" "$torju" --config $work/config.toml check
+printf '[builtin]\ntrusted-runtimes = ["/srv/runtime-2"]\n' >$work/config.toml
+allowed "torju check, one that they cannot" "$torju" --config $work/config.toml check
+rm /srv/runtime-*
+
 echo "== shells off"
 printf '[builtin]\nservice-shells = "off"\n' >$work/config.toml
 start --config $work/config.toml

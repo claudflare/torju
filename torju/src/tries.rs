@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use aya::{
     Ebpf, Pod,
     maps::{LpmTrie, MapData, lpm_trie::Key},
@@ -32,7 +32,7 @@ impl<V: Pod + PartialEq> Trie<V> {
         for pattern in self.current.keys() {
             if !wanted.contains_key(pattern) {
                 self.map
-                    .remove(&key(pattern))
+                    .remove(&key(pattern)?)
                     .context("cannot remove a path pattern")?;
             }
         }
@@ -41,7 +41,7 @@ impl<V: Pod + PartialEq> Trie<V> {
         for (pattern, value) in wanted {
             if self.current.get(&pattern) != Some(&value) {
                 self.map
-                    .insert(&key(&pattern), &value, 0)
+                    .insert(&key(&pattern)?, &value, 0)
                     .context("cannot add a path pattern")?;
                 self.current.insert(pattern, value);
             }
@@ -50,8 +50,9 @@ impl<V: Pod + PartialEq> Trie<V> {
     }
 }
 
-fn key(pattern: &[u8]) -> Key<[u8; RULE_PATH_LEN]> {
+fn key(pattern: &[u8]) -> Result<Key<[u8; RULE_PATH_LEN]>> {
+    ensure!(pattern.len() <= RULE_PATH_LEN, "a path pattern is too long");
     let mut data = [0; RULE_PATH_LEN];
     data[..pattern.len()].copy_from_slice(pattern);
-    Key::new(pattern.len() as u32 * 8, data)
+    Ok(Key::new(pattern.len() as u32 * 8, data))
 }

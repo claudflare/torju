@@ -4,9 +4,13 @@ mod agent;
 mod btf;
 mod config;
 mod event;
+mod files;
+mod limiter;
 mod marks;
+mod mounts;
 mod output;
 mod policy;
+mod preemption;
 mod processes;
 mod services;
 mod tries;
@@ -19,7 +23,8 @@ use torju_common::CLASS_SERVICE;
 
 use crate::{
     config::Config,
-    policy::{Finding, Policy},
+    output::printable,
+    policy::{Finding, Policy, SERVICE_FILES_RULE},
 };
 
 #[derive(Parser)]
@@ -64,21 +69,21 @@ fn run() -> Result<()> {
     let policy = Policy::compile(&config);
     match cli.command {
         Command::Run => agent::run(&config, &policy),
-        Command::Check => check(&policy),
+        Command::Check => check(&config, &policy),
     }
 }
 
-fn check(policy: &Policy) -> Result<()> {
+fn check(config: &Config, policy: &Policy) -> Result<()> {
     let mut stdout = std::io::stdout().lock();
     for (path, action, name) in policy.describe() {
         let action = format!("{action:?}").to_lowercase();
         writeln!(stdout, "{action:<6} {path}  ({name})")?;
     }
     let restrictions = policy.restrictions();
-    if !restrictions.rules.is_empty() {
+    if !restrictions.programs.is_empty() {
         writeln!(
             stdout,
-            "\nServices on this machine, and rules for what they start:"
+            "\nServices on this machine, and rules for what they start or change:"
         )?;
         for (program, &class) in &restrictions.found {
             if class == CLASS_SERVICE {
@@ -98,14 +103,25 @@ fn check(policy: &Policy) -> Result<()> {
                 writeln!(stdout, "{action:<7} {path}  ({name})")?;
             }
         }
+        if let Some((action, files)) = policy.service_files() {
+            let action = format!("{action:?}").to_lowercase();
+            for path in files.describe() {
+                writeln!(stdout, "{action:<7} {path}  ({SERVICE_FILES_RULE})")?;
+            }
+        }
     }
-    for finding in policy.findings() {
-        eprintln!("{finding}");
+    // The agent looks this up itself, and again when files change.
+    let files = policy.service_files().map(|(_, files)| files.check());
+    let runtimes = marks::check_callers(&config.builtin.trusted_runtimes);
+    let findings = policy.findings().iter().chain(files.iter().flatten());
+    let mut problems = 0;
+    for finding in findings.chain(&runtimes) {
+        eprintln!("{}", printable(&finding.to_string()));
+        problems += u32::from(matches!(finding, Finding::Problem(_)));
     }
-    let is_problem = |finding: &Finding| matches!(finding, Finding::Problem(_));
-    ensure!(
-        !policy.findings().iter().any(is_problem),
-        "the configuration has problems"
-    );
+    if preemption::can_skip_checks() {
+        eprintln!("note: {}", agent::SKIPPED_CHECKS);
+    }
+    ensure!(problems == 0, "the configuration has problems");
     Ok(())
 }

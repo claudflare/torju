@@ -194,16 +194,41 @@ allowed "memfd in alert mode" payload memfd x
 logged "alert for memfd" '"action":"alert","rule":"memfd"'
 stop
 
+echo "== many events"
+start --config /dev/null
+flood() {
+    python3 -c "
+import os, sys
+os.setuid(int(sys.argv[1]))
+for _ in range(1500):
+    try: os.execv('/tmp/x', ['x'])
+    except PermissionError: pass" $1
+}
+flood 1001
+payload memfd x 2>/dev/null
+logged "event of another rule" '"rule":"memfd"'
+sleep 1
+written=$(grep -c '"uid":1001' $work/events)
+[ $written = 1000 ] && pass "a flood is limited" || fail "a flood is limited ($written events)"
+stop
+grep -q '500 more events of the rule world-writable-dirs by user 1001 are not shown' $work/log && pass "the others are counted" || fail "the others are counted"
+
 echo "== nobody reads the events"
 mkfifo $work/fifo
 sleep 60 <>$work/fifo & reader=$!
 "$torju" --config /dev/null run >$work/fifo 2>$work/log & agent=$!
 for _ in $(seq 50); do grep -q 'protection active' $work/log && break; sleep 0.1; done
+# Fewer for each user than the agent shows.
 python3 -c "
-import subprocess, os
-for _ in range(6000):
-    try: os.posix_spawn(\"/tmp/x\", [\"x\"], {})
-    except PermissionError: pass
+import os
+for uid in range(1001, 1008):
+    if not os.fork():
+        os.setuid(uid)
+        for _ in range(900):
+            try: os.execv('/tmp/x', ['x'])
+            except PermissionError: pass
+        os._exit(0)
+    os.wait()
 "
 denied "blocking continues" /tmp/x
 timeout 3 cat <$work/fifo >/dev/null

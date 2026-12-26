@@ -27,24 +27,40 @@ service-tools = "block"
 # a shell or another interpreter.
 service-shells = "alert"
 
-# Whether the two protections above also apply to applications that run on Node.js
+# Changes by a web server or PHP, or by anything they started, to files that would
+# let an attacker come back: SSH keys, cron jobs, systemd units, accounts and
+# similar files, see "files" below. Also mounting filesystems outside of containers,
+# because they could contain such files. Reading them is not affected. Use "alert" if your
+# sites manage such files on purpose, as control panels do, run crontab or at, or
+# store copies of them, such as the backup of a home directory.
+service-files = "block"
+
+# Whether the three protections above also apply to applications that run on Node.js
 # or Java. "alert" only reports, "block" treats them like web servers, and "off"
 # ignores them. Administrators and developers run the same programs, for example
 # with npm, and are treated the same way.
 service-apps = "alert"
 
 # Programs allowed to run others from memory, or from a filesystem that is not
-# mounted, when started by root. Container runtimes need this. Rootless containers are not covered: if you use them and
-# they fail to start, set memfd and unresolvable-path to "alert".
+# mounted, when started by root. Container runtimes need this. If containers do not
+# start, add the path of their runtime. `sudo find / -name runc -o -name crun` finds
+# it. The list can have 64 entries. Rootless containers are not covered: if you use
+# them and they fail to start, set memfd and unresolvable-path to "alert".
 trusted-runtimes = [
     "/usr/bin/runc",
     "/usr/sbin/runc",
     "/usr/local/bin/runc",
     "/usr/local/sbin/runc",
     "/usr/bin/crun",
+    # Those that come with K3s, RKE2, and the Docker and MicroK8s snaps.
+    "/var/lib/rancher/k3s/data/current/bin/runc",
+    "/var/lib/rancher/k3s/data/previous/bin/runc",
+    "/var/lib/rancher/rke2/bin/runc",
+    "/snap/docker/current/bin/runc",
+    "/snap/microk8s/current/bin/runc",
 ]
 
-# What the two service protections apply to. A name is looked up in /bin, /sbin,
+# What the service protections apply to. A name is looked up in /bin, /sbin,
 # /usr/bin, /usr/sbin, /usr/local/bin and /usr/local/sbin. Use an absolute path
 # for other places. A final "*" matches any ending, and "/*/" any directory. A
 # list you set replaces the default one, so copy the entries you want to keep.
@@ -90,6 +106,30 @@ shells = [
     "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
     "python*", "perl*", "ruby*", "lua*", "node", "nodejs",
     "php", "php5*", "php7*", "php8*",
+]
+# What service-files protects. Here, a name stands for a file in any directory, and
+# "*" is not supported. A path covers the file or the directory, with everything in
+# it. It does not have to exist yet, but the directory that contains it does.
+# Services cannot replace the directories above it either. The rules at the end of
+# this file do not apply: to let services change something, remove it from this
+# list. Mounting filesystems is blocked whatever this list contains: only setting
+# service-files to "alert" or "off" allows it. `torju check` reports entries that have
+# no effect. A filesystem that contains one of these paths cannot be unmounted while
+# the service runs, except with `umount --lazy`.
+files = [
+    "authorized_keys", "authorized_keys2", "/etc/ssh/",
+    "/etc/crontab", "/etc/anacrontab", "/etc/cron.d/", "/etc/cron.hourly/",
+    "/etc/cron.daily/", "/etc/cron.weekly/", "/etc/cron.monthly/",
+    "/var/spool/cron/", "/var/spool/at/",
+    "/etc/systemd/", "/run/systemd/system/", "/usr/lib/systemd/",
+    "/usr/local/lib/systemd/", "/lib/systemd/",
+    "/etc/init.d/", "/etc/rc.d/", "/etc/rc.local",
+    "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow",
+    "/etc/sudoers", "/etc/sudoers.d/", "/etc/pam.d/",
+    "/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/ld.so.conf.d/",
+    "/etc/environment", "/etc/profile", "/etc/profile.d/",
+    "/etc/bash.bashrc", "/etc/bashrc",
+    "/etc/torju/",
 ]
 
 # Your own rules. A path ending in "/" covers a directory and everything below

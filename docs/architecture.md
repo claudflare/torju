@@ -5,17 +5,19 @@
                                            │
  config.toml ─► policy ─► rule table ──────┼─► RULES (LPM trie)
                  ├► open files ────────────┼─► MARKED (hash map)
-                 └► services ──────────────┼─► SERVICE_* (tries and hash maps)
+                 ├► services ──────────────┼─► SERVICE_* (tries and hash maps)
+                 └► protected files ───────┼─► PROTECTED_* (hash maps)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EPERM
+                                           │   file_open, inode_*  ─► allow / EPERM
                                            │        │
  JSON lines ◄── event loop ◄───────────────┼── EVENTS (ring buffer)
 ```
 
 | Crate | Role |
 | --- | --- |
-| `torju-ebpf` | The eBPF programs. They decide whether a program may run. |
+| `torju-ebpf` | The eBPF programs. They decide whether a program may run, or a file may change. |
 | `torju` | The agent. Compiles the policy, loads the program, prints events. |
 | `torju-common` | Data layouts shared by the two. |
 
@@ -86,7 +88,8 @@ started by an application is restricted like any other, and an application start
 by PHP stays restricted like PHP. An application may start its own program again
 without a report, because Node.js does this to use several processors.
 
-The table has room for as many threads as the kernel allows. If it is full
+The table has room for as many threads as the kernel allows, which `threads-max` and
+`pid_max` limit. If it is full
 anyway, because that limit was raised later, creating a thread fails, as it does
 when any other limit on processes is reached.
 
@@ -94,7 +97,10 @@ Services that are already running when the agent starts are found in `/proc`, by
 their program or their name, with their descendants. The agent calls `getpgid` on
 each of their threads while a program is attached to the `task_getpgid` hook,
 which receives the thread and marks it. The agent has no direct way to learn the
-address of a thread in the kernel.
+address of a thread in the kernel. A process can create another one before it is marked
+itself, so the agent repeats this until it finds no more. If it marks a process that is
+just creating another one, `sched_process_fork` passes the mark on. That program is
+removed again after the start.
 
 The tools and shells are matched by path, and by inode like the rules, so that
 another root directory does not hide them. The agent looks the lists up again
@@ -102,6 +108,53 @@ every two seconds, because packages and `update-alternatives` change what a name
 leads to. One file can have several roles: on systems based on BusyBox, `wget`
 and `sh` are the same program. Your own rules come first, then shells, then
 tools, so that a rule for a tool never blocks every shell.
+
+The kernel's tables are limited, and others can create directories that an entry with
+`/*/` matches. If everything does not fit, each entry gets an equal share, and what an
+entry does not need goes to the others.
+
+### Protect files by directory and name
+
+`service-files` stops services from changing the files that would let an attacker
+come back. `file_open` refuses to open them for writing. Creating, renaming and
+linking have their own hooks, because a file can also be prepared elsewhere and
+moved into place.
+
+Such a file cannot be recognised by its inode, as programs are. `passwd` replaces
+`/etc/passwd` with a new file each time, and `/etc/ld.so.preload` does not exist until
+an attacker creates it. So `PROTECTED_NAMES` holds the inode of the directory and the
+name in it. The program walks up from the file, and compares each directory that it
+passes. This also covers everything below a protected directory, and an attempt to
+replace the directory itself. The directories above it are marked too: a service
+cannot move or remove them, or it could put a copy with other content in their
+place. The same goes for symbolic links on the way to the file. The walk does not
+depend on paths, so a bind mount or another root directory does not hide a file.
+
+A service could also mount a filesystem that already contains such a file. With
+`fusermount3`, this needs no privileges. So `sb_mount` and `move_mount` refuse every
+mount by a service in the mount namespace of the host. A new namespace starts with
+copies of all mounts, and can share with the host what is mounted on them, which is the
+default with systemd. The kernel links these copies in a list. If one of them belongs to
+the host, the mount is refused too.
+
+If the agent cannot look up a path, it keeps what it found before. A service that
+owns a directory on the way can cause such errors, and must not gain from them.
+
+`authorized_keys` is protected by its name alone, in any directory. Home directories
+can be anywhere, and that of `www-data` is often one that the site can write to.
+Protecting `.ssh` instead would break sites that use SSH as a client, for example to
+deploy with git, and would not stop an attacker from renaming a directory to `.ssh`.
+
+`file_open` runs for every file that any program opens. It first checks whether the
+file is opened for writing, then whether a service does it, and only then looks at
+the names. With `service-files = "off"`, these programs are not loaded at all. If a
+kernel refuses them, the agent reports this and the other protections still work.
+
+Most of these hooks do not receive a path. The program sends the names it finds up
+to the root of the filesystem, and the agent looks up where that is mounted.
+
+The kernel needs a moment to verify these programs. The agent loads them last, when
+program execution is already restricted, also for services that were running before.
 
 ### One path buffer per thread
 
@@ -139,4 +192,5 @@ The agent does the opposite: a rule it cannot use is reported and skipped, and
 the others still apply. What a path refers to can change at any time, so
 otherwise replacing one directory could disable all protection at the next start.
 A separate thread writes the output, so that a stalled log reader cannot block
-the agent.
+the agent. Anyone can cause events, so there is a limit for each rule and user, and the
+agent logs how many it has left out.

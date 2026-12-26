@@ -106,21 +106,23 @@ start_php() {
 }
 stop_php() { kill $server_pid; wait $server_pid; }
 
-# Whether an action creates the file `mark`.
+# Whether an action creates the file `mark`. Without KVM, attacks can be slow. If one
+# succeeds after its check, `late_effects` notices it.
+patience=100
 creates() {
     local mark=$1; shift
     "$@" >/dev/null 2>&1
-    for _ in $(seq 10); do [ -e $marks/"$mark" ] && return 0; sleep 0.1; done
+    for _ in $(seq $patience); do [ -e $marks/"$mark" ] && return 0; sleep 0.1; done
     return 1
 }
 listen_and_send() {
     python3 - "$1" <<'EOF' &
 import socket, sys
 with socket.create_server(("127.0.0.1", 4444)) as server:
-    server.settimeout(3)
+    server.settimeout(10)
     try:
         connection, _ = server.accept()
-        connection.settimeout(2)
+        connection.settimeout(10)
         connection.sendall(sys.argv[1].encode() + b"\n")
         while connection.recv(4096):
             pass
@@ -150,8 +152,9 @@ web_shell() {
     in_php "file_put_contents('/srv/www/shell.php', '<?php touch(\"$marks/webshell\"); system(\$_POST[\"c\"]);');"
     request shell.php "c=touch $marks/webshell-command"
 }
+ssh_key() { in_php "@mkdir('/srv/www/.ssh'); if (file_put_contents('/srv/www/.ssh/authorized_keys', 'key')) touch('$marks/key');"; }
 send_mail() { in_php "mail('a@example.com', 'subject', 'body');"; }
-reset() { rm -rf ${marks:?}/* /tmp/* /srv/www/shell.php; }
+reset() { rm -rf ${marks:?}/* /tmp/* /srv/www/shell.php /srv/www/.ssh; }
 
 tools=(without_shell bot piped_script detached loader tool_in_chroot other_tool_same_path)
 marks_of_tools=(direct bot script detached loader chroot path)
@@ -174,8 +177,11 @@ allowed "beacon" creates beacon beacon
 allowed "reverse shell" creates reverse reverse_shell
 allowed "web shell" creates webshell web_shell
 allowed "command in the web shell" creates webshell-command true
+allowed "SSH key" creates key ssh_key
 allowed "mail" creates mail send_mail
 reset
+
+patience=10
 
 echo "== default policy, PHP was already running"
 # What the attacker has started must be found too.
@@ -190,10 +196,12 @@ denied "backdoor" creates backdoor backdoor
 known_gap "beacon" creates beacon beacon
 known_gap "reverse shell" creates reverse reverse_shell
 known_gap "web shell" creates webshell web_shell
+denied "SSH key" creates key ssh_key
 allowed "mail" creates mail send_mail
 allowed "administrators can use the same tools" wget -q $url/s -O /dev/null
 denied "late effects" late_effects
 logged "event for a tool" '"action":"block","rule":"service-tools","path":"[^"]*/wget".*"uid":33'
+logged "event for the SSH key" '"event":"write","action":"block","rule":"service-files","path":"/srv/www/.ssh/authorized_keys".*"uid":33'
 logged "event for a shell" '"action":"alert","rule":"service-shells".*"comm":"(php-fpm|apache2)'
 stop
 stop_php
