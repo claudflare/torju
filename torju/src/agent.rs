@@ -67,6 +67,9 @@ const FILE_HOOKS: &[&str] = &[
     "move_mount",
 ];
 
+/// Programs that check what is started through the dynamic loader.
+const LOADER_HOOKS: &[&str] = &["mmap_file"];
+
 pub const SKIPPED_CHECKS: &str = "this kernel can skip checks when many programs run at the \
      same time, because it is fully preemptible and older than 6.1.54. Update it, or start it \
      with preempt=voluntary if it supports that";
@@ -119,7 +122,9 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
 
     let cookie = random().context("cannot get random data")?;
     let mut ebpf = load_maps(policy, cookie)?;
-    load_programs(&mut ebpf, |name| !FILE_HOOKS.contains(&name))?;
+    load_programs(&mut ebpf, |name| {
+        !FILE_HOOKS.contains(&name) && !LOADER_HOOKS.contains(&name)
+    })?;
     let mut rules = Trie::new(&mut ebpf, "RULES")?;
     rules.set(policy.kernel_rules().collect())?;
     let mut lists = Lists {
@@ -162,8 +167,14 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
         }
     }
     // The kernel takes a moment to verify these programs, so do this after the above.
+    if let Err(error) = start_optional(&mut ebpf, LOADER_HOOKS) {
+        output.log(format_args!(
+            "problem: programs started through the dynamic loader are not checked on this \
+             kernel: {error:#}"
+        ));
+    }
     if policy.service_files().is_some()
-        && let Err(error) = protect_files(&mut ebpf)
+        && let Err(error) = start_optional(&mut ebpf, FILE_HOOKS)
     {
         output.log(format_args!(
             "problem: service-files does not work on this kernel: {error:#}"
@@ -373,13 +384,13 @@ fn attach_programs(ebpf: &mut Ebpf, hooks: &[&str]) -> Result<()> {
     Ok(())
 }
 
-/// Starts all the programs in `FILE_HOOKS`, or none. The other protections do not
-/// need them, and must work without.
-fn protect_files(ebpf: &mut Ebpf) -> Result<()> {
-    let result = load_programs(ebpf, |name| FILE_HOOKS.contains(&name))
-        .and_then(|()| attach_programs(ebpf, FILE_HOOKS));
+/// Starts all the programs in `hooks`, or none. The other protections do not need them,
+/// and must work without.
+fn start_optional(ebpf: &mut Ebpf, hooks: &[&str]) -> Result<()> {
+    let result = load_programs(ebpf, |name| hooks.contains(&name))
+        .and_then(|()| attach_programs(ebpf, hooks));
     if result.is_err() {
-        for hook in FILE_HOOKS {
+        for hook in hooks {
             if let Some(Program::Lsm(program)) = ebpf.program_mut(hook) {
                 // This fails for those that were not loaded.
                 let _ = program.unload();

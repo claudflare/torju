@@ -6,15 +6,23 @@
 
 # Programs in /tmp, /var/tmp and /dev/shm. This also affects installers, build
 # tools and containers that run programs from their temporary directory. Use
-# "alert" first if you are not sure.
+# "alert" first if you are not sure. Programs that are started through the dynamic
+# loader count too, with the libraries that they load. So ldd fails for files in these
+# directories: if a build needs it, add a rule at the end of this file that allows its
+# directory.
 world-writable-dirs = "block"
 
 # Programs that only exist in memory (memfd_create), a common way to run
-# malware without leaving a file behind.
+# malware without leaving a file behind. An application that brings its own dynamic
+# loader cannot run code from memory files either, which some JIT compilers do.
 memfd = "block"
 
 # Programs whose location cannot be determined: paths over 4096 bytes, more than
-# 128 directory levels, or filesystems that were unmounted while in use.
+# 128 directory levels, or filesystems that were unmounted while in use. Before version
+# 6.17 of the kernel, this also stops an application that brings its own dynamic loader
+# from using executable huge pages, as a JIT compiler may do. If you need that, set this to
+# "alert", and memfd too if the huge pages are in a memfd. Both then only report, for all
+# programs.
 unresolvable-path = "block"
 
 # Download and network tools started by a web server or PHP, or by anything they

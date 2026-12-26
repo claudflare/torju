@@ -19,7 +19,55 @@ bundle=/run/torju-bundle
 mkdir -p $bundle/rootfs/bin
 cp /bin/busybox $bundle/rootfs/bin/
 (cd $bundle && runc spec && sed -i 's/"terminal": true/"terminal": false/; s/"sh"/"\/bin\/busybox", "true"/' config.json)
-container() { runc run --no-pivot --bundle $bundle torju-test; }
+container() { runc run --no-pivot --bundle "${1:-$bundle}" torju-test; }
+
+# Programs started through the dynamic loader.
+loader=/lib64/ld-linux-x86-64.so.2
+library() { $loader --list /usr/bin/python3 | awk -v name="$1" '$1 == name { print $3 }'; }
+cp "$(library libm.so.6)" /tmp/x.so
+cp $loader /opt/ld-test.so
+other_loader_names="ld.so.1 ld64.so.2 libc.so"
+for name in $other_loader_names libc.so.6; do cp $loader /opt/$name; done
+# The loader itself must be outside of /tmp, or it would be blocked instead of the program.
+loader_bundle=/run/torju-loader-bundle
+mkdir -p $loader_bundle/rootfs/lib $loader_bundle/rootfs/tmp /mnt/jail/lib /mnt/jail/tmp-of-host
+for root in $loader_bundle/rootfs /mnt/jail; do
+    cp $loader $root/
+    cp "$(library libc.so.6)" $root/lib/
+done
+cp /usr/bin/true $loader_bundle/rootfs/tmp/x
+sed 's|"/bin/busybox", "true"|"/ld-linux-x86-64.so.2", "--library-path", "/lib", "/tmp/x"|' \
+    $bundle/config.json >$loader_bundle/config.json
+loader_in_bind_mount() { as_user unshare -rm sh -c 'mount --rbind /tmp /mnt && "$0" /mnt/x' $loader; }
+loader_in_chroot() {
+    as_user unshare -rm sh -c 'mount --rbind /tmp /mnt/jail/tmp-of-host &&
+        chroot /mnt/jail /ld-linux-x86-64.so.2 --library-path /lib /tmp-of-host/x'
+}
+# Whether cat, started by this command, can run the code of the library /tmp/x.so. The exit
+# status does not tell, because the loader ignores a library that it cannot preload. It can
+# leave a part of it in memory that is not executable.
+loads_library() { "$@" /usr/bin/cat /proc/self/maps | grep ' r-xp .* /tmp/x\.so$' >/dev/null; }
+
+in_loader() { $loader /usr/bin/python3 $work/payload.py "$@"; }
+echo 16 >/proc/sys/vm/nr_hugepages
+# Whether the kernel has at least this version.
+kernel_is() { [ "$(printf '%s\n' "$1" "$(uname -r)" | sort -V | head -1)" = "$1" ]; }
+
+# Like `denied`, for the loader. Also expects a new event with this rule and path from the
+# loader, because the check could otherwise pass for an unrelated reason. The variable `comm`
+# is the start of the loader's name, if it is not `ld-`.
+loader_denied() {
+    local name=$1 rule=$2 path=$3 seen pattern
+    shift 3
+    seen=$(wc -l <$work/events)
+    if "$@" >/dev/null 2>&1; then fail "$name (was allowed)"; return; fi
+    pattern="\"event\":\"exec\",\"action\":\"block\",\"rule\":\"$rule\",\"path\":\"$path\".*\"comm\":\"${comm:-ld-}"
+    for _ in $(seq 30); do
+        tail -n +$((seen + 1)) $work/events | grep -E "$pattern" >/dev/null && { pass "$name"; return; }
+        sleep 0.1
+    done
+    fail "$name (no new event matching $pattern)"
+}
 
 # Without these, a "denied" check below could pass for an unrelated reason.
 mkdir -p /tmp/ci /tmp/fake/tmp/ci
@@ -56,9 +104,31 @@ allowed "bind mount of /tmp" in_bind_mount
 allowed "detached mount" payload detached_mount /tmp
 allowed "detached mount as user" as_user unshare -rm python3 $work/payload.py detached_mount /tmp
 allowed "unmounted filesystem" payload unmounted /tmp
+for dir in /tmp /var/tmp /dev/shm; do
+    allowed "loader with $dir/x" $loader $dir/x
+    allowed "loader with $dir/x as user" as_user $loader $dir/x
+done
+allowed "loader with a memfd" payload memfd_in_loader $loader
+allowed "loader with a symbolic link" $loader /opt/link
+allowed "loader with a bind mount of /tmp" loader_in_bind_mount
+allowed "loader in a chroot that contains /tmp" loader_in_chroot
+allowed "copy of the loader" /opt/ld-test.so /tmp/x
+allowed "loader in a container" container $loader_bundle
+allowed "loader with a library in /tmp" loads_library $loader --preload /tmp/x.so
+allowed "ldd in /tmp" ldd /tmp/x
+for name in $other_loader_names; do allowed "loader named $name" /opt/$name /tmp/x; done
+allowed "loader with an unmounted filesystem" payload unmounted /opt $loader
+for kind in huge_pages huge_pages_shared huge_pages_memfd; do
+    allowed "executable $kind through the loader" in_loader $kind
+done
 
 echo "== default policy"
 start
+if grep -q 'dynamic loader are not checked' $work/log; then
+    fail "the loader is checked on this kernel"
+else
+    pass "the loader is checked on this kernel"
+fi
 allowed "programs elsewhere run" /opt/x
 for dir in /tmp /var/tmp /dev/shm; do
     denied "root cannot run $dir/x" $dir/x
@@ -84,23 +154,69 @@ logged "event for a user" '"path":"/tmp/x".*"uid":65534'
 logged "event for memfd" '"rule":"memfd","path":"/memfd:x \(deleted\)".*"comm":"python3"'
 logged "event for the long path" '"rule":"unresolvable-path"'
 
+echo "== dynamic loader"
+for dir in /tmp /var/tmp /dev/shm; do
+    loader_denied "root cannot run $dir/x through the loader" world-writable-dirs $dir/x $loader $dir/x
+    loader_denied "users cannot run $dir/x through the loader" world-writable-dirs $dir/x as_user $loader $dir/x
+done
+loader_denied "memfd" memfd '/memfd:x \(deleted\)' payload memfd_in_loader $loader
+loader_denied "symbolic link to /tmp" world-writable-dirs /tmp/x $loader /opt/link
+loader_denied "bind mount of /tmp" world-writable-dirs /mnt/x loader_in_bind_mount
+loader_denied "chroot that contains /tmp" world-writable-dirs /tmp-of-host/x loader_in_chroot
+loader_denied "copy of the loader" world-writable-dirs /tmp/x /opt/ld-test.so /tmp/x
+loader_denied "/tmp of a container" world-writable-dirs /tmp/x container $loader_bundle
+loader_denied "library in /tmp" world-writable-dirs '/tmp/x\.so' loads_library $loader --preload /tmp/x.so
+loader_denied "ldd in /tmp" world-writable-dirs /tmp/x ldd /tmp/x
+for name in $other_loader_names; do
+    comm=$name loader_denied "loader named $name" world-writable-dirs /tmp/x /opt/$name /tmp/x
+done
+loader_denied "unmounted filesystem" unresolvable-path /x payload unmounted /opt $loader
+allowed "program whose preloaded library is blocked" $loader --preload /tmp/x.so /usr/bin/true
+logged "event of the loader" '"event":"exec","action":"block","rule":"world-writable-dirs","path":"/tmp/x",.*"comm":"ld-linux-x86-64","ppid"'
+allowed "system program through the loader" $loader /usr/bin/true
+allowed "program elsewhere through the loader" $loader /opt/x
+allowed "ldd for a system program" ldd /usr/bin/true
+allowed "executable memory without a file" in_loader anonymous
+allowed "executable huge pages after a normal start" payload huge_pages
+if kernel_is 6.17; then
+    allowed "executable huge pages" in_loader huge_pages
+    allowed "executable huge pages, shared" in_loader huge_pages_shared
+else
+    # A limitation. If one of these fails, update docs/threat-model.md.
+    loader_denied "limitation: executable huge pages" unresolvable-path '/anon_hugepage \(deleted\)' in_loader huge_pages
+    loader_denied "limitation: executable huge pages, shared" unresolvable-path '/SYSV[^"]*' in_loader huge_pages_shared
+fi
+
 echo "== container runtime"
 allowed "runc can start a container" container
 
 echo "== race: blocked and harmless programs on every CPU"
-hammer() { local n=0; for _ in $(seq 100); do "$1" 2>/dev/null && n=$((n + 1)); done; echo $n >"$2"; }
+hammer() {
+    local n=0 result=$1
+    shift
+    for _ in $(seq 100); do "$@" 2>/dev/null && n=$((n + 1)); done
+    echo $n >"$result"
+}
 for i in $(seq 8); do
-    hammer /tmp/x $work/bad.$i & pids[i]=$!
-    hammer /opt/x $work/good.$i & pids[i + 8]=$!
+    hammer $work/bad.$i /tmp/x & pids[i]=$!
+    hammer $work/good.$i /opt/x & pids[i + 8]=$!
 done
 wait "${pids[@]}"
 total() { cat "$@" | awk '{ n += $1 } END { print n }'; }
 [ "$(total $work/bad.*)" = 0 ] && pass "800 blocked runs, none got through" || fail "some blocked programs ran"
 [ "$(total $work/good.*)" = 800 ] && pass "800 harmless runs, none were denied" || fail "some harmless programs were denied"
+for i in $(seq 8); do
+    hammer $work/loader-bad.$i $loader /tmp/x & pids[i]=$!
+    hammer $work/loader-good.$i $loader /opt/x & pids[i + 8]=$!
+done
+wait "${pids[@]}"
+[ "$(total $work/loader-bad.*)" = 0 ] && pass "800 blocked runs through the loader, none got through" || fail "some blocked programs ran through the loader"
+[ "$(total $work/loader-good.*)" = 800 ] && pass "800 harmless runs through the loader, none were denied" || fail "some harmless programs were denied through the loader"
 
 echo "== known gaps"
 known_gap "interpreter given a script" sh /tmp/script
-known_gap "dynamic loader given a program" /lib64/ld-linux-x86-64.so.2 /tmp/x
+known_gap "loader with an unusual name" /opt/libc.so.6 /tmp/x
+known_gap "library in /tmp, loaded by a program elsewhere" loads_library env LD_PRELOAD=/tmp/x.so
 known_gap "new filesystem in a user namespace" as_user unshare -rm sh -c 'mount -t tmpfs tmpfs /mnt && cp /usr/bin/true /mnt/y && /mnt/y'
 known_gap "overlay in a user namespace" in_overlay
 known_gap "bind mount of a filesystem below /tmp" in_nested_bind_mount
@@ -162,8 +278,12 @@ name = "watch"
 path = "/var/tmp/"
 action = "alert"
 EOF
+allowed "control: loader with a program in a directory that will be blocked" $loader /opt/uploads/x
 start --config $work/config.toml
 allowed "allow rule inside a blocked directory" /tmp/ci/x
+allowed "allow rule inside a blocked directory, through the loader" $loader /tmp/ci/x
+loader_denied "exact rule, through the loader" exact /opt/x $loader /opt/x
+loader_denied "directory rule, through the loader" uploads /opt/uploads/x $loader /opt/uploads/x
 denied "rest of the blocked directory" /tmp/x
 allowed "allow rule for one program in a blocked directory" /tmp/tool
 denied "exact rule" /opt/x
@@ -183,6 +303,8 @@ mkdir -p /run/torju-late && cp /usr/bin/true /run/torju-late/x
 denied "directory created after the start, through a link" /run/torju-link/x
 grep -q 'could make this machine unusable' $work/log && pass "blocking /usr is refused" || fail "blocking /usr is refused"
 logged "alert event" '"action":"alert","rule":"watch","path":"/var/tmp/x"'
+allowed "alert rule does not block the loader" $loader /var/tmp/x
+logged "alert event of the loader" '"action":"alert","rule":"watch","path":"/var/tmp/x",.*"comm":"ld-linux-x86-64"'
 kill -HUP $agent; sleep 0.2
 denied "still active after SIGHUP" /tmp/x
 stop
@@ -192,6 +314,29 @@ printf '[builtin]\nmemfd = "alert"\n' >$work/config.toml
 start --config $work/config.toml
 allowed "memfd in alert mode" payload memfd x
 logged "alert for memfd" '"action":"alert","rule":"memfd"'
+allowed "memfd through the loader in alert mode" payload memfd_in_loader $loader
+logged "alert for memfd through the loader" '"action":"alert","rule":"memfd",.*"comm":"ld-'
+if kernel_is 6.17; then
+    allowed "executable memfd with huge pages in alert mode" in_loader huge_pages_memfd
+else
+    loader_denied "limitation: executable memfd with huge pages, only memfd in alert mode" \
+        unresolvable-path '/memfd:x \(deleted\)' in_loader huge_pages_memfd
+fi
+stop
+
+echo "== workarounds for huge pages"
+printf '[builtin]\nunresolvable-path = "alert"\n' >$work/config.toml
+start --config $work/config.toml
+allowed "executable huge pages" in_loader huge_pages
+allowed "executable huge pages, shared" in_loader huge_pages_shared
+kernel_is 6.17 || logged "alert for huge pages" '"action":"alert","rule":"unresolvable-path","path":"/anon_hugepage \(deleted\)"'
+loader_denied "a memfd still needs memfd in alert mode" memfd '/memfd:x \(deleted\)' in_loader huge_pages_memfd
+loader_denied "/tmp is still blocked" world-writable-dirs /tmp/x $loader /tmp/x
+stop
+printf '[builtin]\nunresolvable-path = "alert"\nmemfd = "alert"\n' >$work/config.toml
+start --config $work/config.toml
+allowed "executable memfd with huge pages" in_loader huge_pages_memfd
+denied "/tmp is still blocked, directly" /tmp/x
 stop
 
 echo "== many events"

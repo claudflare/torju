@@ -168,6 +168,40 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
     })
 }
 
+/// Applies the rules to what a process started through the dynamic loader maps as
+/// executable code. For `ld-linux-x86-64.so.2 /tmp/x`, the hook above only sees the loader.
+///
+/// This runs for every mapping of every process, so the checks that end it most often
+/// come first.
+#[lsm(hook = "mmap_file")]
+pub fn mmap_file(ctx: LsmContext) -> i32 {
+    const PROT_EXEC: u64 = 4;
+
+    let previous: i32 = ctx.arg(4);
+    if previous != 0 {
+        return previous;
+    }
+    // The second argument is what the process asked for. This one includes what the
+    // kernel adds for old programs.
+    let prot: u64 = ctx.arg(2);
+    if prot & PROT_EXEC == 0 {
+        return 0;
+    }
+    // Memory without a file, as JIT compilers use. Kernels after 6.18 refuse the program
+    // without this check.
+    let file: *const u8 = ctx.arg(0);
+    if file.is_null() || !kernel::is_started_by_loader() {
+        return 0;
+    }
+    // The same again: the verifier of 6.5 to 6.18 wrongly assumes that there is always a
+    // file. Depending on how the compiler arranges the code, it removes the check above.
+    if kernel::file_inode(file).is_none() {
+        return 0;
+    }
+    // What services may start was checked when the loader was started.
+    decide(file, |_| NO_RULE)
+}
+
 /// Returns the kernel's answer to running `file`, a `struct file *` that the verifier
 /// knows, and reports it if needed.
 ///

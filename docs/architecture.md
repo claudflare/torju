@@ -10,6 +10,7 @@
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EPERM
+                                           │   mmap_file           ─► allow / EPERM
                                            │   file_open, inode_*  ─► allow / EPERM
                                            │        │
  JSON lines ◄── event loop ◄───────────────┼── EVENTS (ring buffer)
@@ -65,6 +66,31 @@ checks whether the path of the rule leads to another file.
 
 BPF inode storage would be a more natural fit, but recent kernels do not let a
 program use it on inodes reached by walking up directories.
+
+### Check what the dynamic loader maps
+
+With `/lib64/ld-linux-x86-64.so.2 /tmp/x`, the kernel starts the loader, which is allowed.
+The loader then maps `/tmp/x` itself. So `mmap_file` applies the same rules to every file
+that such a process maps as executable code. Both hooks share one function, so that their
+answers cannot differ. The kernel cannot tell a program from its libraries here, so the
+rules apply to both.
+
+This only concerns processes whose executable is a loader. After a normal start, it is the
+program, even though the kernel also maps the loader. Checking every process would break
+software that unpacks its libraries to `/tmp`.
+
+The loader is recognised by the name of its file, such as `ld-*`. That name does not depend
+on links, mounts or the root directory, so this also works in containers, without a list of
+loaders to keep up to date. Whoever can copy or rename a loader can avoid this, but only
+where they could run their program directly.
+
+`mmap_file` also runs for memory without a file. The verifier of some kernels wrongly
+assumes that there is always one, and can remove a check for null. The program therefore
+also tries to read from the file.
+
+A file can also become executable later, through `mprotect`. glibc only does this for
+segments that were executable from the start. musl does it for a whole file that has text
+relocations, which is still a [known gap](threat-model.md#known-gaps).
 
 ### Follow what a service starts
 

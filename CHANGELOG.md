@@ -6,6 +6,24 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+**This version blocks more by default**, also with an existing configuration.
+
+### Changed
+
+- A program that is started through the dynamic loader, as with
+  `/lib64/ld-linux-x86-64.so.2 /tmp/x`, is now treated as if it were started directly. All
+  rules about the place of a program apply: `world-writable-dirs`, `memfd`,
+  `unresolvable-path` and your own. They also apply to the libraries that such a program
+  loads. The events have the path of the program, and `comm` is the name of the loader.
+- As a result, **`ldd` fails for files in `/tmp`**, `/var/tmp` and `/dev/shm`. If your
+  builds need it, add a rule that allows their directory.
+- Applications that are started through their own dynamic loader can no longer load code
+  from these directories or from memory. Allow the directory, or set `world-writable-dirs`
+  or `memfd` to `"alert"`.
+- Before version 6.17 of the kernel, such applications cannot use executable huge pages
+  either. Set `unresolvable-path` to `"alert"`, and `memfd` too if the huge pages are in a
+  memfd. Both settings apply to all programs.
+
 ## [0.2.0] - 2026-12-26
 
 **This version blocks more by default**, see `service-files` below. If you have changed

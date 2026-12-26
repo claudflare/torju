@@ -26,7 +26,7 @@ sensitive files in this table:
 
 | Protection | Applies to |
 | --- | --- |
-| `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm` |
+| `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm`. Also programs there that are started through the dynamic loader |
 | `memfd` | Programs that only exist in memory, except when started by root with one of the container runtimes in [`trusted-runtimes`](dist/config.toml) |
 | `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
 | `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
@@ -138,7 +138,8 @@ $ sudo journalctl -u torju -o cat -n 1
 
 Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
 container builds that run scripts from their own `/tmp`, and containers whose
-volumes are stored in the host's `/tmp`. To see what would
+volumes are stored in the host's `/tmp`. `ldd` fails for files in `/tmp`, and so do
+applications that bring their own dynamic loader and load code from there. To see what would
 be affected on your server, start with `world-writable-dirs = "alert"`.
 Likewise, start with `service-tools = "alert"` if your sites may run tools such
 as `curl`, and add a rule that allows each one they need. If your
@@ -210,7 +211,8 @@ changes.
 
 1. **Program execution**: path rules, memfd *(done)*
 2. **Process ancestry**: restrict what web servers, PHP, Node.js and Java can start *(done)*
-3. **Close the known gaps**: the dynamic loader, libraries, interpreters
+3. **Close the known gaps**: the dynamic loader *(done for glibc, partly for musl)*,
+   libraries, interpreters
 4. **Sensitive files**: changes to SSH keys, accounts, cron and systemd units by
    services *(done)*, and reading private keys and `/etc/shadow`
 5. **Outbound connections**: reverse shells and command-and-control traffic

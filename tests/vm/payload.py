@@ -5,11 +5,14 @@ replace this process with /usr/bin/true.
 """
 
 import ctypes
+import mmap
 import os
 import subprocess
 import sys
 
 TRUE = "/usr/bin/true"
+RWX = mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC
+HUGE_PAGE = 2 << 20
 
 
 def read_true():
@@ -21,6 +24,47 @@ def memfd(name):
     fd = os.memfd_create(name, 0)
     os.write(fd, read_true())
     os.execve(fd, ["true"], {})
+
+
+def memfd_in_loader(loader):
+    """Give the dynamic loader a program that only exists in memory."""
+    fd = os.memfd_create("x", 0)
+    os.write(fd, read_true())
+    os.execv(loader, [loader, f"/proc/self/fd/{fd}"])
+
+
+def anonymous():
+    """Get executable memory without a file, as JIT compilers do."""
+    mmap.mmap(-1, mmap.PAGESIZE, prot=RWX)
+
+
+def huge_pages():
+    """The same with huge pages, for which the kernel uses a file internally."""
+    map_hugetlb = 0x40000
+    flags = mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS | map_hugetlb
+    mmap.mmap(-1, HUGE_PAGE, flags=flags, prot=RWX)
+
+
+def huge_pages_shared():
+    """The same with System V shared memory."""
+    ipc_private, ipc_creat, ipc_rmid = 0, 0o1000, 0
+    shm_hugetlb, shm_exec = 0o4000, 0o100000
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.shmat.restype = ctypes.c_long
+    segment = libc.shmget(ipc_private, ctypes.c_size_t(HUGE_PAGE), ipc_creat | shm_hugetlb | 0o700)
+    if segment < 0:
+        sys.exit("shmget failed")
+    address, error = libc.shmat(segment, None, shm_exec), ctypes.get_errno()
+    libc.shmctl(segment, ipc_rmid, None)
+    if address == -1:
+        raise OSError(error, os.strerror(error))
+
+
+def huge_pages_memfd():
+    """The same with a memfd."""
+    fd = os.memfd_create("x", os.MFD_HUGETLB)
+    os.ftruncate(fd, HUGE_PAGE)
+    mmap.mmap(fd, HUGE_PAGE, flags=mmap.MAP_SHARED, prot=RWX)
 
 
 def deleted(directory):
@@ -57,8 +101,9 @@ def detached_mount(directory):
     os.execve(f"/proc/self/fd/{fd}/x", ["x"], {})
 
 
-def unmounted(directory):
-    """Run a file from a filesystem that was unmounted while in use."""
+def unmounted(directory, loader=None):
+    """Run a file from a filesystem that was unmounted while in use, directly or through
+    the dynamic loader."""
     path = os.path.join(directory, "m")
     os.makedirs(path, exist_ok=True)
     subprocess.run(["mount", "-t", "tmpfs", "tmpfs", path], check=True)
@@ -67,6 +112,9 @@ def unmounted(directory):
     os.chmod(path + "/x", 0o755)
     fd = os.open(path + "/x", os.O_RDONLY)
     subprocess.run(["umount", "-l", path], check=True)
+    if loader:
+        os.set_inheritable(fd, True)
+        os.execv(loader, [loader, f"/proc/self/fd/{fd}"])
     os.execve(fd, ["x"], {})
 
 

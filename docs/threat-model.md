@@ -23,11 +23,13 @@ when one is closed.
 | Gap | Tested | Example |
 | --- | --- | --- |
 | Interpreters given a script | ✓ | `sh /tmp/script`, `python3 -c '...'` |
-| The dynamic loader given a program, except when started by a service | ✓ | `/lib64/ld-linux-x86-64.so.2 /tmp/x` |
 | New filesystems in a user namespace | ✓ | `unshare -rm sh -c 'mount -t tmpfs x /mnt; cp /tmp/x /mnt; /mnt/x'`, or an overlay with a lower directory in `/tmp` |
 | Filesystems mounted below a blocked directory, when bind mounted elsewhere | ✓ | With a tmpfs on `/tmp/a`: `unshare -rm sh -c 'mount --bind /tmp/a /mnt; /mnt/x'` |
 | A container's own `/tmp`, for its root user or in a user namespace | | `chroot /tmp /x` inside the container |
-| Shared libraries in blocked directories | | `LD_PRELOAD=/tmp/x.so ls` |
+| Shared libraries in blocked directories, unless the program is started through the dynamic loader | ✓ | `LD_PRELOAD=/tmp/x.so ls` |
+| The dynamic loader of musl, given a file that has text relocations and no executable segment | | A program made for this, with `ld-musl-x86_64.so.1 /tmp/x` on Alpine |
+| A dynamic loader with an unusual name | ✓ | A loader installed as `/opt/app/loader` |
+| Files without executable code that only steer the code of system libraries, given to the dynamic loader | | Through their relocations |
 | Files opened by handle, which needs `CAP_DAC_READ_SEARCH` | | `open_by_handle_at` |
 | Shells and interpreters started by a service, unless `service-shells = "block"` | ✓ | A reverse shell with `bash` |
 | Code that a service runs itself | ✓ | A web shell in PHP, PHP's `copy()` to download a file, or reading passwords from the site's configuration |
@@ -40,7 +42,7 @@ when one is closed.
 | Processes of the same user that no service started, by attaching to them | | `ptrace` on a cron job of `www-data`; prevented by `sysctl kernel.yama.ptrace_scope=1` |
 | Other writable directories | | `~/x`, `/run/lock/x`; add rules for those that matter to you |
 
-The third and fourth gaps can be closed today by disabling unprivileged user namespaces, if
+The second and third gaps can be closed today by disabling unprivileged user namespaces, if
 nothing on the server needs them: `sysctl kernel.unprivileged_userns_clone=0` on
 Debian, or `user.max_user_namespaces=0` elsewhere.
 
@@ -53,6 +55,23 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   Applications in Python, Ruby or Go are not followed.
 - Node.js installed with nvm for a user other than root must be added with its
   path, and so must a Java that comes with an application, as with Elasticsearch.
+- `ldd` fails for files in blocked directories, and this is reported as a block. It starts
+  the dynamic loader on the file, which cannot be told apart from running it. This can
+  affect builds in `/tmp`. A rule that allows the build directory helps.
+- An application that is started through its own dynamic loader, as some bundles are,
+  cannot load code from blocked directories or from memory (`memfd_create`), which some
+  JIT compilers do. Allow the directory, or set the protection to `"alert"`.
+- Before version 6.17 of the kernel, such an application cannot get executable huge pages
+  either, which a JIT compiler may use: anonymous memory (`MAP_HUGETLB`), System V shared
+  memory or a memfd. The kernel keeps them on a filesystem that looks like an unmounted
+  one, so `unresolvable-path` blocks them. Programs that are started normally are not
+  affected. There are two workarounds, and a rule that allows a directory is not one:
+  - For anonymous and shared memory: `unresolvable-path = "alert"`.
+  - For a memfd with huge pages: `unresolvable-path = "alert"` and `memfd = "alert"`. From
+    version 6.17, `memfd = "alert"` is enough.
+
+  These settings apply to all programs and users: what the protection would block is then
+  only reported.
 - `service-files` covers changes to the content, name and place of files. A service
   that has the permission can still delete or empty them, or change who may write to
   them.
@@ -63,8 +82,9 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - Before version 6.2, the kernel allows an operation without a check if the same check is
   interrupted on the same processor. This only happens if the kernel is fully
   preemptible: `linux-lowlatency`, real-time kernels, or `preempt=full`. Under heavy
-  load, some blocked programs then run. Version 6.1.54 also has the fix. Torju logs a
-  warning at the start, and cannot prevent this.
+  load, some blocked programs then run. This is more likely through the dynamic loader,
+  because that check runs each time any program loads code. Version 6.1.54 also has the
+  fix. Torju logs a warning at the start, and cannot prevent this.
 - After 1000 events with the same rule and user within 30 seconds, the others are only
   counted. An attacker can hide which program they started among many reports of the
   same rule, but not that something happened.

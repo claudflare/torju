@@ -259,4 +259,28 @@ allowed "cron job" as_service "echo job >/etc/cron.d/evil"
 denied "tool" as_service "curl --version"
 stop
 
+echo "== kernel that refuses the check of the dynamic loader"
+# The agent looks the hook up in this file. Without its name there, the program cannot be
+# loaded, as on a kernel that does not support it.
+LC_ALL=C sed 's/bpf_lsm_mmap_file/bpf_lsm_mmap_none/' /sys/kernel/btf/vmlinux >$work/btf
+mount --bind $work/btf /sys/kernel/btf/vmlinux
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+cp /usr/bin/true /tmp/x
+loader=/lib64/ld-linux-x86-64.so.2
+reset
+allowed "control: program in /tmp" /tmp/x
+allowed "control: cron job" as_service "echo job >/etc/cron.d/evil"
+reset
+start --config /dev/null
+if grep -q 'problem: programs started through the dynamic loader are not checked on this kernel: ' $work/log; then
+    pass "the agent reports the problem"
+else
+    fail "the agent reports the problem"
+fi
+allowed "the loader is not checked" $loader /tmp/x
+denied "programs in /tmp are still blocked" /tmp/x
+denied "service-files still works" as_service "echo job >/etc/cron.d/evil"
+stop
+umount /sys/kernel/btf/vmlinux
+
 finish

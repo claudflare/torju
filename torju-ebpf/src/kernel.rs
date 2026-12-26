@@ -106,7 +106,8 @@ pub fn is_interpreter(bprm: *const u8) -> bool {
 ///
 /// # Safety
 ///
-/// `file` must come from [`program_file`], and `buf` must be writable.
+/// `file` must come from [`program_file`] or be an argument of the hook, so that the
+/// verifier knows its type. It must not be null, and `buf` must be writable.
 #[inline(always)]
 pub unsafe fn file_path(file: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> Option<u32> {
     // SAFETY: the verifier checks that this is a `struct path *`.
@@ -200,7 +201,7 @@ pub fn is_unmounted(file: *const u8) -> bool {
     }
 }
 
-/// Inode of an open file.
+/// Inode of an open file, or `None` if `file` is null.
 #[inline(always)]
 pub fn file_inode(file: *const u8) -> Option<InodeAddress> {
     field(file, &OFF_FILE_INODE)
@@ -431,9 +432,39 @@ pub fn current_executable() -> Option<InodeAddress> {
 /// Inode of the file that the process of a `struct task_struct` was started from.
 #[inline(always)]
 pub fn executable(task: *const u8) -> Option<InodeAddress> {
+    file_inode(executable_file(task)?)
+}
+
+/// The `struct file` that the process of a `struct task_struct` was started from.
+#[inline(always)]
+fn executable_file(task: *const u8) -> Option<*const u8> {
     let mm = field(task, &OFF_TASK_MM)?;
-    let exe = field(mm, &OFF_MM_EXE_FILE)?;
-    file_inode(exe)
+    field(mm, &OFF_MM_EXE_FILE)
+}
+
+/// Whether the current process was started directly through a dynamic loader, as with
+/// `ld-linux-x86-64.so.2 /tmp/x`. After a normal start, its executable is the program,
+/// even though the kernel also maps the loader.
+///
+/// The name is that of the file itself, whatever link, mount or root directory leads to
+/// it. So this also works in containers.
+#[inline(always)]
+pub fn is_started_by_loader() -> bool {
+    let Some(dentry) = executable_file(current_task()).and_then(file_dentry) else {
+        return false;
+    };
+    let mut name = [0; FILE_NAME_LEN];
+    read_name(dentry, &mut name)
+        && matches!(
+            name,
+            // glibc, also older versions such as `ld-2.31.so`, and musl.
+            [b'l', b'd', b'-', ..]
+                // Other names of glibc's loader.
+                | [b'l', b'd', b'.', b's', b'o', ..]
+                | [b'l', b'd', b'6', b'4', b'.', b's', b'o', ..]
+                // musl, where `ld-musl-*` can be a link to this. The NUL ends the name.
+                | [b'l', b'i', b'b', b'c', b'.', b's', b'o', 0, ..]
+        )
 }
 
 /// Pid and command name of the current process's parent, or zeros.
