@@ -6,6 +6,12 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-26
+
+**This version blocks more by default**, see `service-files` below. If you have changed
+the configuration, `apt` can ask what to do with it. The default answer keeps yours, and
+the new protection is active anyway.
+
 ### Added
 
 - `service-files` stops web servers and PHP, and everything they start, from changing
@@ -97,7 +103,8 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/claudflare/torju/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/claudflare/torju/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/claudflare/torju/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/claudflare/torju/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/claudflare/torju/releases/tag/v0.1.0
