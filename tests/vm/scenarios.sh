@@ -14,6 +14,11 @@ payload() { python3 $work/payload.py "$@"; }
 for dir in /tmp /var/tmp /dev/shm /opt /mnt; do cp /usr/bin/true $dir/x; done
 printf '#!/bin/sh\nexit 0\n' >/tmp/script; chmod +x /tmp/script
 ln -s /tmp/x /opt/link
+# Deeper than the agent looks for the directory of a rule.
+deep=$(printf '/d%.0s' $(seq 130))
+for dir in /tmp /opt; do mkdir -p $dir$deep; cp /usr/bin/true $dir$deep/x; done
+cp /bin/busybox /tmp$deep/
+mkdir -m 777 /tmp/user
 
 bundle=/run/torju-bundle
 mkdir -p $bundle/rootfs/bin
@@ -43,7 +48,13 @@ allowed "script" /tmp/script
 allowed "deleted file" payload deleted /tmp
 allowed "memfd as root" payload memfd x
 allowed "memfd as user" as_user python3 $work/payload.py memfd x
-allowed "path longer than PATH_MAX" payload long_path /opt
+for dir in /tmp /opt; do
+    allowed "path longer than PATH_MAX below $dir" payload long_path $dir
+    allowed "130 directories below $dir" $dir$deep/x
+done
+allowed "path longer than PATH_MAX as user" as_user python3 $work/payload.py long_path /tmp/user
+allowed "path longer than PATH_MAX, 130 directories" payload long_path /tmp 130
+allowed "130 directories below a chroot to /tmp" in_chroot /tmp $deep/busybox
 allowed "container" container
 allowed "symbolic link" /opt/link
 allowed "relative path" sh -c 'cd /tmp && exec ./x'
@@ -79,6 +90,9 @@ denied "memfd as root" payload memfd x
 denied "memfd as user" as_user python3 $work/payload.py memfd x
 denied "memfd named like a system program" payload memfd /usr/bin/true
 denied "path longer than PATH_MAX" payload long_path /opt
+denied "path longer than PATH_MAX, 130 directories" payload long_path /tmp 130
+denied "130 directories below /opt" /opt$deep/x
+denied "130 directories below a chroot to /tmp" in_chroot /tmp $deep/busybox
 logged "event for /tmp" '"action":"block","rule":"world-writable-dirs","path":"/tmp/x"'
 logged "event for a user" '"path":"/tmp/x".*"uid":65534'
 logged "event for memfd" '"rule":"memfd","path":"/memfd:x \(deleted\)".*"comm":"python3"'
@@ -193,6 +207,35 @@ start --config $work/config.toml
 allowed "memfd in alert mode" payload memfd x
 logged "alert for memfd" '"action":"alert","rule":"memfd"'
 stop
+
+# A stricter rule still applies if either the path or the directories above the program
+# lead to it.
+for mode in alert off; do
+    echo "== unresolvable-path = \"$mode\""
+    printf '[builtin]\nunresolvable-path = "%s"\n' $mode >$work/config.toml
+    start --config $work/config.toml
+    denied "130 directories below /tmp" /tmp$deep/x
+    denied "130 directories below /tmp as a user" as_user /tmp$deep/x
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"/tmp/d/d/'
+    allowed "130 directories below /opt" /opt$deep/x
+    [ $mode = off ] || logged "alert for /opt" '"action":"alert","rule":"unresolvable-path","path":"/opt/d/d/'
+
+    denied "path longer than PATH_MAX below /tmp" payload long_path /tmp
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"",.*"uid":0'
+    denied "path longer than PATH_MAX below /tmp as a user" as_user python3 $work/payload.py long_path /tmp/user
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"",.*"uid":65534'
+    allowed "path longer than PATH_MAX below /opt" payload long_path /opt
+    [ $mode = off ] || logged "alert for /opt" '"action":"alert","rule":"unresolvable-path","path":"",.*"comm":"python3"'
+
+    known_gap "path longer than PATH_MAX, 130 directories" payload long_path /tmp 130
+    known_gap "130 directories below a chroot to /tmp" in_chroot /tmp $deep/busybox
+
+    allowed "no room left to resolve paths" payload fill_scratch
+    denied "program in /tmp" /tmp/x
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"",.*"comm":"bash"'
+    allowed "program in /opt" /opt/x
+    stop
+done
 
 echo "== many events"
 start --config /dev/null

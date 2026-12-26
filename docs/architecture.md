@@ -186,7 +186,8 @@ it, for example with `LD_PRELOAD`.
 If the location of a program cannot be determined, the `unresolvable-path`
 protection applies, which blocks by default. This covers paths and directory
 trees that are too long to check, and filesystems that were unmounted while in
-use, whose files have no real path any more.
+use, whose files have no real path any more. If only one of the two is too long, the
+other can still lead to a stricter rule, which then applies instead.
 
 The agent does the opposite: a rule it cannot use is reported and skipped, and
 the others still apply. What a path refers to can change at any time, so

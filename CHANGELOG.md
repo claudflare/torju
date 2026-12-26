@@ -6,6 +6,12 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Fixed
+
+- With `unresolvable-path` set to `"alert"` or `"off"`, very deep directories and very
+  long paths were a way around the other rules: programs below `/tmp` or another blocked
+  directory could run, and so could the tools that `service-tools` blocks.
+
 ## [0.2.0] - 2026-12-26
 
 **This version blocks more by default**, see `service-files` below. If you have changed

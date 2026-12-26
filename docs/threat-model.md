@@ -56,6 +56,12 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - `service-files` covers changes to the content, name and place of files. A service
   that has the permission can still delete or empty them, or change who may write to
   them.
+- With `unresolvable-path = "alert"` or `"off"`, a rule for a directory does not block
+  programs more than 128 directories below it if their path does not show the directory
+  either: because it is longer than 4096 bytes, or because of `chroot` or a bind mount in
+  a user namespace. Rules that only match by path, such as those for a container's own
+  `/tmp`, do not cover paths longer than 4096 bytes. The default setting blocks all of
+  these.
 - `service-files` looks at most 128 directories up from a file. What is deeper below a
   listed directory is not protected.
 - `service-files` stops services from mounting filesystems, but not in a container or
