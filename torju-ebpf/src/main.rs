@@ -5,6 +5,8 @@
 
 mod kernel;
 
+use core::hint::black_box;
+
 use aya_ebpf::{
     Global,
     helpers::{
@@ -157,10 +159,26 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
         return previous;
     }
 
+    let bprm = ctx.arg(0);
+    // SAFETY: the first argument of this hook is the `struct linux_binprm *`.
+    let file = unsafe { kernel::program_file(bprm) };
+    decide(file, |scratch| {
+        // SAFETY: `decide` passes a valid entry that holds the path of `file`.
+        unsafe { check_service(bprm, file, scratch) }
+    })
+}
+
+/// Returns the kernel's answer to running `file`, a `struct file *` that the verifier
+/// knows, and reports it if needed.
+///
+/// `service` finds the rule for what services start. It gets a valid `SCRATCH` entry
+/// that holds the path of `file`.
+#[inline(always)]
+fn decide(file: *const u8, service: impl FnOnce(*const Scratch) -> RuleValue) -> i32 {
     let thread = bpf_get_current_pid_tgid();
     let rule = match ZERO_SCRATCH.get(0) {
         Some(zero) if SCRATCH.insert(&thread, zero, 0).is_ok() => {
-            let rule = check(&ctx, thread);
+            let rule = check(file, thread, service);
             let _ = SCRATCH.remove(&thread);
             rule
         }
@@ -172,24 +190,28 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
     };
 
     if rule.action == ACTION_BLOCK {
-        -EPERM
+        // Without `black_box`, the compiler can compute the result by negating the
+        // comparison. The verifier does not follow that, and refuses the program because
+        // the result could be anything.
+        black_box(-EPERM)
     } else {
         0
     }
 }
 
-/// Finds the rule that applies to this execution, and reports it if needed.
+/// Finds the rule that applies to `file`, and reports it if needed. See `decide`.
 #[inline(always)]
-fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
+fn check(
+    file: *const u8,
+    thread: u64,
+    service: impl FnOnce(*const Scratch) -> RuleValue,
+) -> RuleValue {
     let Some(scratch) = SCRATCH.get_ptr_mut(&thread) else {
         let rule = unresolvable();
         report(&rule, None);
         return rule;
     };
 
-    let bprm = ctx.arg(0);
-    // SAFETY: the first argument of this hook is the `struct linux_binprm *`.
-    let file = unsafe { kernel::program_file(bprm) };
     // SAFETY: `scratch` is a live map value that only this thread uses.
     let path_len = unsafe { kernel::file_path(file, &raw mut (*scratch).path) };
     let Some(path_len) = path_len else {
@@ -218,8 +240,7 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
         }
         true
     });
-    // SAFETY: `scratch` holds the path, as above.
-    let restricted = unsafe { check_service(bprm, file, scratch) };
+    let restricted = service(scratch);
     if restricted.action > rule.action {
         rule = restricted;
     }
