@@ -137,7 +137,8 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 #[map]
 static DROPPED_EVENTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
-/// Action to take when a program's path cannot be resolved.
+/// Action to take when a program's path cannot be resolved. Programs that are too deep,
+/// or whose path is too long, are always blocked.
 #[unsafe(no_mangle)]
 static UNRESOLVABLE_PATH_ACTION: Global<u32> = Global::new(ACTION_BLOCK);
 
@@ -188,14 +189,17 @@ fn check(ctx: &LsmContext, thread: u64, zero: &Scratch) -> RuleValue {
     // too long, which anyone can choose, so it must not be used as a key.
     let mut key: *const Scratch = zero;
     let mut path_len = 0;
+    let mut too_long = false;
     if let Some(scratch) = SCRATCH.get_ptr_mut(&thread) {
         // SAFETY: `scratch` is a live map value that only this thread uses.
         unsafe {
-            if let Some(len) = kernel::file_path(file, &raw mut (*scratch).path) {
+            let len = kernel::file_path(file, &raw mut (*scratch).path);
+            if len > 0 {
                 (*scratch).prefix_len = (RULE_PATH_LEN * 8) as u32;
                 key = scratch;
-                path_len = len;
+                path_len = len as u32;
             }
+            too_long = len == kernel::PATH_TOO_LONG;
         }
     }
 
@@ -222,7 +226,20 @@ fn check(ctx: &LsmContext, thread: u64, zero: &Scratch) -> RuleValue {
     if restricted.action > rule.action {
         rule = restricted;
     }
-    if path_len == 0 || !complete {
+    if too_long || !complete {
+        // Always blocked, whatever `unresolvable-path` is set to: anyone can create such
+        // a place, to hide a program from the other rules. A rule that blocks it anyway
+        // says more, unless it exempts trusted callers.
+        if rule.action < ACTION_BLOCK || rule.flags & FLAG_EXEMPT_TRUSTED_CALLERS != 0 {
+            rule = RuleValue {
+                action: ACTION_BLOCK,
+                ..unresolvable()
+            };
+        }
+    } else if path_len == 0 {
+        // There was no room for the path, which says nothing about the program. To block
+        // regardless of the setting could stop every program on the machine.
+        //
         // What is known can still have led to a stricter rule. If both are equally
         // strict, this one applies, because it does not exempt trusted callers.
         let unresolved = unresolvable();

@@ -6,6 +6,15 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Changed
+
+- Programs with a path over 4096 bytes, or more than 128 directory levels deep, are always
+  blocked and reported, even if `unresolvable-path` is set to `"alert"` or `"off"`. No
+  rule can allow them. With the default setting, they were blocked before. The setting
+  still applies to filesystems that were unmounted while in use.
+- If another rule blocks such a program too, the event names that rule instead of
+  `unresolvable-path`.
+
 ### Fixed
 
 - With `unresolvable-path` set to `"alert"` or `"off"`, very deep directories and very
