@@ -126,7 +126,7 @@ static IDENTIFY_COOKIE: Global<u64> = Global::new(0);
 static SCRATCH: HashMap<u64, Scratch> = HashMap::with_max_entries(1024, 0);
 
 /// Always zero. `Scratch` is too large for the BPF stack, so new `SCRATCH`
-/// entries are initialised from here.
+/// entries are initialised from here. Also stands for a path that is not known.
 #[map]
 static ZERO_SCRATCH: Array<Scratch> = Array::with_max_entries(1, 0);
 
@@ -137,7 +137,8 @@ static EVENTS: RingBuf = RingBuf::with_byte_size(1 << 20, 0);
 #[map]
 static DROPPED_EVENTS: PerCpuArray<u64> = PerCpuArray::with_max_entries(1, 0);
 
-/// Action to take when a program's path cannot be resolved.
+/// Action to take when a program's path cannot be resolved. Programs that are too deep,
+/// or whose path is too long, are always blocked.
 #[unsafe(no_mangle)]
 static UNRESOLVABLE_PATH_ACTION: Global<u32> = Global::new(ACTION_BLOCK);
 
@@ -159,16 +160,15 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
 
     let thread = bpf_get_current_pid_tgid();
     let rule = match ZERO_SCRATCH.get(0) {
-        Some(zero) if SCRATCH.insert(&thread, zero, 0).is_ok() => {
-            let rule = check(&ctx, thread);
+        Some(zero) => {
+            // If there is no room, `check` goes on without a path.
+            let _ = SCRATCH.insert(&thread, zero, 0);
+            let rule = check(&ctx, thread, zero);
             let _ = SCRATCH.remove(&thread);
             rule
         }
-        _ => {
-            let rule = unresolvable();
-            report(&rule, None);
-            rule
-        }
+        // Cannot happen: the map always has this entry.
+        None => unresolvable(),
     };
 
     if rule.action == ACTION_BLOCK {
@@ -180,31 +180,34 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
 
 /// Finds the rule that applies to this execution, and reports it if needed.
 #[inline(always)]
-fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
-    let Some(scratch) = SCRATCH.get_ptr_mut(&thread) else {
-        let rule = unresolvable();
-        report(&rule, None);
-        return rule;
-    };
-
+fn check(ctx: &LsmContext, thread: u64, zero: &Scratch) -> RuleValue {
     let bprm = ctx.arg(0);
     // SAFETY: the first argument of this hook is the `struct linux_binprm *`.
     let file = unsafe { kernel::program_file(bprm) };
-    // SAFETY: `scratch` is a live map value that only this thread uses.
-    let path_len = unsafe { kernel::file_path(file, &raw mut (*scratch).path) };
-    let Some(path_len) = path_len else {
-        let rule = unresolvable();
-        report(&rule, None);
-        return rule;
-    };
+    // Without a path, the rules that are known by inode still apply. An empty key
+    // matches no path. After a failure, the buffer can hold the end of a path that is
+    // too long, which anyone can choose, so it must not be used as a key.
+    let mut key: *const Scratch = zero;
+    let mut path_len = 0;
+    let mut too_long = false;
+    if let Some(scratch) = SCRATCH.get_ptr_mut(&thread) {
+        // SAFETY: `scratch` is a live map value that only this thread uses.
+        unsafe {
+            let len = kernel::file_path(file, &raw mut (*scratch).path);
+            if len > 0 {
+                (*scratch).prefix_len = (RULE_PATH_LEN * 8) as u32;
+                key = scratch;
+                path_len = len as u32;
+            }
+            too_long = len == kernel::PATH_TOO_LONG;
+        }
+    }
 
     let mut rule = NO_RULE;
-    // SAFETY: as above. `Scratch` starts with the same layout as the key.
-    unsafe {
-        (*scratch).prefix_len = (RULE_PATH_LEN * 8) as u32;
-        if let Some(by_path) = RULES.get(&*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>()) {
-            rule = *by_path;
-        }
+    // SAFETY: `key` is one of the two above. `Scratch` starts with the same layout as
+    // the key.
+    if let Some(by_path) = RULES.get(unsafe { &*key.cast::<Key<[u8; RULE_PATH_LEN]>>() }) {
+        rule = *by_path;
     }
     // The strictest of the two applies, so that a misleading path can neither
     // avoid a block rule nor benefit from an allow rule.
@@ -218,13 +221,31 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
         }
         true
     });
-    // SAFETY: `scratch` holds the path, as above.
-    let restricted = unsafe { check_service(bprm, file, scratch) };
+    // SAFETY: as above.
+    let restricted = unsafe { check_service(bprm, file, key) };
     if restricted.action > rule.action {
         rule = restricted;
     }
-    if !complete {
-        rule = unresolvable();
+    if too_long || !complete {
+        // Always blocked, whatever `unresolvable-path` is set to: anyone can create such
+        // a place, to hide a program from the other rules. A rule that blocks it anyway
+        // says more, unless it exempts trusted callers.
+        if rule.action < ACTION_BLOCK || rule.flags & FLAG_EXEMPT_TRUSTED_CALLERS != 0 {
+            rule = RuleValue {
+                action: ACTION_BLOCK,
+                ..unresolvable()
+            };
+        }
+    } else if path_len == 0 {
+        // There was no room for the path, which says nothing about the program. To block
+        // regardless of the setting could stop every program on the machine.
+        //
+        // What is known can still have led to a stricter rule. If both are equally
+        // strict, this one applies, because it does not exempt trusted callers.
+        let unresolved = unresolvable();
+        if unresolved.action >= rule.action {
+            rule = unresolved;
+        }
     } else if kernel::is_unmounted(file) {
         let unmounted = RuleValue {
             flags: FLAG_EXEMPT_TRUSTED_CALLERS,
@@ -242,7 +263,7 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
         return NO_RULE;
     }
 
-    report(&rule, Some((scratch, path_len)));
+    report(&rule, key, path_len);
     rule
 }
 
@@ -250,13 +271,13 @@ fn check(ctx: &LsmContext, thread: u64) -> RuleValue {
 ///
 /// # Safety
 ///
-/// `scratch` must be a valid `SCRATCH` entry that holds the path of `file`.
+/// `key` must point to a map value, which holds the path of `file` or only zeros.
 #[inline(always)]
-unsafe fn check_service(bprm: *const u8, file: *const u8, scratch: *const Scratch) -> RuleValue {
+unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -> RuleValue {
     let mut rule = NO_RULE;
     // SAFETY: `Scratch` starts with the same layout as the key. Values are only
     // read, and the agent replaces them as a whole.
-    let key = unsafe { &*scratch.cast::<Key<[u8; RULE_PATH_LEN]>>() };
+    let key = unsafe { &*key.cast::<Key<[u8; RULE_PATH_LEN]>>() };
     let task = kernel::current_task_address();
     // SAFETY: as above.
     let state = unsafe { SERVICE_TASKS.get(&task) }.copied().unwrap_or(0);
@@ -770,22 +791,22 @@ fn caller_is_trusted() -> bool {
     }
 }
 
-/// Reports an execution.
+/// Reports an execution. `path_len` is zero if the path is not known.
+///
+/// `scratch` always points to a map value. An `Option` of both would do as well, but
+/// the verifier of 5.15 and 6.1 refuses how it is stored.
 #[inline(always)]
-fn report(rule: &RuleValue, path: Option<(*mut Scratch, u32)>) {
+fn report(rule: &RuleValue, scratch: *const Scratch, path_len: u32) {
     report_event(rule, EVENT_EXEC, |event| {
         // SAFETY: `event` is a reserved record, see `report_event`.
         unsafe {
             (*event).device = 0;
-            (*event).path_len = 0;
+            (*event).path_len = path_len;
             (*event).path[0] = 0;
-            if let Some((scratch, path_len)) = path {
-                (*event).path_len = path_len;
-                let _ = bpf_probe_read_kernel_str_bytes(
-                    (&raw const (*scratch).path).cast(),
-                    &mut (*event).path,
-                );
-            }
+            let _ = bpf_probe_read_kernel_str_bytes(
+                (&raw const (*scratch).path).cast(),
+                &mut (*event).path,
+            );
         }
     });
 }

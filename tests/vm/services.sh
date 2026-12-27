@@ -54,6 +54,9 @@ except OSError:
 }
 under_another_path() { unshare -rm $nginx -c 'mount --bind /usr/bin/wget /usr/bin/curl; curl --version; exit $?'; }
 
+cp "$here/payload.py" $work/
+long_path() { unshare -rm $nginx -c "/usr/bin/python3 $work/payload.py long_mount /srv /usr/bin/curl --version; exit \$?"; }
+
 echo "== control: everything works without the agent"
 allowed "service" $nginx -c 'curl --version && sh -c true'
 allowed "service in a directory given by a star" $remi -c 'curl --version'
@@ -61,6 +64,7 @@ allowed "service that is a script" $script 'curl --version && sh -c true'
 allowed "links" sh -c "$python -c true && $nc && $ash -c true && busybox wget --help"
 allowed "tool after a failed start of a service" fails_then $broken /usr/bin/curl --version
 allowed "tool under another path" under_another_path
+allowed "tool under a path longer than PATH_MAX" long_path
 
 for app in $node $java /srv/app.js; do
     [ $app = /srv/app.js ] && flag= || flag=-c
@@ -268,6 +272,15 @@ start --config $work/config.toml
 allowed "shell in busybox" $nginx -c "$ash -c true"
 denied "tool" $nginx -c 'curl --version; exit $?'
 stop
+
+for mode in alert off; do
+    echo "== unresolvable-path = \"$mode\""
+    printf '[builtin]\nunresolvable-path = "%s"\n' $mode >$work/config.toml
+    start --config $work/config.toml
+    denied "tool under a path longer than PATH_MAX" long_path
+    logged "event for it" '"action":"block","rule":"service-tools","path":""'
+    stop
+done
 
 echo "== shells blocked, own service, exceptions"
 cat >$work/config.toml <<EOF
