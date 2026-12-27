@@ -10,10 +10,13 @@ fn main() -> anyhow::Result<()> {
     for path in ["../torju-common", "../Cargo.toml", "../Cargo.lock"] {
         println!("cargo::rerun-if-changed={path}");
     }
+    // Not `env!`: cargo keeps this program if the repository is moved, and would then build
+    // everything again each time, because the old directory is missing.
+    let root = std::env::var("CARGO_MANIFEST_DIR")? + "/../torju-ebpf";
     aya_build::build_ebpf(
         [Package {
             name: "torju-ebpf",
-            root_dir: concat!(env!("CARGO_MANIFEST_DIR"), "/../torju-ebpf"),
+            root_dir: &root,
             ..Default::default()
         }],
         Toolchain::Custom(EBPF_TOOLCHAIN),

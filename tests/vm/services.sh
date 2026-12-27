@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Checks which programs count as a service, and what applies to those they start.
+#
+# Usage: services.sh TORJU_BINARY [running|default|config]
 source "$(dirname "$0")/lib.sh"
+part=${2:-}
 
 for dir in /opt /srv /usr/lib/jvm /usr/local/bin /usr/local/sbin /usr/local/lib; do
     mkdir -p $dir
@@ -75,7 +78,6 @@ printf '#!/usr/bin/curl --version\n' >/srv/as-nginx
 chmod +x /srv/as-nginx
 allowed "application that pretends to start a service" as_nginx
 
-echo "== services that are already running"
 # Runs a service that waits before it starts a tool, and reports whether it could.
 waiting() {
     rm -f $work/go $work/result
@@ -83,8 +85,11 @@ waiting() {
     waiting=$!
 }
 tool_ran() { touch $work/go; wait $waiting; [ -e $work/result ]; }
-ln -s nginx /usr/local/sbin/webserver
 
+if runs running; then
+
+echo "== services that are already running"
+ln -s nginx /usr/local/sbin/webserver
 waiting $nginx; start
 denied "tool" tool_ran
 stop
@@ -171,6 +176,9 @@ denied "more threads than the table has room for" living_threads
 allowed "service after that" $nginx -c '/bin/true && /bin/true'
 stop
 
+fi
+if runs default; then
+
 echo "== default policy"
 start
 denied "tool" $nginx -c 'curl --version; exit $?'
@@ -226,6 +234,9 @@ allowed "tool" $node -c 'curl --version'
 denied "tool of a web server" $nginx -c 'curl --version; exit $?'
 if grep -q '"comm":"node"' $work/events; then fail "nothing is reported"; else pass "nothing is reported"; fi
 stop
+
+fi
+if runs config; then
 
 echo "== directories that others create"
 # The user of an application owns the directory that the star stands for.
@@ -302,5 +313,7 @@ denied "interpreter behind a link" $nginx -c "$python -c true; exit \$?"
 allowed "interpreter outside of services" $python -c true
 denied "tool under the path of an exception" under_another_path
 stop
+
+fi
 
 finish

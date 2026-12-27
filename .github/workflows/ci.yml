@@ -59,6 +59,16 @@ jobs:
             qemu-system-x86 virtiofsd busybox-static runc python3-pip
           pipx install virtme-ng==1.35
           sudo chmod 666 /dev/kvm
+      # Some packages are only downloaded if the image of the runner does not have them.
+      - id: image
+        run: echo "version=$ImageVersion" >>"$GITHUB_OUTPUT"
+      - name: Cache the kernel, PHP and the old package
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/virtme-ng
+            target/vm
+          key: vm-${{ matrix.kernel }}-${{ steps.image.outputs.version }}-${{ hashFiles('tests/vm/fetch-php.sh', 'tests/vm/run.sh') }}
       - run: tests/vm/run.sh
         env:
           KERNEL: ${{ matrix.kernel }}

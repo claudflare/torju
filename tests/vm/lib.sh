@@ -43,7 +43,15 @@ start() {
 }
 stop() { kill $agent; wait $agent; }
 
+# Whether this VM runs that part of the script. run.sh starts a VM for each `part`, and
+# without one, everything runs.
+part=
+parts=0
+runs() { [ "${part:-$1}" = "$1" ] && parts=$((parts + 1)); }
+
 finish() {
     echo
+    # A misspelled part must not look like a success.
+    [ $parts != 0 ] || [ -z "$part" ] || fail "there is no part $part"
     if [ $failures = 0 ]; then echo "ALL SCENARIOS PASSED"; else echo "$failures SCENARIOS FAILED"; exit 1; fi
 }

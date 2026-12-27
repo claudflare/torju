@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Checks which files a service can change.
+#
+# Usage: files.sh TORJU_BINARY [default|own]
 source "$(dirname "$0")/lib.sh"
+part=${2:-}
 
 # Nothing here reaches the host.
 mount -t tmpfs tmpfs /mnt
@@ -118,6 +121,8 @@ harmless() {
     allowed "deep directories" as_www_data "cd $home && for i in \$(seq 150); do mkdir deep && cd deep || exit 1; done; echo x >x"
 }
 
+if runs default; then
+
 echo "== control: every attack works without the agent"
 each allowed
 harmless
@@ -191,6 +196,9 @@ allowed "one event for a new file" [ "$(grep -c '"event":"write".*authorized_key
 denied "cron job of a web server that an application started" as_app "$nginx -c 'echo job >/etc/cron.d/evil; exit \$?'"
 stop
 
+fi
+if runs own; then
+
 echo "== own list, applications restricted"
 deep=/srv/user/app/$(printf 'd/%.0s' $(seq 100))
 touch /srv/bound /srv/other
@@ -251,6 +259,9 @@ allowed "tool" as_service "curl --version"
 allowed "directory that would contain an entry" as_service "mkdir /srv/none && rmdir /srv/none"
 stop
 
+fi
+if runs default; then
+
 echo "== off"
 reset
 printf '[builtin]\nservice-files = "off"\n' >$work/config.toml
@@ -282,5 +293,7 @@ denied "programs in /tmp are still blocked" /tmp/x
 denied "service-files still works" as_service "echo job >/etc/cron.d/evil"
 stop
 umount /sys/kernel/btf/vmlinux
+
+fi
 
 finish
