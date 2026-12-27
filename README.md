@@ -216,6 +216,8 @@ changes.
 4. **Sensitive files**: changes to SSH keys, accounts, cron and systemd units by
    services *(done)*, and reading private keys and `/etc/shadow`
 5. **Outbound connections**: reverse shells and command-and-control traffic
+6. **Event forwarding**: send events to a SIEM, with tested examples for common log
+   collectors, and to simple webhooks for alerts
 
 ## Related projects
 
