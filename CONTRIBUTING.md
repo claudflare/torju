@@ -47,6 +47,11 @@ cargo test
 tests/vm/run.sh              # KERNEL=v6.1 tests another kernel version
 ```
 
+While you work on something, run only the tests that concern it, by the start of their
+names: `tests/vm/run.sh scenarios` or `tests/vm/run.sh files-own services`. The list is in
+[run.sh](tests/vm/run.sh). Your user must be able to use `/dev/kvm`, or the tests take many
+times longer: `sudo usermod -aG kvm $USER`, then log in again.
+
 The VM tests boot a disposable machine, so that a faulty rule cannot affect
 yours. Please do not test blocking rules directly on a machine you depend on.
 

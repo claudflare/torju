@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # End-to-end scenarios. Runs as root inside the VM started by run.sh.
+#
+# Usage: scenarios.sh TORJU_BINARY [rules|limits]
 source "$(dirname "$0")/lib.sh"
+part=${2:-}
 
 # The VM shares the host's files read-only, so give it its own writable ones.
 for dir in /tmp /var/tmp /dev/shm /opt /mnt; do
@@ -68,6 +71,8 @@ allowed "detached mount" payload detached_mount /tmp
 allowed "detached mount as user" as_user unshare -rm python3 $work/payload.py detached_mount /tmp
 allowed "unmounted filesystem" payload unmounted /tmp
 allowed "unmounted filesystem below /opt" payload unmounted /opt
+
+if runs rules; then
 
 echo "== default policy"
 start
@@ -236,6 +241,9 @@ allowed "memfd in alert mode" payload memfd x
 logged "alert for memfd" '"action":"alert","rule":"memfd"'
 stop
 
+fi
+if runs limits; then
+
 # Programs that are too deep, or whose path is too long, are always blocked and reported.
 # If something still leads to a rule that blocks them, the event names that rule.
 for mode in alert off; do
@@ -333,6 +341,8 @@ install -m 755 "$torju" /usr/local/sbin/torju
 cp "$here/../../dist/torju.service" /etc/systemd/system/
 # On some distributions, this service empties /tmp.
 ln -s /dev/null /etc/systemd/system/systemd-tmpfiles-setup.service
+# Takes seconds, and reads the libraries of the host.
+ln -s /dev/null /etc/systemd/system/ldconfig.service
 mkdir /etc/systemd/system/torju.service.d
 printf '[Service]\nStandardError=append:%s\n' $work/service.log >/etc/systemd/system/torju.service.d/log.conf
 unshare -pf --mount-proc env container=test /usr/lib/systemd/systemd --system --unit=basic.target >$work/systemd.log 2>&1 &
@@ -348,5 +358,7 @@ denied "the service blocks /tmp" /tmp/x
 denied "the service blocks chroot to /tmp" in_chroot /tmp /busybox
 denied "the service blocks a bind mount of /tmp" in_bind_mount
 allowed "container under the service" container
+
+fi
 
 finish

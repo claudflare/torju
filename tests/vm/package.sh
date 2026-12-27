@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # Installs, updates and removes the Debian package.
 #
-# Usage: package.sh TORJU_BINARY PACKAGE PACKAGE_OF_0.1.0 install|update
+# Usage: package.sh TORJU_BINARY PACKAGE PACKAGE_OF_0.1.0
+#            [ready|masked|by-hand|old|journal|update]
 source "$(dirname "$0")/lib.sh"
 
 exec 3>&1
 package=$2
 old_package=$3
-part=$4
+part=${4:-}
 # Changes to the system stay in memory.
 layers=$work/layers
 mkdir -p $layers
@@ -16,12 +17,15 @@ for dir in etc usr var; do
     mkdir -p $layers/$dir/{upper,work}
     mount -t overlay -o "lowerdir=/$dir,upperdir=$layers/$dir/upper,workdir=$layers/$dir/work" overlay /$dir || exit 1
 done
-# The VM cannot read these files of the host. dpkg creates new ones.
-rm -f /var/lib/dpkg/{lock,lock-frontend,triggers/Lock}
+# The packages of the host, from run.sh.
+mount -t tmpfs tmpfs /var/lib/dpkg
+tar -xf "$here/../../target/vm/dpkg.tar" -C /var/lib || exit 1
 # Not needed here, and slow.
 rm -f /etc/dpkg/dpkg.cfg.d/needrestart
 # On some distributions, this service empties /tmp.
 ln -sf /dev/null /etc/systemd/system/systemd-tmpfiles-setup.service
+# Takes seconds, and reads the libraries of the host.
+ln -sf /dev/null /etc/systemd/system/ldconfig.service
 # These jobs of the host would lock the list of packages.
 for unit in apt-daily apt-daily-upgrade; do
     ln -sf /dev/null /etc/systemd/system/$unit.timer
@@ -92,7 +96,7 @@ with_bpf() { in_systemd umount /sys/kernel/security/lsm; }
 allowed "control: /tmp is not blocked" dropped
 allowed "control: a web server can add a cron job" cron_job /usr/local/sbin/nginx
 
-if [ "$part" = install ]; then
+if runs ready; then
 
 echo "== system that is not ready"
 without_bpf
@@ -131,6 +135,9 @@ allowed "update" installed
 allowed "service" is_active
 allowed "service after a reboot" is_enabled
 allowed "removal" purged
+
+fi
+if runs masked; then
 
 echo "== installation that is interrupted"
 mkdir $work/bin
@@ -174,6 +181,9 @@ denied "disabled service" is_active
 denied "disabled service after a reboot" is_enabled
 allowed "removal" purged
 
+fi
+if runs by-hand; then
+
 by_hand() {
     install -D -m 755 "$torju" /usr/local/sbin/torju
     cp "$here/../../dist/torju.service" /etc/systemd/system/
@@ -212,7 +222,8 @@ allowed "the package is used" running_program /usr/sbin/torju
 allowed "service after a reboot" is_enabled
 allowed "removal" purged
 
-else
+fi
+if runs old; then
 
 echo "== update from 0.1.0"
 allowed "installation of 0.1.0" old_installed
@@ -232,6 +243,11 @@ allowed "installation after a removal" installed
 allowed "service" is_active
 allowed "service after a reboot" is_enabled
 allowed "removal" purged
+
+fi
+if runs journal; then
+
+echo "== update from 0.1.0 with an empty journal"
 allowed "installation of 0.1.0" old_installed
 in_systemd systemctl disable --now torju 2>/dev/null
 hold
@@ -266,6 +282,9 @@ allowed "it prints the kernel parameter" grep -q 'lsm=lockdown,capability,yama,i
 allowed "service after a reboot" is_enabled
 with_bpf
 allowed "removal" purged
+
+fi
+if runs update; then
 
 echo "== installation"
 allowed "installation" installed

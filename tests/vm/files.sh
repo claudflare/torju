@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Checks which files a service can change.
+#
+# Usage: files.sh TORJU_BINARY [default|own|unchanged] [BTRFS_TOOLS]
 source "$(dirname "$0")/lib.sh"
+part=${2:-}
 
 # The modules of a downloaded kernel cannot be found below the overlay on /usr.
 modprobe -a loop btrfs 2>/dev/null
@@ -121,6 +124,8 @@ harmless() {
     allowed "deep directories" as_www_data "cd $home && for i in \$(seq 150); do mkdir deep && cd deep || exit 1; done; echo x >x"
 }
 
+if runs default; then
+
 echo "== control: every attack works without the agent"
 each allowed
 harmless
@@ -203,6 +208,9 @@ allowed "one event for creating it" key_events 2
 denied "cron job of a web server that an application started" as_app "$nginx -c 'echo job >/etc/cron.d/evil; exit \$?'"
 stop
 
+fi
+if runs own; then
+
 echo "== own list, applications restricted"
 deep=/srv/user/app/$(printf 'd/%.0s' $(seq 100))
 touch /srv/bound /srv/other
@@ -262,6 +270,9 @@ allowed "default entries, which are replaced" as_service "echo job >/etc/cron.d/
 allowed "tool" as_service "curl --version"
 allowed "directory that would contain an entry" as_service "mkdir /srv/none && rmdir /srv/none"
 stop
+
+fi
+if runs unchanged; then
 
 echo "== files that do not change"
 reset
@@ -347,7 +358,7 @@ umount /srv/shell
 echo "== btrfs"
 # A new subvolume can have the device and inode numbers of one that was deleted, even if
 # files of the old one are still open.
-tools=${2:-}/root
+tools=${3:-}/root
 subvolume=/srv/btrfs/app
 # Ubuntu 24.04 has them in /bin, /sbin and /lib, and newer distributions in /usr.
 with_tools() {
@@ -363,7 +374,7 @@ prepare_btrfs() {
         btrfs subvolume snapshot $subvolume /srv/btrfs/copy
 }
 change_config() { as_service "echo x >>$subvolume/etc/config"; }
-if [ -z "${2:-}" ]; then
+if [ -z "${3:-}" ]; then
     echo "skip  btrfs, whose tools are only downloaded with apt"
 elif ! prepare_btrfs; then
     fail "btrfs can be used"
@@ -383,6 +394,9 @@ else
     umount /srv/btrfs
 fi
 
+fi
+if runs default; then
+
 echo "== off"
 reset
 printf '[builtin]\nservice-files = "off"\n' >$work/config.toml
@@ -390,5 +404,7 @@ start --config $work/config.toml
 allowed "cron job" as_service "echo job >/etc/cron.d/evil"
 denied "tool" as_service "curl --version"
 stop
+
+fi
 
 finish
