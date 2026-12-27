@@ -24,6 +24,32 @@ project follows [Semantic Versioning](https://semver.org).
   either. Set `unresolvable-path` to `"alert"`, and `memfd` too if the huge pages are in a
   memfd. Both settings apply to all programs.
 
+## [0.3.0] - 2026-12-27
+
+**This version blocks more, even if you have set `unresolvable-path` to `"off"`:**
+programs with a path over 4096 bytes, or more than 128 directory levels deep, can no
+longer run. **If you filter events by rule**, note that such programs below `/tmp`,
+`/var/tmp` and `/dev/shm` are now reported as `world-writable-dirs` instead of
+`unresolvable-path`.
+
+If you have changed the configuration, `apt` can ask what to do with it. The default
+answer keeps yours, and the new behaviour is active anyway.
+
+### Changed
+
+- Programs with a path over 4096 bytes, or more than 128 directory levels deep, are always
+  blocked and reported, even if `unresolvable-path` is set to `"alert"` or `"off"`. No
+  rule can allow them. With the default setting, they were blocked before. The setting
+  still applies to filesystems that were unmounted while in use.
+- If another rule blocks such a program too, the event names that rule instead of
+  `unresolvable-path`.
+
+### Fixed
+
+- With `unresolvable-path` set to `"alert"` or `"off"`, very deep directories and very
+  long paths were a way around the other rules: programs below `/tmp` or another blocked
+  directory could run, and so could the tools that `service-tools` blocks.
+
 ## [0.2.0] - 2026-12-26
 
 **This version blocks more by default**, see `service-files` below. If you have changed
@@ -121,7 +147,8 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/claudflare/torju/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/claudflare/torju/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/claudflare/torju/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/claudflare/torju/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/claudflare/torju/compare/v0.1.0...v0.1.1

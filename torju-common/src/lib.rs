@@ -33,8 +33,8 @@ pub const ACTION_BLOCK: u32 = 3;
 /// The rule does not apply to callers marked in the `TRUSTED_CALLERS` map.
 pub const FLAG_EXEMPT_TRUSTED_CALLERS: u32 = 1;
 
-/// Directory levels checked above a file. Programs that are deeper count as
-/// unresolvable, and files that services change as not protected.
+/// Directory levels checked above a file. Programs that are deeper are always
+/// blocked, and files that services change count as not protected.
 pub const MAX_DIRECTORY_DEPTH: usize = 128;
 
 /// Rule id reported when the kernel could not resolve the program's path.

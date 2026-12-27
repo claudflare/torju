@@ -14,6 +14,11 @@ payload() { python3 $work/payload.py "$@"; }
 for dir in /tmp /var/tmp /dev/shm /opt /mnt; do cp /usr/bin/true $dir/x; done
 printf '#!/bin/sh\nexit 0\n' >/tmp/script; chmod +x /tmp/script
 ln -s /tmp/x /opt/link
+# Deeper than the agent looks for the directory of a rule.
+deep=$(printf '/d%.0s' $(seq 130))
+for dir in /tmp /opt; do mkdir -p $dir$deep; cp /usr/bin/true $dir$deep/x; done
+cp /bin/busybox /tmp$deep/
+mkdir -m 777 /tmp/user
 
 bundle=/run/torju-bundle
 mkdir -p $bundle/rootfs/bin
@@ -41,7 +46,7 @@ sed 's|"/bin/busybox", "true"|"/ld-linux-x86-64.so.2", "--library-path", "/lib",
 loader_in_bind_mount() { as_user unshare -rm sh -c 'mount --rbind /tmp /mnt && "$0" /mnt/x' $loader; }
 loader_in_chroot() {
     as_user unshare -rm sh -c 'mount --rbind /tmp /mnt/jail/tmp-of-host &&
-        chroot /mnt/jail /ld-linux-x86-64.so.2 --library-path /lib /tmp-of-host/x'
+        chroot /mnt/jail /ld-linux-x86-64.so.2 --library-path /lib "/tmp-of-host$0"' "${1:-/x}"
 }
 # Whether cat, started by this command, can run the code of the library /tmp/x.so. The exit
 # status does not tell, because the loader ignores a library that it cannot preload. It can
@@ -91,7 +96,13 @@ allowed "script" /tmp/script
 allowed "deleted file" payload deleted /tmp
 allowed "memfd as root" payload memfd x
 allowed "memfd as user" as_user python3 $work/payload.py memfd x
-allowed "path longer than PATH_MAX" payload long_path /opt
+for dir in /tmp /opt; do
+    allowed "path longer than PATH_MAX below $dir" payload long_path $dir
+    allowed "130 directories below $dir" $dir$deep/x
+done
+allowed "path longer than PATH_MAX as user" as_user python3 $work/payload.py long_path /tmp/user
+allowed "path longer than PATH_MAX, 130 directories" as_user python3 $work/payload.py long_path /tmp/user 130
+allowed "130 directories below a chroot to /tmp" in_chroot /tmp $deep/busybox
 allowed "container" container
 allowed "symbolic link" /opt/link
 allowed "relative path" sh -c 'cd /tmp && exec ./x'
@@ -118,9 +129,16 @@ allowed "loader with a library in /tmp" loads_library $loader --preload /tmp/x.s
 allowed "ldd in /tmp" ldd /tmp/x
 for name in $other_loader_names; do allowed "loader named $name" /opt/$name /tmp/x; done
 allowed "loader with an unmounted filesystem" payload unmounted /opt $loader
+for dir in /tmp /opt; do
+    allowed "loader, 130 directories below $dir" $loader $dir$deep/x
+    allowed "loader, path longer than PATH_MAX below $dir" payload long_path $dir 25 $loader
+done
+allowed "loader, path longer than PATH_MAX, 130 directories" as_user python3 $work/payload.py long_path /tmp/user 130 $loader
+allowed "loader in a chroot, 130 directories below /tmp" loader_in_chroot $deep/x
 for kind in huge_pages huge_pages_shared huge_pages_memfd; do
     allowed "executable $kind through the loader" in_loader $kind
 done
+allowed "unmounted filesystem below /opt" payload unmounted /opt
 
 echo "== default policy"
 start
@@ -149,6 +167,9 @@ denied "memfd as root" payload memfd x
 denied "memfd as user" as_user python3 $work/payload.py memfd x
 denied "memfd named like a system program" payload memfd /usr/bin/true
 denied "path longer than PATH_MAX" payload long_path /opt
+denied "path longer than PATH_MAX, 130 directories" payload long_path /tmp 130
+denied "130 directories below /opt" /opt$deep/x
+denied "130 directories below a chroot to /tmp" in_chroot /tmp $deep/busybox
 logged "event for /tmp" '"action":"block","rule":"world-writable-dirs","path":"/tmp/x"'
 logged "event for a user" '"path":"/tmp/x".*"uid":65534'
 logged "event for memfd" '"rule":"memfd","path":"/memfd:x \(deleted\)".*"comm":"python3"'
@@ -338,6 +359,53 @@ start --config $work/config.toml
 allowed "executable memfd with huge pages" in_loader huge_pages_memfd
 denied "/tmp is still blocked, directly" /tmp/x
 stop
+
+# Programs that are too deep, or whose path is too long, are always blocked and reported.
+# If something still leads to a rule that blocks them, the event names that rule.
+for mode in alert off; do
+    echo "== unresolvable-path = \"$mode\""
+    printf '[builtin]\nunresolvable-path = "%s"\n' $mode >$work/config.toml
+    start --config $work/config.toml
+    denied "130 directories below /tmp" /tmp$deep/x
+    denied "130 directories below /tmp as a user" as_user /tmp$deep/x
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"/tmp/d/d/'
+    denied "130 directories below /opt" /opt$deep/x
+    logged "event for /opt" '"action":"block","rule":"unresolvable-path","path":"/opt/d/d/'
+
+    denied "path longer than PATH_MAX below /tmp" payload long_path /tmp
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"",.*"uid":0'
+    denied "path longer than PATH_MAX below /tmp as a user" as_user python3 $work/payload.py long_path /tmp/user
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"",.*"uid":65534'
+    denied "path longer than PATH_MAX below /opt" payload long_path /opt
+    logged "event for /opt" '"action":"block","rule":"unresolvable-path","path":"",.*"comm":"python3".*"uid":0'
+
+    denied "path longer than PATH_MAX, 130 directories" as_user python3 $work/payload.py long_path /tmp/user 130
+    logged "event for it" '"action":"block","rule":"unresolvable-path","path":"",.*"uid":65534'
+    denied "130 directories below a chroot to /tmp" in_chroot /tmp $deep/busybox
+    logged "event for it" '"action":"block","rule":"unresolvable-path","path":"/d/d/.*"uid":65534'
+
+    loader_denied "loader, 130 directories below /tmp" world-writable-dirs /tmp$deep/x $loader /tmp$deep/x
+    loader_denied "loader, 130 directories below /opt" unresolvable-path /opt$deep/x $loader /opt$deep/x
+    loader_denied "loader, path longer than PATH_MAX below /tmp" world-writable-dirs "" payload long_path /tmp 25 $loader
+    loader_denied "loader, path longer than PATH_MAX below /opt" unresolvable-path "" payload long_path /opt 25 $loader
+    loader_denied "loader, path longer than PATH_MAX, 130 directories" unresolvable-path "" \
+        as_user python3 $work/payload.py long_path /tmp/user 130 $loader
+    loader_denied "loader in a chroot, 130 directories below /tmp" unresolvable-path /tmp-of-host$deep/x \
+        loader_in_chroot $deep/x
+
+    # The setting applies to everything else.
+    allowed "unmounted filesystem" payload unmounted /opt
+    [ $mode = off ] || logged "alert for it" '"action":"alert","rule":"unresolvable-path","path":"/x"'
+    allowed "unmounted filesystem through the loader" payload unmounted /opt $loader
+    allowed "no room left to resolve paths" payload fill_scratch
+    denied "program in /tmp" /tmp/x
+    logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs","path":"",.*"comm":"bash"'
+    allowed "program in /opt" /opt/x
+    loader_denied "program in /tmp through the loader" world-writable-dirs "" $loader /tmp/x
+    allowed "program in /opt through the loader" $loader /opt/x
+    known_gap "memfd" payload memfd x
+    stop
+done
 
 echo "== many events"
 start --config /dev/null

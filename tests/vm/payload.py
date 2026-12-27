@@ -7,6 +7,7 @@ replace this process with /usr/bin/true.
 import ctypes
 import mmap
 import os
+import struct
 import subprocess
 import sys
 
@@ -78,15 +79,27 @@ def deleted(directory):
     os.execve(fd, ["true"], {})
 
 
-def long_path(directory):
-    """Run a file whose absolute path is longer than PATH_MAX."""
+def enter_long_path(directory, levels=25):
+    """Change to a directory whose absolute path is longer than PATH_MAX."""
+    name = "d" * (5000 // levels)
     os.chdir(directory)
-    for _ in range(25):
-        os.makedirs("d" * 200, exist_ok=True)
-        os.chdir("d" * 200)
+    for _ in range(levels):
+        os.makedirs(name, exist_ok=True)
+        os.chdir(name)
+
+
+def long_path(directory, levels="25", loader=None):
+    """Run a file whose absolute path is longer than PATH_MAX, directly or through the
+    dynamic loader."""
+    enter_long_path(directory, int(levels))
     with open("x", "wb") as f:
         f.write(read_true())
     os.chmod("x", 0o755)
+    if loader:
+        # Not "./x": glibc's loader crashes if the path of the current directory is too long.
+        fd = os.open("x", os.O_RDONLY)
+        os.set_inheritable(fd, True)
+        os.execv(loader, [loader, f"/proc/self/fd/{fd}"])
     os.execve("./x", ["x"], {})
 
 
@@ -116,6 +129,50 @@ def unmounted(directory, loader=None):
         os.set_inheritable(fd, True)
         os.execv(loader, [loader, f"/proc/self/fd/{fd}"])
     os.execve(fd, ["x"], {})
+
+
+def long_mount(directory, program, *arguments):
+    """Run a program that is mounted on a path longer than PATH_MAX."""
+    enter_long_path(directory)
+    open("mounted", "w").close()
+    bind = 0x1000
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.mount(program.encode(), b"mounted", None, bind, None) < 0:
+        sys.exit("mount failed")
+    os.execve("./mounted", ["mounted", *arguments], {})
+
+
+def fill_scratch():
+    """Leave the agent no room to resolve a path, as very many threads would."""
+    update_elem, get_next_id, get_fd_by_id, get_info = 2, 12, 14, 15
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def bpf(command, attributes):
+        buffer = ctypes.create_string_buffer(attributes, 128)
+        return libc.syscall(321, command, buffer, 128), buffer
+
+    found, map_id = False, 0
+    while True:
+        result, buffer = bpf(get_next_id, struct.pack("II", map_id, 0))
+        if result < 0:
+            break
+        map_id = struct.unpack_from("I", buffer, 4)[0]
+        fd, _ = bpf(get_fd_by_id, struct.pack("I", map_id))
+        info = ctypes.create_string_buffer(256)
+        bpf(get_info, struct.pack("IIQ", fd, 256, ctypes.addressof(info)))
+        _, _, _, value_size, max_entries, _, name = struct.unpack_from("6I16s", info)
+        if name.rstrip(b"\0") != b"SCRATCH":
+            continue
+        found = True
+        value = ctypes.create_string_buffer(value_size)
+        for i in range(max_entries):
+            key = ctypes.c_uint64(0xFFFFFFFF << 32 | i)
+            addresses = ctypes.addressof(key), ctypes.addressof(value)
+            result, _ = bpf(update_elem, struct.pack("IIQQQ", fd, 0, *addresses, 0))
+            if result < 0:
+                sys.exit(f"entry {i}: {os.strerror(ctypes.get_errno())}")
+    if not found:
+        sys.exit("the map was not found")
 
 
 def exchange(first, second):

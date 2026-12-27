@@ -101,15 +101,18 @@ pub fn is_interpreter(bprm: *const u8) -> bool {
     executed != current
 }
 
+/// What [`file_path`] returns if the path does not fit: `-ENAMETOOLONG`.
+pub const PATH_TOO_LONG: i64 = -36;
+
 /// Writes the path of `file` to `buf`, NUL-terminated. Returns its length
-/// without the NUL, or `None` if it cannot be resolved.
+/// without the NUL, [`PATH_TOO_LONG`], or zero if there is no path.
 ///
 /// # Safety
 ///
 /// `file` must come from [`program_file`] or be an argument of the hook, so that the
 /// verifier knows its type. It must not be null, and `buf` must be writable.
 #[inline(always)]
-pub unsafe fn file_path(file: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> Option<u32> {
+pub unsafe fn file_path(file: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> i64 {
     // SAFETY: the verifier checks that this is a `struct path *`.
     let len = unsafe {
         bpf_d_path(
@@ -121,9 +124,11 @@ pub unsafe fn file_path(file: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> Optio
     // SAFETY: `buf` is valid.
     if len > 1 && unsafe { (*buf)[0] } == b'/' {
         // The returned length includes the NUL.
-        Some(len as u32 - 1)
+        len - 1
+    } else if len == PATH_TOO_LONG {
+        PATH_TOO_LONG
     } else {
-        None
+        0
     }
 }
 

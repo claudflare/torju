@@ -214,6 +214,11 @@ protection applies, which blocks by default. This covers paths and directory
 trees that are too long to check, and filesystems that were unmounted while in
 use, whose files have no real path any more.
 
+Paths and directory trees that are too long are blocked whatever the setting is. Anyone
+can create them, and they would hide a program from the other rules. The setting still
+matters for unmounted filesystems, which some container runtimes need, and if the table
+of path buffers is full. Without a path, the rules that are known by inode still apply.
+
 The agent does the opposite: a rule it cannot use is reported and skipped, and
 the others still apply. What a path refers to can change at any time, so
 otherwise replacing one directory could disable all protection at the next start.
