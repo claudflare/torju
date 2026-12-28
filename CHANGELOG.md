@@ -35,6 +35,7 @@ project follows [Semantic Versioning](https://semver.org).
   and logged like other lost events.
 - `torju check` printed control characters in names, so that a terminal could act on them.
 - Events about the root directory had an empty `path`. It is now `/`.
+- An update of the Debian package restarted Torju even if `policy-rc.d` forbids that.
 
 ## [0.3.0] - 2026-12-27
 

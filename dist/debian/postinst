@@ -74,7 +74,7 @@ EOF
 esac
 
 if systemctl --quiet is-active torju.service; then
-    systemctl restart torju.service || true
+    deb-systemd-invoke restart torju.service || true
 elif ! systemctl --quiet is-enabled torju.service; then
     echo "The Torju service is disabled. To enable it: sudo systemctl enable --now torju"
     exit 0
