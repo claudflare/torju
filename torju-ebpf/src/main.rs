@@ -228,8 +228,9 @@ fn decide(file: *const u8, service: impl FnOnce(*const Scratch) -> RuleValue) ->
     if rule.action == ACTION_BLOCK {
         // Without `black_box`, the compiler can compute the result by negating the
         // comparison. The verifier does not follow that, and refuses the program because
-        // the result could be anything.
-        black_box(-EPERM)
+        // the result could be anything. It has to be 64 bits: the value is passed on the
+        // stack, and the verifier only remembers smaller ones in some places there.
+        black_box(-i64::from(EPERM)) as i32
     } else {
         0
     }
