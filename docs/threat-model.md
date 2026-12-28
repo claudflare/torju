@@ -104,5 +104,9 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   that `trusted-runtimes` does not list. Their containers then do not start.
 - After a file, directory or link named by a rule is replaced, it can take two
   seconds until the rule fully applies again.
+- Other security tools can report that Torju opens `/etc/shadow` and `/etc/sudoers`, as
+  Falco does with its rule "Read sensitive file untrusted". This happens when Torju
+  starts and when one of these files is replaced, for example by `passwd`. Torju only
+  opens them with `O_PATH`, to identify them, and never reads them.
 - The agent keeps the files and directories of rules open, so a filesystem that contains
   one cannot be unmounted while it runs, except with `umount --lazy`.

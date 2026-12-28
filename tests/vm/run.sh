@@ -43,7 +43,12 @@ fi
 tests=(scenarios services files)
 run_vm scenarios scenarios.sh &
 run_vm services services.sh &
-run_vm files files.sh &
+btrfs=
+if command -v apt-get >/dev/null; then
+    btrfs=$PWD/target/vm/btrfs
+    tests/vm/fetch-btrfs.sh "$btrfs"
+fi
+run_vm files files.sh "$btrfs" &
 if [ -z "${SKIP_PHP:-}" ]; then
     tests+=(php-fpm php-apache)
     php=$PWD/target/vm/php

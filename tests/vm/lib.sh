@@ -43,6 +43,30 @@ start() {
 }
 stop() { kill $agent; wait $agent; }
 
+tracing=/sys/kernel/tracing
+# Records which files the agent opens from now on, except directories. inotify and
+# fanotify do not report files that are opened with O_PATH.
+watch_opens() {
+    local directory
+    directory=$(python3 -c 'import os; print(os.O_DIRECTORY)')
+    [ -e $tracing/trace ] || mount -t tracefs tracefs $tracing
+    [ -e $tracing/events/torju ] && echo 0 >$tracing/events/torju/opens/enable
+    echo 'p:torju/opens do_sys_openat2 name=+0($arg2):ustring flags=+0($arg3):x64' >$tracing/kprobe_events &&
+        echo "common_pid == $agent && !(flags & $directory)" >$tracing/events/torju/opens/filter &&
+        echo >$tracing/trace &&
+        echo 1 >$tracing/events/torju/opens/enable ||
+        fail "the files that the agent opens can be recorded"
+}
+# The last part of their paths, because the agent opens one part after the other.
+opened() { sed -n 's/.* name="\{0,1\}\([^"]*\)"\{0,1\} flags=.*/\1/p' $tracing/trace; }
+opened_times() { [ "$(opened | grep -cxF -- "$1")" = "$2" ]; }
+# Shows what was opened if there is something.
+nothing_opened() {
+    local name=$1 names
+    names=$(opened | sort | uniq -c)
+    if [ -z "$names" ]; then pass "$name"; else fail "$name, but these were, with the number of times:"; echo "$names"; fi
+}
+
 finish() {
     echo
     if [ $failures = 0 ]; then echo "ALL SCENARIOS PASSED"; else echo "$failures SCENARIOS FAILED"; exit 1; fi
