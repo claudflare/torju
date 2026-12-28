@@ -16,6 +16,9 @@ project follows [Semantic Versioning](https://semver.org).
   another one. Services could then change files in it that `service-files` lists.
 - On Linux 7.4, `service-files` did not work, and Torju only said so in its log. The
   other protections were not affected.
+- If a rule that blocks leads to an essential program such as `bash` or `systemctl`, for
+  example through a link, Torju ignores it. After an upgrade replaced that program, the
+  rule did apply, and blocked it for the whole machine.
 
 ## [0.3.0] - 2026-12-27
 

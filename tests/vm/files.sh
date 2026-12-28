@@ -293,6 +293,7 @@ echo "== files that do not change, own rules"
 # Files that the agent looks at, but does not use.
 cp /usr/bin/true /srv/runtime && chmod 777 /srv/runtime
 touch /srv/shell && mount --bind "$(readlink -f /bin/sh)" /srv/shell
+ln -s /usr/bin/systemctl /srv/essential
 cp /usr/bin/true /srv/blocked
 cp /usr/bin/true /srv/replaced
 ln /srv/replaced /srv/other-name
@@ -303,6 +304,10 @@ trusted-runtimes = ["/usr/bin/runc", "/srv/runtime"]
 [[rule]]
 name = "essential"
 path = "/srv/shell"
+action = "block"
+[[rule]]
+name = "essential-link"
+path = "/srv/essential"
 action = "block"
 [[rule]]
 name = "blocked"
@@ -322,6 +327,12 @@ sleep 2.5
 allowed "a program that was replaced is opened once" opened_times blocked 1
 denied "program that was replaced, by another name" /srv/other-name
 allowed "essential program" /bin/sh -c true
+allowed "essential program behind a link" /srv/essential --version
+# As a package upgrade does it.
+cp -p /usr/bin/systemctl /usr/bin/systemctl.new && mv -f /usr/bin/systemctl.new /usr/bin/systemctl
+sleep 2.5
+allowed "essential program that was replaced" /usr/bin/systemctl --version
+allowed "it is not opened" opened_times systemctl 0
 stop
 umount /srv/shell
 

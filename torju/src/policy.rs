@@ -471,11 +471,9 @@ impl Policy {
     }
 }
 
-/// Canonical paths of the programs that rules never block.
-pub fn essential_programs() -> impl Iterator<Item = PathBuf> {
-    ESSENTIAL_PROGRAMS
-        .iter()
-        .filter_map(|program| Path::new(program).canonicalize().ok())
+/// The programs that rules never block. Their paths can lead through links.
+pub fn essential_programs() -> impl Iterator<Item = &'static Path> {
+    ESSENTIAL_PROGRAMS.iter().map(Path::new)
 }
 
 pub fn kernel_action(action: Action) -> u32 {
