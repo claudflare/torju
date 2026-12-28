@@ -455,8 +455,9 @@ fn executable_file(task: *const u8) -> Option<*const u8> {
 /// `ld-linux-x86-64.so.2 /tmp/x`. After a normal start, its executable is the program,
 /// even though the kernel also maps the loader.
 ///
-/// The name is that of the file itself, whatever link, mount or root directory leads to
-/// it. So this also works in containers.
+/// The name is that of the file itself, whatever symbolic link, mount or root directory
+/// leads to it. So this also works in containers. Other programs may have a name that
+/// starts with `ld-` too, so these are the names that loaders really have.
 #[inline(always)]
 pub fn is_started_by_loader() -> bool {
     let Some(dentry) = executable_file(current_task()).and_then(file_dentry) else {
@@ -466,8 +467,12 @@ pub fn is_started_by_loader() -> bool {
     read_name(dentry, &mut name)
         && matches!(
             name,
-            // glibc, also older versions such as `ld-2.31.so`, and musl.
-            [b'l', b'd', b'-', ..]
+            // glibc: `ld-linux-x86-64.so.2`, or `ld-2.31.so` in older versions.
+            [b'l', b'd', b'-', b'l', b'i', b'n', b'u', b'x', ..]
+                | [b'l', b'd', b'-', b'2', b'.', ..]
+                // musl and uClibc.
+                | [b'l', b'd', b'-', b'm', b'u', b's', b'l', b'-', ..]
+                | [b'l', b'd', b'-', b'u', b'C', b'l', b'i', b'b', b'c', ..]
                 // Other names of glibc's loader.
                 | [b'l', b'd', b'.', b's', b'o', ..]
                 | [b'l', b'd', b'6', b'4', b'.', b's', b'o', ..]

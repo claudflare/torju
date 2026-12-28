@@ -39,6 +39,22 @@ logged() {
     fail "$name (no event matching $pattern)"
 }
 
+# Like `denied`, for the loader. Also expects a new event with this rule and path from the
+# loader, because the check could otherwise pass for an unrelated reason. The variable `comm`
+# is the start of the loader's name, if it is not `ld-`.
+loader_denied() {
+    local name=$1 rule=$2 path=$3 seen pattern
+    shift 3
+    seen=$(wc -l <$work/events)
+    if "$@" >/dev/null 2>&1; then fail "$name (was allowed)"; return; fi
+    pattern="\"event\":\"exec\",\"action\":\"block\",\"rule\":\"$rule\",\"path\":\"$path\".*\"comm\":\"${comm:-ld-}"
+    for _ in $(seq 30); do
+        tail -n +$((seen + 1)) $work/events | grep -E "$pattern" >/dev/null && { pass "$name"; return; }
+        sleep 0.1
+    done
+    fail "$name (no new event matching $pattern)"
+}
+
 start() {
     : >$work/events
     "$torju" "$@" run >$work/events 2>$work/log &

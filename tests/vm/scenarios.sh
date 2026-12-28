@@ -33,9 +33,13 @@ container() { runc run --no-pivot --bundle "${1:-$bundle}" torju-test; }
 loader=/lib64/ld-linux-x86-64.so.2
 library() { $loader --list /usr/bin/python3 | awk -v name="$1" '$1 == name { print $3 }'; }
 cp "$(library libm.so.6)" /tmp/x.so
-cp $loader /opt/ld-test.so
-other_loader_names="ld.so.1 ld64.so.2 libc.so"
+cp $loader /opt/ld-2.31.so
+other_loader_names="ld.so.1 ld64.so.2 libc.so ld-musl-x86_64.so.1 ld-uClibc.so.0"
 for name in $other_loader_names libc.so.6; do cp $loader /opt/$name; done
+# Not loaders, only their names start in a similar way.
+not_loaders="ld-tool ld-2to3 ld-linker ld-music"
+for name in $not_loaders; do cp /usr/bin/cat /opt/$name; done
+preloads_library() { LD_PRELOAD=/tmp/x.so "$1" /proc/self/maps | grep ' r-xp .* /tmp/x\.so$' >/dev/null; }
 # The loader itself must be outside of /tmp, or it would be blocked instead of the program.
 loader_bundle=/run/torju-loader-bundle
 mkdir -p $loader_bundle/rootfs/lib $loader_bundle/rootfs/tmp /mnt/jail/lib /mnt/jail/tmp-of-host
@@ -60,22 +64,6 @@ in_loader() { $loader /usr/bin/python3 $work/payload.py "$@"; }
 echo 16 >/proc/sys/vm/nr_hugepages
 # Whether the kernel has at least this version.
 kernel_is() { [ "$(printf '%s\n' "$1" "$(uname -r)" | sort -V | head -1)" = "$1" ]; }
-
-# Like `denied`, for the loader. Also expects a new event with this rule and path from the
-# loader, because the check could otherwise pass for an unrelated reason. The variable `comm`
-# is the start of the loader's name, if it is not `ld-`.
-loader_denied() {
-    local name=$1 rule=$2 path=$3 seen pattern
-    shift 3
-    seen=$(wc -l <$work/events)
-    if "$@" >/dev/null 2>&1; then fail "$name (was allowed)"; return; fi
-    pattern="\"event\":\"exec\",\"action\":\"block\",\"rule\":\"$rule\",\"path\":\"$path\".*\"comm\":\"${comm:-ld-}"
-    for _ in $(seq 30); do
-        tail -n +$((seen + 1)) $work/events | grep -E "$pattern" >/dev/null && { pass "$name"; return; }
-        sleep 0.1
-    done
-    fail "$name (no new event matching $pattern)"
-}
 
 # Without these, a "denied" check below could pass for an unrelated reason.
 mkdir -p /tmp/ci /tmp/fake/tmp/ci
@@ -126,11 +114,12 @@ allowed "loader with a memfd" payload memfd_in_loader $loader
 allowed "loader with a symbolic link" $loader /opt/link
 allowed "loader with a bind mount of /tmp" loader_in_bind_mount
 allowed "loader in a chroot that contains /tmp" loader_in_chroot
-allowed "copy of the loader" /opt/ld-test.so /tmp/x
+allowed "copy of the loader" /opt/ld-2.31.so /tmp/x
 allowed "loader in a container" container $loader_bundle
 allowed "loader with a library in /tmp" loads_library $loader --preload /tmp/x.so
 allowed "ldd in /tmp" ldd /tmp/x
 for name in $other_loader_names; do allowed "loader named $name" /opt/$name /tmp/x; done
+for name in $not_loaders; do allowed "program named $name with a library in /tmp" preloads_library /opt/$name; done
 allowed "loader with an unmounted filesystem" payload unmounted /opt $loader
 for dir in /tmp /opt; do
     allowed "loader, 130 directories below $dir" $loader $dir$deep/x
@@ -189,12 +178,16 @@ loader_denied "memfd" memfd '/memfd:x \(deleted\)' payload memfd_in_loader $load
 loader_denied "symbolic link to /tmp" world-writable-dirs /tmp/x $loader /opt/link
 loader_denied "bind mount of /tmp" world-writable-dirs /mnt/x loader_in_bind_mount
 loader_denied "chroot that contains /tmp" world-writable-dirs /tmp-of-host/x loader_in_chroot
-loader_denied "copy of the loader" world-writable-dirs /tmp/x /opt/ld-test.so /tmp/x
+loader_denied "copy of the loader" world-writable-dirs /tmp/x /opt/ld-2.31.so /tmp/x
 loader_denied "/tmp of a container" world-writable-dirs /tmp/x container $loader_bundle
 loader_denied "library in /tmp" world-writable-dirs '/tmp/x\.so' loads_library $loader --preload /tmp/x.so
 loader_denied "ldd in /tmp" world-writable-dirs /tmp/x ldd /tmp/x
 for name in $other_loader_names; do
-    comm=$name loader_denied "loader named $name" world-writable-dirs /tmp/x /opt/$name /tmp/x
+    # The kernel cuts it to 15 characters.
+    comm=${name:0:15} loader_denied "loader named $name" world-writable-dirs /tmp/x /opt/$name /tmp/x
+done
+for name in $not_loaders; do
+    allowed "program named $name, which is not a loader" preloads_library /opt/$name
 done
 loader_denied "unmounted filesystem" unresolvable-path /x payload unmounted /opt $loader
 allowed "program whose preloaded library is blocked" $loader --preload /tmp/x.so /usr/bin/true
