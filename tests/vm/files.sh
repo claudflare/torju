@@ -327,13 +327,18 @@ umount /srv/shell
 echo "== btrfs"
 # A new subvolume can have the device and inode numbers of one that was deleted, even if
 # files of the old one are still open.
-tools=${2:-}/root/usr
+tools=${2:-}/root
 subvolume=/srv/btrfs/app
-with_libraries() { LD_LIBRARY_PATH=$tools/lib/$(uname -m)-linux-gnu "$@"; }
-btrfs() { with_libraries "$tools/bin/btrfs" -q "$@"; }
+# Ubuntu 24.04 has them in /bin, /sbin and /lib, and newer distributions in /usr.
+with_tools() {
+    local libraries=lib/$(uname -m)-linux-gnu
+    env "PATH=$tools/usr/bin:$tools/usr/sbin:$tools/bin:$tools/sbin:$PATH" \
+        "LD_LIBRARY_PATH=$tools/usr/$libraries:$tools/$libraries" "$@"
+}
+btrfs() { with_tools btrfs -q "$@"; }
 prepare_btrfs() {
     truncate -s 300M /srv/disk && mkdir /srv/btrfs &&
-        with_libraries "$tools/sbin/mkfs.btrfs" -q /srv/disk && mount -o loop /srv/disk /srv/btrfs &&
+        with_tools mkfs.btrfs -q /srv/disk && mount -o loop /srv/disk /srv/btrfs &&
         btrfs subvolume create $subvolume && mkdir $subvolume/etc && echo own >$subvolume/etc/config &&
         btrfs subvolume snapshot $subvolume /srv/btrfs/copy
 }
