@@ -83,24 +83,38 @@ With `/lib64/ld-linux-x86-64.so.2 /tmp/x`, the kernel starts the loader, which i
 The loader then maps `/tmp/x` itself. So `mmap_file` applies the same rules to every file
 that such a process maps as executable code. Both hooks share one function, so that their
 answers cannot differ. The kernel cannot tell a program from its libraries here, so the
-rules apply to both.
+rules apply to both. If a service started the loader, the rules for what services start
+apply too. Otherwise, a service that may start the loader could start everything with it.
 
 This only concerns processes whose executable is a loader. After a normal start, it is the
 program, even though the kernel also maps the loader. Checking every process would break
 software that unpacks its libraries to `/tmp`.
 
-The loader is recognised by the name of its file, such as `ld-*`. That name does not depend
-on links, mounts or the root directory, so this also works in containers, without a list of
-loaders to keep up to date. Whoever can copy or rename a loader can avoid this, but only
-where they could run their program directly.
+The loader is recognised by the name of its file, such as `ld-linux*` or `ld-musl-*`. That
+name does not depend on symbolic links, mounts or the root directory, so this also works in
+containers, without a list of loaders to keep up to date. Whoever can copy or rename a
+loader, or create a hard link to it, can avoid this, but only where they could run their
+program directly.
+
+Three things differ from a normal start:
+
+- A service that is started through the loader is not followed, because services are
+  recognised when the kernel starts them.
+- The exemption for `trusted-runtimes` does not apply, because the process that maps the
+  file is the loader and no longer the runtime.
+- `comm` in the event is the name of the thread that maps the file. At first this is the
+  name that the loader was started by, which can be that of a link, and a program can
+  change it.
 
 `mmap_file` also runs for memory without a file. The verifier of some kernels wrongly
 assumes that there is always one, and can remove a check for null. The program therefore
 also tries to read from the file.
 
-A file can also become executable later, through `mprotect`. glibc only does this for
-segments that were executable from the start. musl does it for a whole file that has text
-relocations, which is still a [known gap](threat-model.md#known-gaps).
+A file can also be mapped without the right to execute it, and become executable later
+through `mprotect`, which this hook does not see. This is still a
+[known gap](threat-model.md#known-gaps). When it relocates a program, glibc's loader only
+does this for segments that were executable from the start, but musl's does it for a whole
+file that has text relocations. A program that already runs can do it with any file.
 
 ### Follow what a service starts
 

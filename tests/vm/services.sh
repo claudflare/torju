@@ -60,7 +60,11 @@ under_another_path() { unshare -rm $nginx -c 'mount --bind /usr/bin/wget /usr/bi
 cp "$here/payload.py" $work/
 long_path() { unshare -rm $nginx -c "/usr/bin/python3 $work/payload.py long_mount /srv /usr/bin/curl --version; exit \$?"; }
 
+loader=$(ls /lib64/ld-linux-x86-64.so.2 /lib/ld-linux-aarch64.so.1 2>/dev/null)
+sh=$(readlink -f /bin/sh)
+
 echo "== control: everything works without the agent"
+allowed "loader" $nginx -c "$loader /bin/sh -c true && $loader /usr/bin/curl --version"
 allowed "service" $nginx -c 'curl --version && sh -c true'
 allowed "service in a directory given by a star" $remi -c 'curl --version'
 allowed "service that is a script" $script 'curl --version && sh -c true'
@@ -320,6 +324,51 @@ for mode in alert off; do
     logged "event for it" '"action":"block","rule":"service-tools","path":""'
     stop
 done
+
+for mode in alert off; do
+    echo "== shells blocked, service-tools = \"$mode\""
+    printf '[builtin]\nservice-shells = "block"\nservice-tools = "%s"\n' $mode >$work/config.toml
+    start --config $work/config.toml
+    denied "shell" $nginx -c '/bin/sh -c true; exit $?'
+    loader_denied "shell through the loader" service-shells "$sh" $nginx -c "$loader /bin/sh -c true; exit \$?"
+    loader_denied "shell through the loader, detached" service-shells "$sh" \
+        $nginx -c "(setsid $loader /bin/sh -c 'touch $work/detached') & wait; [ -e $work/detached ]"
+    seen=$(wc -l <$work/events)
+    allowed "tool through the loader" $nginx -c "$loader /usr/bin/curl --version"
+    allowed "other program through the loader" $nginx -c "$loader /usr/bin/true"
+    allowed "shell through the loader, outside of services" $loader /bin/sh -c true
+    if [ $mode = alert ]; then
+        logged "event for the tool" '"action":"alert","rule":"service-tools","path":"/usr/bin/curl".*"comm":"ld-'
+    fi
+    sleep 0.5
+    # One for each start, and none for the loader's own file when it is mapped.
+    expected=0; [ $mode = off ] || expected=2
+    allowed "$expected events for the loader itself" \
+        [ "$(tail -n +$((seen + 1)) $work/events | grep -c '"path":"[^"]*/ld-')" = $expected ]
+    stop
+done
+
+echo "== loader allowed for services, with an exception"
+cat >$work/config.toml <<EOF
+[builtin]
+service-apps = "alert"
+[[rule]]
+name = "loader-is-needed"
+path = "$(readlink -f $loader)"
+action = "allow"
+[[rule]]
+name = "wget-is-needed"
+path = "/usr/bin/wget"
+action = "allow"
+EOF
+start --config $work/config.toml
+loader_denied "tool through the loader" service-tools /usr/bin/curl $nginx -c "$loader /usr/bin/curl --version; exit \$?"
+allowed "exception through the loader" $nginx -c "$loader /usr/bin/wget --version"
+allowed "other program through the loader" $nginx -c "$loader /usr/bin/true"
+allowed "tool of an application through the loader" $node -c "$loader /usr/bin/curl --version"
+logged "event for it" '"action":"alert","rule":"service-tools","path":"/usr/bin/curl".*"comm":"ld-'
+known_gap "tool of a service that was started through the loader" $loader $nginx -c 'curl --version; exit $?'
+stop
 
 echo "== shells blocked, own service, exceptions"
 cat >$work/config.toml <<EOF

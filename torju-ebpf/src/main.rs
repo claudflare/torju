@@ -199,8 +199,10 @@ pub fn mmap_file(ctx: LsmContext) -> i32 {
     if kernel::file_inode(file).is_none() {
         return 0;
     }
-    // What services may start was checked when the loader was started.
-    decide(file, |_| NO_RULE)
+    decide(file, |key| {
+        // SAFETY: `decide` passes a map value as `check_loaded_by_service` needs it.
+        unsafe { check_loaded_by_service(file, key) }
+    })
 }
 
 /// Returns the kernel's answer to running `file`, a `struct file *` that the verifier
@@ -331,11 +333,10 @@ fn check(
 #[inline(always)]
 unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -> RuleValue {
     let mut rule = NO_RULE;
-    // SAFETY: `Scratch` starts with the same layout as the key. Values are only
-    // read, and the agent replaces them as a whole.
+    // SAFETY: `Scratch` starts with the same layout as the key.
     let key = unsafe { &*key.cast::<Key<[u8; RULE_PATH_LEN]>>() };
     let task = kernel::current_task_address();
-    // SAFETY: as above.
+    // SAFETY: the values are plain numbers.
     let state = unsafe { SERVICE_TASKS.get(&task) }.copied().unwrap_or(0);
     let active = state & ACTIVE_MASK;
     let mut starting = state >> STARTING_SHIFT;
@@ -351,25 +352,8 @@ unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -
 
     // An application may start its own program again, as Node.js does to use
     // several processors.
-    let inode = kernel::file_inode(file).unwrap_or(0);
-    let is_same_app =
-        active == CLASS_APP && inode != 0 && kernel::current_executable() == Some(inode);
-    if active != 0 && !is_same_app {
-        // SAFETY: as above.
-        unsafe {
-            if let Some(by_path) = SERVICE_RULES.get(key) {
-                rule = *by_path;
-            }
-            if let Some(by_mark) = SERVICE_MARKED.get(&inode)
-                && by_mark.action > rule.action
-            {
-                rule = *by_mark;
-            }
-        }
-        let limit = APP_ACTION_LIMIT.load();
-        if active == CLASS_APP && rule.action > limit {
-            rule.action = limit;
-        }
+    if active != 0 && !(active == CLASS_APP && is_current_executable(file)) {
+        rule = service_rule(file, key, active);
     }
 
     // Nothing above applies to the interpreter of a new service: that is a part
@@ -387,6 +371,53 @@ unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -
             action: unresolvable.action.max(ACTION_ALERT),
             ..unresolvable
         };
+    }
+    rule
+}
+
+/// Finds the rule for what a service starts through the dynamic loader. The loader itself
+/// may be allowed, which must not allow every other program.
+///
+/// # Safety
+///
+/// `key` must point to a map value, which holds the path of `file` or only zeros.
+#[inline(always)]
+unsafe fn check_loaded_by_service(file: *const u8, key: *const Scratch) -> RuleValue {
+    // SAFETY: the values are plain numbers.
+    let state = unsafe { SERVICE_TASKS.get(&kernel::current_task_address()) };
+    let active = state.copied().unwrap_or(0) & ACTIVE_MASK;
+    // The kernel also maps the loader itself here, which was checked when it was started.
+    if active == 0 || is_current_executable(file) {
+        return NO_RULE;
+    }
+    // SAFETY: `Scratch` starts with the same layout as the key.
+    service_rule(file, unsafe { &*key.cast() }, active)
+}
+
+/// Whether the current process was started from `file`.
+#[inline(always)]
+fn is_current_executable(file: *const u8) -> bool {
+    let inode = kernel::file_inode(file);
+    inode.is_some() && inode == kernel::current_executable()
+}
+
+/// The rule for running `file`, whose path is `key`, in a service of the class `active`.
+#[inline(always)]
+fn service_rule(file: *const u8, key: &Key<[u8; RULE_PATH_LEN]>, active: u32) -> RuleValue {
+    let mut rule = NO_RULE;
+    if let Some(by_path) = SERVICE_RULES.get(key) {
+        rule = *by_path;
+    }
+    let inode = kernel::file_inode(file).unwrap_or(0);
+    // SAFETY: values are only read, and the agent replaces them as a whole.
+    if let Some(by_mark) = unsafe { SERVICE_MARKED.get(&inode) }
+        && by_mark.action > rule.action
+    {
+        rule = *by_mark;
+    }
+    let limit = APP_ACTION_LIMIT.load();
+    if active == CLASS_APP && rule.action > limit {
+        rule.action = limit;
     }
     rule
 }

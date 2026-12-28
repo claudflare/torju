@@ -14,7 +14,14 @@ project follows [Semantic Versioning](https://semver.org).
   `/lib64/ld-linux-x86-64.so.2 /tmp/x`, is now treated as if it were started directly. All
   rules about the place of a program apply: `world-writable-dirs`, `memfd`,
   `unresolvable-path` and your own. They also apply to the libraries that such a program
-  loads. The events have the path of the program, and `comm` is the name of the loader.
+  loads. The events have the path of the program. `comm` is the name of the thread that
+  loads it, at first the name that the loader was started by.
+- The rules for what services start, such as `service-shells`, now also apply to programs
+  that a service starts through the dynamic loader. Before, this only depended on whether
+  the loader itself was blocked. With `service-shells = "block"` and `service-tools` set to
+  `"alert"` or `"off"`, a service could start a shell in this way.
+- The exemption for `trusted-runtimes` does not apply to programs that they start through
+  the dynamic loader.
 - As a result, **`ldd` fails for files in `/tmp`**, `/var/tmp` and `/dev/shm`. If your
   builds need it, add a rule that allows their directory.
 - Applications that are started through their own dynamic loader can no longer load code

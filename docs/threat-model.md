@@ -27,8 +27,9 @@ when one is closed.
 | Filesystems mounted below a blocked directory, when bind mounted elsewhere | ✓ | With a tmpfs on `/tmp/a`: `unshare -rm sh -c 'mount --bind /tmp/a /mnt; /mnt/x'` |
 | A container's own `/tmp`, for its root user or in a user namespace | | `chroot /tmp /x` inside the container |
 | Shared libraries in blocked directories, unless the program is started through the dynamic loader | ✓ | `LD_PRELOAD=/tmp/x.so ls` |
-| The dynamic loader of musl, given a file that has text relocations and no executable segment | | A program made for this, with `ld-musl-x86_64.so.1 /tmp/x` on Alpine |
-| A dynamic loader with an unusual name | ✓ | A loader installed as `/opt/app/loader` |
+| Files that only become executable after they were mapped, in a program that is started through the dynamic loader | | `mprotect` on a file from `/tmp`. musl's loader does this itself for a file that has text relocations and no executable segment: `ld-musl-x86_64.so.1 /tmp/x` on Alpine |
+| A dynamic loader with an unusual name | ✓ | A loader installed as `/opt/app/loader`, or a hard link with that name |
+| Services that are started through the dynamic loader: what they start is not restricted | ✓ | `/lib64/ld-linux-x86-64.so.2 /usr/sbin/nginx`, or a bundle that starts Node.js in this way |
 | Files without executable code that only steer the code of system libraries, given to the dynamic loader | | Through their relocations |
 | Files opened by handle, which needs `CAP_DAC_READ_SEARCH` | | `open_by_handle_at` |
 | Shells and interpreters started by a service, unless `service-shells = "block"` | ✓ | A reverse shell with `bash` |
@@ -61,6 +62,8 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - An application that is started through its own dynamic loader, as some bundles are,
   cannot load code from blocked directories or from memory (`memfd_create`), which some
   JIT compilers do. Allow the directory, or set the protection to `"alert"`.
+- The exemption of `trusted-runtimes` for programs in memory only applies if the runtime
+  starts them directly, not through the dynamic loader.
 - Before version 6.17 of the kernel, such an application cannot get executable huge pages
   either, which a JIT compiler may use: anonymous memory (`MAP_HUGETLB`), System V shared
   memory or a memfd. The kernel keeps them on a filesystem that looks like an unmounted
