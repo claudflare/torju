@@ -39,6 +39,8 @@ project follows [Semantic Versioning](https://semver.org).
 - With `unresolvable-path = "off"`, a service that started while the table of threads was
   full was not restricted, and nothing was reported. It is now always reported. The table
   can only be full if the limit on threads was raised after Torju started.
+- If the kernel refused to change or remove a mark of a file, Torju tried again every two
+  seconds, but did not say so. It now logs the error.
 
 ## [0.3.0] - 2026-12-27
 
