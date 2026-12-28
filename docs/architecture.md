@@ -188,7 +188,7 @@ file, and it comes first. The verifier does not accept a position that is only k
 run time, so these programs exist twice, and the agent loads the one that fits the number
 of arguments in the BTF.
 
-### Trusted container runtimes
+### Trusted container runtimes and package managers
 
 `runc` protects itself from CVE-2019-5736 by running a copy of itself, from a
 memfd or, in recent versions, from a filesystem that is not mounted anywhere.
@@ -196,6 +196,12 @@ The `memfd` and `unresolvable-path` protections would block these. The exemption
 runs a trusted executable, recognised by its inode address as above.
 Root is required because any user can start a trusted executable and influence
 it, for example with `LD_PRELOAD`.
+
+Alpine's `apk` is on the list too: since version 3, it runs the scripts of packages from a
+memfd. When they were blocked, an update of the kernel left a machine that did not boot. A
+package manager can also replace itself and go on, with the new program or the old one. The
+agent therefore watches the directories of these programs with inotify, to trust a new one
+within milliseconds instead of two seconds, and still trusts the one that it replaced.
 
 ### Fail closed in the kernel, keep going in the agent
 

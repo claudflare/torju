@@ -69,7 +69,7 @@ pub struct Builtin {
     pub service_apps: Mode,
     /// Executables that may run programs from memory or from a filesystem that
     /// is not mounted, when started by root. Container runtimes do this to
-    /// protect themselves (CVE-2019-5736).
+    /// protect themselves (CVE-2019-5736), and `apk` to run the scripts of packages.
     pub trusted_runtimes: Vec<PathBuf>,
 }
 
@@ -98,6 +98,8 @@ impl Default for Builtin {
                 "/var/lib/rancher/rke2/bin/runc",
                 "/snap/docker/current/bin/runc",
                 "/snap/microk8s/current/bin/runc",
+                // Alpine's package manager runs the scripts of packages from memory.
+                "/sbin/apk",
             ]
             .map(PathBuf::from)
             .to_vec(),

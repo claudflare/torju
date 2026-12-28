@@ -291,6 +291,8 @@ pub struct AllMarks {
     named: Marks<RuleValue>,
     service_programs: Marks<RuleValue>,
     callers: Marks<u32>,
+    /// Where the trusted callers were found.
+    runtimes: HashMap<PathBuf, Runtime>,
     files: FileMarks,
     /// Essential programs with the directories that contain them, which are never
     /// blocked.
@@ -307,6 +309,7 @@ impl AllMarks {
             named: Marks::new(ebpf, "MARKED")?,
             service_programs: Marks::new(ebpf, "SERVICE_MARKED")?,
             callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
+            runtimes: HashMap::new(),
             files: FileMarks::new(ebpf)?,
             essential: HashMap::new(),
             reported: HashSet::new(),
@@ -332,7 +335,28 @@ impl AllMarks {
             .service_programs
             .set(service_programs, ebpf, self.cookie);
 
-        let (callers, findings) = {
+        let callers = self.refresh_callers(ebpf, config, output);
+
+        let files = match policy.service_files() {
+            Some((_, files)) => self.refresh_files(ebpf, files, output),
+            None => Ok(()),
+        };
+        // One that fails must not stop the others.
+        named.and(service_programs).and(callers).and(files)
+    }
+
+    /// The part of `refresh` for the trusted runtimes.
+    pub fn refresh_callers(
+        &mut self,
+        ebpf: &mut Ebpf,
+        config: &Config,
+        output: &mut Output,
+    ) -> Result<()> {
+        let Callers {
+            mut wanted,
+            found,
+            findings,
+        } = {
             let needed = |id: &FileId| !self.callers.has(id);
             open_callers(&config.builtin.trusted_runtimes, needed)
         };
@@ -342,14 +366,19 @@ impl AllMarks {
                 self.reported.insert(text);
             }
         }
-        let callers = self.callers.set(callers, ebpf, self.cookie);
-
-        let files = match policy.service_files() {
-            Some((_, files)) => self.refresh_files(ebpf, files, output),
-            None => Ok(()),
-        };
-        // One that fails must not stop the others.
-        named.and(service_programs).and(callers).and(files)
+        self.runtimes = follow_runtimes(&self.runtimes, found);
+        for previous in self
+            .runtimes
+            .values()
+            .filter_map(|runtime| runtime.previous)
+        {
+            let mark = self.callers.marked.get(&previous);
+            if wanted.len() < MAX_CALLERS && mark.is_some_and(|mark| is_unchanged(mark, &previous))
+            {
+                wanted.entry(previous).or_insert((None, 1));
+            }
+        }
+        self.callers.set(wanted, ebpf, self.cookie)
     }
 
     fn refresh_files(
@@ -572,19 +601,57 @@ fn find(path: &str, needed: impl FnOnce(&FileId) -> bool) -> rustix::io::Result<
     Ok((id, Some(file)))
 }
 
+/// A trusted runtime that is on this machine.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Runtime {
+    current: FileId,
+    /// The program that it replaced. A process can still run it, such as a package manager
+    /// that has just updated itself and has other packages to finish.
+    previous: Option<FileId>,
+}
+
+/// Remembers the programs that were replaced. Those that are gone or that others can now
+/// modify are not in `found`.
+fn follow_runtimes(
+    known: &HashMap<PathBuf, Runtime>,
+    found: HashMap<PathBuf, FileId>,
+) -> HashMap<PathBuf, Runtime> {
+    let follow = |(path, current): (PathBuf, FileId)| {
+        let previous = known.get(&path).and_then(|runtime| {
+            if runtime.current == current {
+                runtime.previous
+            } else {
+                Some(runtime.current)
+            }
+        });
+        (path, Runtime { current, previous })
+    };
+    found.into_iter().map(follow).collect()
+}
+
+/// Whether a program that was replaced is still the same file, and only root can modify it.
+fn is_unchanged(mark: &Mark<u32>, id: &FileId) -> bool {
+    fstat(&mark.file).is_ok_and(|stat| file_id(&stat) == *id && only_root_can_modify(&stat))
+}
+
 /// What is wrong with the list of trusted runtimes.
 pub fn check_callers(paths: &[PathBuf]) -> Vec<Finding> {
-    open_callers(paths, |_| false).1
+    open_callers(paths, |_| false).findings
+}
+
+/// The trusted runtimes that are on this machine.
+struct Callers {
+    wanted: Wanted<u32>,
+    found: HashMap<PathBuf, FileId>,
+    findings: Vec<Finding>,
 }
 
 /// Looks up the trusted runtimes that are on this machine, and opens those that are
 /// `needed`.
-fn open_callers(
-    paths: &[PathBuf],
-    needed: impl Fn(&FileId) -> bool,
-) -> (Wanted<u32>, Vec<Finding>) {
+fn open_callers(paths: &[PathBuf], needed: impl Fn(&FileId) -> bool) -> Callers {
     let default = Builtin::default().trusted_runtimes;
     let mut callers: Wanted<u32> = HashMap::new();
+    let mut found = HashMap::new();
     let mut findings = Vec::new();
     // The policy reports the others.
     for path in paths.iter().filter(|path| path.is_absolute()) {
@@ -596,6 +663,7 @@ fn open_callers(
             Some((id, file, true)) => {
                 if callers.len() < MAX_CALLERS || callers.contains_key(&id) {
                     callers.entry(id).or_insert((file, 1));
+                    found.insert(path.clone(), id);
                 } else {
                     findings.push(Finding::Problem(format!(
                         "trusted-runtimes: {name} is ignored, because there are more than \
@@ -609,7 +677,15 @@ fn open_callers(
             None => {}
         }
     }
-    (callers, findings)
+    Callers {
+        wanted: callers,
+        found,
+        findings,
+    }
+}
+
+fn only_root_can_modify(stat: &Stat) -> bool {
+    FileType::from_raw_mode(stat.st_mode).is_file() && stat.st_uid == 0 && stat.st_mode & 0o022 == 0
 }
 
 /// Looks up a program, and tells whether only root can modify it. Opens it if that is so
@@ -618,23 +694,18 @@ fn open_caller(
     path: &Path,
     needed: impl FnOnce(&FileId) -> bool,
 ) -> Option<(FileId, Option<OwnedFd>, bool)> {
-    let is_trusted = |stat: &Stat| {
-        FileType::from_raw_mode(stat.st_mode).is_file()
-            && stat.st_uid == 0
-            && stat.st_mode & 0o022 == 0
-    };
     if !path.is_absolute() {
         return None;
     }
     let found = stat(path).ok()?;
     let id = file_id(&found);
-    if !is_trusted(&found) || !needed(&id) {
-        return Some((id, None, is_trusted(&found)));
+    if !only_root_can_modify(&found) || !needed(&id) {
+        return Some((id, None, only_root_can_modify(&found)));
     }
     let file = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?;
     // It may have been replaced since.
     let found = fstat(&file).ok()?;
-    Some((file_id(&found), Some(file), is_trusted(&found)))
+    Some((file_id(&found), Some(file), only_root_can_modify(&found)))
 }
 
 /// The file that `program` leads to, and the directories that contain it.
@@ -861,8 +932,30 @@ mod tests {
         assert!(!is_trusted && file.is_none());
 
         // The same program twice.
-        let (callers, findings) = open_callers(&[program.clone(), program], |_| true);
-        assert_eq!(findings, []);
-        assert!(callers.len() == 1 && callers[&id].0.is_some());
+        let callers = open_callers(&[program.clone(), program.clone()], |_| true);
+        assert_eq!(callers.findings, []);
+        assert!(callers.wanted.len() == 1 && callers.wanted[&id].0.is_some());
+        assert_eq!(callers.found, HashMap::from([(program, id)]));
+    }
+
+    #[test]
+    fn the_program_that_a_runtime_replaced_is_remembered() {
+        let path = PathBuf::from("/sbin/apk");
+        let follow = |known: &HashMap<_, _>, inode: Option<u64>| {
+            let found = inode.map(|inode| (path.clone(), (1, inode)));
+            follow_runtimes(known, found.into_iter().collect())
+        };
+        let runtime = |current, previous: Option<u64>| Runtime {
+            current: (1, current),
+            previous: previous.map(|inode| (1, inode)),
+        };
+        let first = follow(&HashMap::new(), Some(1));
+        assert_eq!(first[&path], runtime(1, None));
+        let second = follow(&first, Some(2));
+        assert_eq!(second[&path], runtime(2, Some(1)));
+        assert_eq!(follow(&second, Some(2)), second);
+        // Only the last one.
+        assert_eq!(follow(&second, Some(3))[&path], runtime(3, Some(2)));
+        assert_eq!(follow(&second, None), HashMap::new());
     }
 }

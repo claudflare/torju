@@ -27,7 +27,7 @@ sensitive files in this table:
 | Protection | Applies to |
 | --- | --- |
 | `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm` |
-| `memfd` | Programs that only exist in memory, except when started by root with one of the container runtimes in [`trusted-runtimes`](dist/config.toml) |
+| `memfd` | Programs that only exist in memory, except when started by root with one of the container runtimes or package managers in [`trusted-runtimes`](dist/config.toml) |
 | `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
 | `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
 | `service-shells` | Shells and interpreters, such as `sh` and `python3`, started by a web server or PHP. **Only reported by default** |
@@ -138,7 +138,9 @@ $ sudo journalctl -u torju -o cat -n 1
 
 Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
 container builds that run scripts from their own `/tmp`, and containers whose
-volumes are stored in the host's `/tmp`. To see what would
+volumes are stored in the host's `/tmp`. The `memfd` protection stops the scripts of
+packages in containers with Alpine 3.23 or newer, see the
+[limitations](docs/threat-model.md#limitations). To see what would
 be affected on your server, start with `world-writable-dirs = "alert"`.
 Likewise, start with `service-tools = "alert"` if your sites may run tools such
 as `curl`, and add a rule that allows each one they need. If your

@@ -60,6 +60,9 @@ trusted-runtimes = [
     "/var/lib/rancher/rke2/bin/runc",
     "/snap/docker/current/bin/runc",
     "/snap/microk8s/current/bin/runc",
+    # Alpine's package manager runs the scripts of packages from memory. Without this,
+    # an update of the kernel can leave a machine that does not boot.
+    "/sbin/apk",
 ]
 
 # What the service protections apply to. A name is looked up in /bin, /sbin,

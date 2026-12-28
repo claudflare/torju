@@ -211,6 +211,15 @@ allowed "memfd from a trusted caller" /opt/trusted $work/payload.py memfd x
 denied "memfd from a trusted caller run by a user" as_user /opt/trusted $work/payload.py memfd x
 allowed "unmounted filesystem from a trusted caller" /opt/trusted $work/payload.py unmounted /mnt
 denied "unmounted filesystem from an untrusted caller" payload unmounted /mnt
+# Like a package manager that updates itself, and goes on with the new program or the old one.
+later='import runpy, sys, time; time.sleep(3); sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")'
+/opt/trusted -c "$later" $work/payload.py memfd x >/dev/null 2>&1 &
+old_caller=$!
+sleep 0.3
+cp /opt/trusted /opt/trusted.new && mv /opt/trusted.new /opt/trusted
+sleep 0.2
+allowed "memfd from a trusted caller that was just replaced" /opt/trusted $work/payload.py memfd x
+allowed "memfd from the one before, which still runs" wait $old_caller
 denied "directory of a rule, through a link" /run/torju-rel1/x
 allowed "other directory" /run/torju-rel2/x
 allowed "allow rule inside a blocked directory, through a link" /opt/uploads/bin1/x

@@ -6,6 +6,18 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+**If you have set `trusted-runtimes` on Alpine**, add `/sbin/apk` to it.
+
+### Fixed
+
+- On Alpine, `apk` could not run the scripts of packages. After an update of the kernel, the
+  machine could then not boot, because nothing had prepared the files for it. `/sbin/apk` is
+  now one of the `trusted-runtimes`. If `apk` reported "Operation not permitted", run
+  `apk fix --reinstall linux-lts` before the next reboot. Remove other packages for which it
+  did, and add them again.
+- When one of the `trusted-runtimes` was updated, the new program was blocked for up to two
+  seconds, and the old one as soon as the new one was known, even if it was still working.
+
 ## [0.3.1] - 2026-12-28
 
 **If you use Linux 7.4, update soon:** `service-files` does not work there with older

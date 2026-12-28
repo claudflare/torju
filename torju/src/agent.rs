@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeSet, HashSet},
     fs::File,
     io::Read as _,
+    os::fd::AsFd as _,
     os::unix::net::UnixDatagram,
     sync::{
         Arc,
@@ -36,6 +37,7 @@ use crate::{
     policy::{Finding, Policy, kernel_action},
     preemption, processes,
     tries::Trie,
+    watcher::Watcher,
 };
 
 /// Programs that stay attached. Those that forget threads must come before
@@ -188,13 +190,29 @@ pub fn run(config: &Config, mut policy: Policy) -> Result<()> {
         output.log(format_args!("cannot notify systemd: {error}"));
     }
 
+    let mut watcher = match Watcher::new(&config.builtin.trusted_runtimes) {
+        Ok(watcher) => Some(watcher),
+        Err(error) => {
+            output.log(format_args!(
+                "it can take two seconds until a trusted runtime that was replaced is \
+                 trusted again: {error}"
+            ));
+            None
+        }
+    };
     let mut mounts = Mounts::default();
     let mut limiter = Limiter::new();
     let mut reported_drops = 0;
     let mut last_refresh = Instant::now();
     while !stop.load(Ordering::Relaxed) {
         let until_refresh = TICK.saturating_sub(last_refresh.elapsed());
-        wait_for_events(&events, until_refresh, &mut output);
+        wait_for_events(&events, watcher.as_ref(), until_refresh, &mut output);
+        // The new program can already be running, and must not be blocked.
+        if watcher.as_mut().is_some_and(Watcher::has_changes)
+            && let Err(error) = lists.marks.refresh_callers(&mut ebpf, config, &mut output)
+        {
+            output.log(format_args!("cannot follow trusted runtimes: {error:#}"));
+        }
         forward_events(&mut events, &policy, &mut mounts, &mut limiter, &mut output);
         report_suppressed(&mut limiter, false, &policy, &mut output);
 
@@ -212,6 +230,9 @@ pub fn run(config: &Config, mut policy: Policy) -> Result<()> {
         if last_refresh.elapsed() >= TICK {
             if let Err(error) = lists.refresh(&mut ebpf, config, &mut policy, &mut output) {
                 output.log(format_args!("cannot follow changed files: {error:#}"));
+            }
+            if let Some(watcher) = &mut watcher {
+                watcher.follow_directories();
             }
             last_refresh = Instant::now();
             // By now, every process that a service was creating at the start exists.
@@ -441,9 +462,15 @@ fn notify_systemd() -> std::io::Result<()> {
     Ok(())
 }
 
-fn wait_for_events(events: &RingBuf<MapData>, timeout: Duration, output: &mut Output) {
+fn wait_for_events(
+    events: &RingBuf<MapData>,
+    watcher: Option<&Watcher>,
+    timeout: Duration,
+    output: &mut Output,
+) {
     let timeout = timeout.try_into().ok();
-    let mut fds = [PollFd::new(events, PollFlags::IN)];
+    let mut fds = vec![PollFd::new(events, PollFlags::IN)];
+    fds.extend(watcher.map(|watcher| PollFd::from_borrowed_fd(watcher.as_fd(), PollFlags::IN)));
     match poll(&mut fds, timeout.as_ref()) {
         // Interrupted by a signal: the caller checks whether to stop.
         Ok(_) | Err(rustix::io::Errno::INTR) => {}

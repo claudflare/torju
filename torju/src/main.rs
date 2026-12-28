@@ -14,6 +14,7 @@ mod preemption;
 mod processes;
 mod services;
 mod tries;
+mod watcher;
 
 use std::{collections::BTreeMap, io::Write, path::PathBuf, process::ExitCode};
 

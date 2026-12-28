@@ -105,6 +105,11 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - Rootless container runtimes that run themselves from a memfd or an unmounted
   filesystem are blocked, because they do not run as root. So are those in a directory
   that `trusted-runtimes` does not list. Their containers then do not start.
+- In a container with a recent Alpine, `apk` cannot run the scripts of packages, for example
+  with `RUN apk add` in a container build: version 3 of `apk` runs them from memory, and
+  Torju only trusts the `apk` of the host. A container can contain any program with that
+  name. Packages are then incomplete, without the users that they need for example. If you
+  need this, set `memfd = "alert"`, which applies to all programs.
 - After a file, directory or link named by a rule is replaced, it can take two
   seconds until the rule fully applies again.
 - Other security tools can report that Torju opens `/etc/shadow` and `/etc/sudoers`, as
