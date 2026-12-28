@@ -1,0 +1,53 @@
+name: Kernel updates
+
+# The end-to-end tests of ci.yml use the first build of each version. This one looks for
+# problems with the kernels that servers get later.
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Keep in sync with ci.yml.
+  EBPF_TOOLCHAIN: nightly-2026-12-24
+  BPF_LINKER_VERSION: v0.13.0
+  BPF_LINKER_SHA256: 0e9b2b30f68898177f1cb6f0ecbfa909a82479473a49a0ef66529fd088e3e410
+
+jobs:
+  vm:
+    name: Newest update (${{ matrix.series }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        series: ["6.1", "6.12", "6.18", stable]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Choose the kernel
+        run: |
+          kernel=$(.github/newest-kernel.py "$SERIES")
+          echo "KERNEL=$kernel" >>"$GITHUB_ENV"
+        env:
+          SERIES: ${{ matrix.series }}
+      - name: Install toolchains
+        run: .github/install-toolchains.sh
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install VM tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-system-x86 virtiofsd busybox-static runc python3-pip
+          pipx install virtme-ng==1.35
+          sudo chmod 666 /dev/kvm
+      - run: tests/vm/run.sh

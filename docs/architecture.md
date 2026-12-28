@@ -61,7 +61,8 @@ and inode numbers would not work, because on overlayfs and btrfs those returned
 by `stat` are not the ones used internally. The agent learns the address through
 a second program, `file_fcntl`, attached only for that purpose. It then keeps the
 file open, so that the kernel cannot reuse the address. Every two seconds, it
-checks whether the path of the rule leads to another file.
+checks whether the path of the rule leads to another file, and updates the trie if a
+link on the way has changed.
 
 This check compares device and inode numbers, because all of them come from `stat`. The
 inode number of an open file is not used again, so a new file at the same path has another
@@ -155,7 +156,7 @@ Protecting `.ssh` instead would break sites that use SSH as a client, for exampl
 deploy with git, and would not stop an attacker from renaming a directory to `.ssh`.
 
 `file_open` runs for every file that any program opens. It first checks whether the
-file is opened for writing, then whether a service does it, and only then looks at
+file is new or opened for writing, then whether a service does it, and only then looks at
 the names. With `service-files = "off"`, these programs are not loaded at all. If a
 kernel refuses them, the agent reports this and the other protections still work.
 
@@ -180,6 +181,11 @@ fixed at build time and only be right for one kernel. The agent instead finds
 them in the running kernel's BTF and stores them in read-only globals. The
 verifier treats these as constants, so it still checks the type of every
 access.
+
+The arguments of a hook can change too. Linux 7.4 passes one more to those that create a
+file, and it comes first. The verifier does not accept a position that is only known at
+run time, so these programs exist twice, and the agent loads the one that fits the number
+of arguments in the BTF.
 
 ### Trusted container runtimes
 

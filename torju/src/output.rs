@@ -2,8 +2,14 @@
 
 use std::{
     fmt,
-    io::Write as _,
-    sync::mpsc::{Receiver, SyncSender, sync_channel},
+    fs::File,
+    io::{self, Write as _},
+    os::fd::AsFd as _,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
     thread,
     time::Duration,
 };
@@ -25,30 +31,34 @@ pub struct Output {
     queue: Option<SyncSender<Line>>,
     /// Disconnected when the thread has written everything.
     done: Receiver<()>,
-    dropped: u64,
+    dropped: Arc<AtomicU64>,
 }
 
 impl Output {
-    pub fn new() -> std::io::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         let (queue, lines) = sync_channel(QUEUE_LEN);
         let (done_sender, done) = sync_channel(0);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let failed = Arc::clone(&dropped);
+        // `Stdout` would keep a line that cannot be written, and might write it later.
+        let events = File::from(io::stdout().as_fd().try_clone_to_owned()?);
         thread::Builder::new()
             .name("output".to_owned())
             .spawn(move || {
-                write_lines(&lines);
+                write_lines(&lines, events, &failed);
                 drop(done_sender);
             })?;
         Ok(Self {
             queue: Some(queue),
             done,
-            dropped: 0,
+            dropped,
         })
     }
 
     /// Writes an event to standard output.
     pub fn event(&mut self, json: String) {
         if !self.send(Line::Event(json)) {
-            self.dropped += 1;
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -60,7 +70,7 @@ impl Output {
 
     /// Number of events that could not be written so far.
     pub fn dropped(&self) -> u64 {
-        self.dropped
+        self.dropped.load(Ordering::Relaxed)
     }
 
     fn send(&self, line: Line) -> bool {
@@ -101,13 +111,20 @@ impl Drop for Output {
     }
 }
 
-fn write_lines(lines: &Receiver<Line>) {
-    // The loop ignores write errors: there is nowhere left to report them, and
-    // the output may become available again.
+/// Adds the number of events that could not be written to `failed`.
+fn write_lines(lines: &Receiver<Line>, mut events: File, failed: &AtomicU64) {
+    // The loop goes on after an error, because the output may become available again.
     for line in lines {
-        let _ = match line {
-            Line::Event(json) => writeln!(std::io::stdout(), "{json}"),
-            Line::Message(message) => writeln!(std::io::stderr(), "{message}"),
-        };
+        match line {
+            Line::Event(json) => {
+                if events.write_all(format!("{json}\n").as_bytes()).is_err() {
+                    failed.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            // There is nowhere left to report an error.
+            Line::Message(message) => {
+                let _ = writeln!(io::stderr(), "{message}");
+            }
+        }
     }
 }

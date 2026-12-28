@@ -14,6 +14,28 @@ project follows [Semantic Versioning](https://semver.org).
   a day. It still does when Torju starts, and when one of these files is replaced.
 - On btrfs, Torju did not always notice that a subvolume was deleted and replaced by
   another one. Services could then change files in it that `service-files` lists.
+- On Linux 7.4, `service-files` did not work, and Torju only said so in its log. The
+  other protections were not affected.
+- If a rule that blocks leads to an essential program such as `bash` or `systemctl`, for
+  example through a link, Torju ignores it. After an upgrade replaced that program, the
+  rule did apply, and blocked it for the whole machine.
+- After a link in the path of a rule was changed, for example `current` in a directory with
+  several releases, the rule still applied to the old target too, and a rule that allows
+  something in a blocked directory did not apply to the new one. This lasted until Torju
+  was restarted.
+- If the path of a rule for a program was a directory, the rule applied to everything in it,
+  although `torju check` says that it does not. If you relied on this, add a `/` to the end
+  of the path.
+- An entry of `programs` or `apps` with the same name as PID 1, for example `init`, made
+  Torju treat all programs that were already running as a service.
+- With `service-files` or `service-apps` set to `"alert"`, which is the default for
+  Node.js and Java, Torju did not report a protected file that was created empty, without
+  write access.
+- Events that could not be written, for example because the disk is full, are now counted
+  and logged like other lost events.
+- `torju check` printed control characters in names, so that a terminal could act on them.
+- Events about the root directory had an empty `path`. It is now `/`.
+- An update of the Debian package restarted Torju even if `policy-rc.d` forbids that.
 
 ## [0.3.0] - 2026-12-27
 

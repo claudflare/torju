@@ -265,9 +265,9 @@ pub struct AllMarks {
     service_programs: Marks<RuleValue>,
     callers: Marks<u32>,
     files: FileMarks,
-    /// Essential programs and the directories that contain them, which are never
+    /// Essential programs with the directories that contain them, which are never
     /// blocked.
-    essential: HashSet<FileId>,
+    essential: HashMap<&'static Path, Vec<FileId>>,
     /// Paths already reported, to do it only once.
     reported: HashSet<String>,
     cookie: u64,
@@ -276,18 +276,12 @@ pub struct AllMarks {
 impl AllMarks {
     /// `cookie` is the value given to the `IDENTIFY_COOKIE` global.
     pub fn new(ebpf: &mut Ebpf, cookie: u64) -> Result<Self> {
-        let essential = policy::essential_programs()
-            .flat_map(|program| {
-                let with_parents = program.ancestors();
-                with_parents.filter_map(id_of).collect::<Vec<_>>()
-            })
-            .collect();
         Ok(Self {
             named: Marks::new(ebpf, "MARKED")?,
             service_programs: Marks::new(ebpf, "SERVICE_MARKED")?,
             callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
             files: FileMarks::new(ebpf)?,
-            essential,
+            essential: HashMap::new(),
             reported: HashSet::new(),
             cookie,
         })
@@ -302,6 +296,7 @@ impl AllMarks {
         restrictions: Restrictions,
         output: &mut Output,
     ) -> Result<()> {
+        self.look_up_essential();
         let named = self.open_strictest(policy.marked_paths(), output);
         let named = self.named.set(named, ebpf, self.cookie);
 
@@ -369,6 +364,27 @@ impl AllMarks {
             .set(wanted, &names, files.names(), ebpf, self.cookie)
     }
 
+    /// An upgrade can replace essential programs too, and a rule that leads to one must not
+    /// block the new one. This does not open them.
+    fn look_up_essential(&mut self) {
+        for program in policy::essential_programs() {
+            match with_parents(program) {
+                Ok(ids) => {
+                    self.essential.insert(program, ids);
+                }
+                Err(error) => {
+                    // Otherwise, it is better to keep what is known.
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) {
+                        self.essential.remove(program);
+                    }
+                }
+            }
+        }
+    }
+
     /// Opens the files that have a rule. The same file can have several paths, to
     /// which the strictest rule applies.
     fn open_strictest(
@@ -378,8 +394,9 @@ impl AllMarks {
     ) -> Wanted<RuleValue> {
         let mut wanted: Wanted<RuleValue> = HashMap::new();
         for (path, value) in paths {
-            let is_spared =
-                |id: &FileId| value.action == ACTION_BLOCK && self.essential.contains(id);
+            let is_spared = |id: &FileId| {
+                value.action == ACTION_BLOCK && self.essential.values().any(|ids| ids.contains(id))
+            };
             let found = find(&path, |id| !self.named.has(id) && !is_spared(id));
             let is_spared = found.as_ref().is_ok_and(|(id, _)| is_spared(id));
             let Some((id, file)) = self.check(found, &path, output) else {
@@ -428,8 +445,9 @@ impl AllMarks {
     ) -> Option<Found> {
         match found {
             Ok(found) => Some(found),
-            // It was replaced just now. The next refresh will find it.
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+            // It was replaced just now. The next refresh will find it. If it does not fit
+            // the rule, the policy reports that.
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => None,
             Err(error) => {
                 let text = format!("{ONLY_BY_PATH}: {error}");
                 self.report(output, path, &text);
@@ -468,7 +486,7 @@ fn open_protected(
             Some(id)
         }
         // It was replaced just now. The next refresh will find it.
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => None,
         Err(error) => {
             failure = Some(error.to_string());
             None
@@ -512,6 +530,8 @@ fn find(path: &str, needed: impl FnOnce(&FileId) -> bool) -> rustix::io::Result<
     let id_of = |stat: Stat| match FileType::from_raw_mode(stat.st_mode) {
         FileType::Symlink => Err(Errno::LOOP),
         kind if is_directory && !kind.is_dir() => Err(Errno::NOTDIR),
+        // Otherwise, a rule for a program would cover everything in this directory.
+        kind if !is_directory && kind.is_dir() => Err(Errno::ISDIR),
         _ => Ok(file_id(&stat)),
     };
     let id = id_of(statat(&parent, last, AtFlags::SYMLINK_NOFOLLOW)?)?;
@@ -590,8 +610,14 @@ fn open_caller(
     Some((file_id(&found), Some(file), is_trusted(&found)))
 }
 
-fn id_of(path: &Path) -> Option<FileId> {
-    rustix::fs::stat(path).ok().map(|stat| file_id(&stat))
+/// The file that `program` leads to, and the directories that contain it.
+fn with_parents(program: &Path) -> io::Result<Vec<FileId>> {
+    let program = program.canonicalize()?;
+    program.ancestors().map(|path| Ok(id_of(path)?)).collect()
+}
+
+fn id_of(path: &Path) -> rustix::io::Result<FileId> {
+    stat(path).map(|stat| file_id(&stat))
 }
 
 fn file_id(stat: &Stat) -> FileId {
@@ -686,7 +712,7 @@ mod tests {
                 make();
                 true
             });
-            let current = id_of(Path::new(&file));
+            let current = id_of(Path::new(&file)).ok();
             let _ = fs::remove_file(&file);
             (found.map(|(id, _)| id), current)
         };
@@ -728,6 +754,21 @@ mod tests {
                 let error = find(&machine.path(path), |_| needed).unwrap_err();
                 assert!(matches!(error, Errno::LOOP | Errno::NOTDIR), "{path}");
             }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_path_tells_what_it_stands_for() {
+        let machine = Machine::new("kinds");
+        fs::create_dir(machine.path("dir")).unwrap();
+        fs::write(machine.path("file"), "").unwrap();
+        for needed in [true, false] {
+            let kind = |path: &str| find(&machine.path(path), |_| needed).map(drop);
+            assert_eq!(kind("dir/"), Ok(()));
+            assert_eq!(kind("file"), Ok(()));
+            // A rule for a program must not cover what is in a directory.
+            assert_eq!(kind("dir"), Err(Errno::ISDIR));
+            assert_eq!(kind("file/"), Err(Errno::NOTDIR));
         }
     }
 

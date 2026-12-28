@@ -332,7 +332,7 @@ unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -
     rule
 }
 
-/// Stops a service from opening a protected file for writing.
+/// Stops a service from opening a protected file for writing, or creating it.
 ///
 /// This runs for every file that any program opens, so the checks that end it
 /// most often come first.
@@ -343,7 +343,7 @@ pub fn file_open(ctx: LsmContext) -> i32 {
         return previous;
     }
     let file = ctx.arg(0);
-    if !kernel::is_open_for_writing(file) {
+    if !kernel::is_new_or_open_for_writing(file) {
         return 0;
     }
     if files_action() < ACTION_ALERT {
@@ -421,11 +421,24 @@ fn protect_mounts(path: *const u8, adds_a_mount: bool) -> i32 {
 
 // The hooks below stop other ways to put a file in a protected place. They all get
 // the directory entries that the operation creates, replaces or removes.
+//
+// Since Linux 7.4, those that create something have one more argument, which comes first:
+// the ID mapping of the mount. The verifier needs constant positions, so there is a second
+// program for each, whose name ends with `_idmap`. The agent loads the one that fits.
 
 /// Without this, a blocked attempt to write a new file would leave an empty one.
 #[lsm(hook = "inode_create")]
 pub fn inode_create(ctx: LsmContext) -> i32 {
-    let previous: i32 = ctx.arg(3);
+    protect_new_file(ctx.arg(3), ctx.arg(1))
+}
+
+#[lsm(hook = "inode_create")]
+pub fn inode_create_idmap(ctx: LsmContext) -> i32 {
+    protect_new_file(ctx.arg(4), ctx.arg(2))
+}
+
+#[inline(always)]
+fn protect_new_file(previous: i32, dentry: *const u8) -> i32 {
     if previous != 0 {
         return previous;
     }
@@ -433,35 +446,46 @@ pub fn inode_create(ctx: LsmContext) -> i32 {
     if files_action() != ACTION_BLOCK {
         return 0;
     }
-    protect(ctx.arg(1))
+    protect(dentry)
 }
 
 #[lsm(hook = "inode_mkdir")]
 pub fn inode_mkdir(ctx: LsmContext) -> i32 {
-    let previous: i32 = ctx.arg(3);
-    if previous != 0 {
-        return previous;
-    }
-    protect(ctx.arg(1))
+    protect_new(ctx.arg(3), ctx.arg(1))
+}
+
+#[lsm(hook = "inode_mkdir")]
+pub fn inode_mkdir_idmap(ctx: LsmContext) -> i32 {
+    protect_new(ctx.arg(4), ctx.arg(2))
 }
 
 #[lsm(hook = "inode_symlink")]
 pub fn inode_symlink(ctx: LsmContext) -> i32 {
-    let previous: i32 = ctx.arg(3);
-    if previous != 0 {
-        return previous;
-    }
-    protect(ctx.arg(1))
+    protect_new(ctx.arg(3), ctx.arg(1))
+}
+
+#[lsm(hook = "inode_symlink")]
+pub fn inode_symlink_idmap(ctx: LsmContext) -> i32 {
+    protect_new(ctx.arg(4), ctx.arg(2))
 }
 
 /// For named pipes, which would keep an administrator from writing the file.
 #[lsm(hook = "inode_mknod")]
 pub fn inode_mknod(ctx: LsmContext) -> i32 {
-    let previous: i32 = ctx.arg(4);
+    protect_new(ctx.arg(4), ctx.arg(1))
+}
+
+#[lsm(hook = "inode_mknod")]
+pub fn inode_mknod_idmap(ctx: LsmContext) -> i32 {
+    protect_new(ctx.arg(5), ctx.arg(2))
+}
+
+#[inline(always)]
+fn protect_new(previous: i32, dentry: *const u8) -> i32 {
     if previous != 0 {
         return previous;
     }
-    protect(ctx.arg(1))
+    protect(dentry)
 }
 
 /// Services can delete files, but not the links that lead to protected ones, to
@@ -497,11 +521,20 @@ pub fn inode_rmdir(ctx: LsmContext) -> i32 {
 /// Another name for a protected file would be a way to write to it.
 #[lsm(hook = "inode_link")]
 pub fn inode_link(ctx: LsmContext) -> i32 {
-    let previous: i32 = ctx.arg(3);
+    protect_new_name(ctx.arg(3), ctx.arg(0), ctx.arg(2))
+}
+
+#[lsm(hook = "inode_link")]
+pub fn inode_link_idmap(ctx: LsmContext) -> i32 {
+    protect_new_name(ctx.arg(4), ctx.arg(1), ctx.arg(3))
+}
+
+#[inline(always)]
+fn protect_new_name(previous: i32, from: *const u8, to: *const u8) -> i32 {
     if previous != 0 {
         return previous;
     }
-    protect_both(ctx.arg(0), ctx.arg(2))
+    protect_both(from, to)
 }
 
 #[lsm(hook = "inode_rename")]

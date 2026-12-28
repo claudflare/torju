@@ -19,7 +19,18 @@ mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 pass() { echo "ok    $1"; }
 fail() { echo "FAIL  $1"; failures=$((failures + 1)); }
 allowed() { local name=$1; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name (was denied)"; fi; }
-denied() { local name=$1; shift; if "$@" >/dev/null 2>&1; then fail "$name (was allowed)"; else pass "$name"; fi; }
+# A program that is missing (127) or takes too long (124) was not denied.
+denied() {
+    local name=$1 status
+    shift
+    "$@" >/dev/null 2>&1
+    status=$?
+    case $status in
+    0) fail "$name (was allowed)" ;;
+    124 | 127) fail "$name (was not denied, status $status)" ;;
+    *) pass "$name (status $status)" ;;
+    esac
+}
 # Documented gaps. If one starts being denied, update docs/threat-model.md.
 known_gap() { local name=$1; shift; if "$@" >/dev/null 2>&1; then echo "gap   $name"; else fail "$name is now denied, update the docs"; fi; }
 logged() {

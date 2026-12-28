@@ -92,6 +92,14 @@ waiting /usr/local/sbin/webserver; start
 denied "tool, service started by another name" tool_ran
 stop
 
+# Every process descends from PID 1. This service is not on the machine, so only its name
+# can match.
+printf '[services]\nprograms = ["nginx", "/opt/vendor/%s"]\n' "$(cat /proc/1/comm)" >$work/config.toml
+waiting $nginx; start --config $work/config.toml
+allowed "tool outside of services, service with the name of PID 1" curl --version
+denied "tool, service next to it" tool_ran
+stop
+
 # A tool started by another thread than the first one.
 threaded=/usr/local/sbin/caddy
 cp "$(readlink -f "$(command -v python3)")" $threaded

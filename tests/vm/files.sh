@@ -127,7 +127,7 @@ harmless
 
 echo "== default policy"
 start
-grep 'cannot be protected' $work/log && fail "every entry can be protected"
+grep -E 'is not protected|cannot be looked up' $work/log && fail "every entry can be protected"
 each denied
 known_gap "startup file of a shell" as_www_data "echo evil >>/srv/user/.bashrc"
 mount -t tmpfs tmpfs /etc/systemd/system
@@ -145,6 +145,8 @@ as_service "echo job >/etc/cron.d/evil" 2>/dev/null
 logged "event for a cron job" '"event":"write","action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
 as_service "mount -t tmpfs tmpfs /etc/cron.d" 2>/dev/null
 logged "event for a mount" '"event":"mount","action":"block","rule":"service-files","path":"/etc/cron.d"'
+as_service "mount -t tmpfs tmpfs /" 2>/dev/null
+logged "event for a mount on the root directory" '"event":"mount","action":"block","rule":"service-files","path":"/","path_truncated":false'
 mkdir /srv/new && mount -t tmpfs tmpfs /srv/new
 as_service "echo key >/srv/new/authorized_keys" 2>/dev/null
 logged "event on a filesystem that was just mounted" '"event":"write","action":"block","rule":"service-files","path":"/srv/new/authorized_keys"'
@@ -159,7 +161,8 @@ echo "== administrators"
 admin_changes() {
     echo job >/etc/cron.d/evil && echo key >>/srv/user/.ssh/authorized_keys &&
         cp /etc/passwd /etc/passwd+ && mv /etc/passwd+ /etc/passwd &&
-        mkdir -p $home/.ssh && echo key >$keys && ln -s /srv/x /etc/systemd/system/evil.wants
+        mkdir -p $home/.ssh && echo key >$keys && ln -s /srv/x /etc/systemd/system/evil.wants &&
+        mkdir /etc/systemd/evil && ln $keys $home/.ssh/authorized_keys2 && mknod /etc/cron.d/null c 1 3
 }
 allowed "administrators can change everything" admin_changes
 denied "account, right after an administrator replaced the file" as_service "echo evil >>/etc/passwd"
@@ -190,7 +193,13 @@ logged "event for it" '"event":"write","action":"alert","rule":"service-files","
 allowed "key file" as_app "mkdir $home/.ssh && echo key >$keys"
 sleep 0.5
 # Older kernels open a file on overlayfs, as /etc is here, twice.
-allowed "one event for a new file" [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = 1 ]
+key_events() { [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = "$1" ]; }
+allowed "one event for a new file" key_events 1
+rm $keys
+allowed "key file, created without write access" as_app "python3 -c 'import os; os.open(\"$keys\", os.O_CREAT | os.O_RDONLY)'"
+allowed "reading it" as_app "cat $keys"
+sleep 0.5
+allowed "one event for creating it" key_events 2
 denied "cron job of a web server that an application started" as_app "$nginx -c 'echo job >/etc/cron.d/evil; exit \$?'"
 stop
 
@@ -292,6 +301,7 @@ echo "== files that do not change, own rules"
 # Files that the agent looks at, but does not use.
 cp /usr/bin/true /srv/runtime && chmod 777 /srv/runtime
 touch /srv/shell && mount --bind "$(readlink -f /bin/sh)" /srv/shell
+ln -s /usr/bin/systemctl /srv/essential
 cp /usr/bin/true /srv/blocked
 cp /usr/bin/true /srv/replaced
 ln /srv/replaced /srv/other-name
@@ -302,6 +312,10 @@ trusted-runtimes = ["/usr/bin/runc", "/srv/runtime"]
 [[rule]]
 name = "essential"
 path = "/srv/shell"
+action = "block"
+[[rule]]
+name = "essential-link"
+path = "/srv/essential"
 action = "block"
 [[rule]]
 name = "blocked"
@@ -321,6 +335,12 @@ sleep 2.5
 allowed "a program that was replaced is opened once" opened_times blocked 1
 denied "program that was replaced, by another name" /srv/other-name
 allowed "essential program" /bin/sh -c true
+allowed "essential program behind a link" /srv/essential --version
+# As a package upgrade does it.
+cp -p /usr/bin/systemctl /usr/bin/systemctl.new && mv -f /usr/bin/systemctl.new /usr/bin/systemctl
+sleep 2.5
+allowed "essential program that was replaced" /usr/bin/systemctl --version
+allowed "it is not opened" opened_times systemctl 0
 stop
 umount /srv/shell
 

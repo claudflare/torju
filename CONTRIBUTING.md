@@ -50,6 +50,15 @@ tests/vm/run.sh              # KERNEL=v6.1 tests another kernel version
 The VM tests boot a disposable machine, so that a faulty rule cannot affect
 yours. Please do not test blocking rules directly on a machine you depend on.
 
+For each pull request, CI runs them on the first release of a few kernel versions. The
+workflow "Kernel updates" runs them each week on the newest updates of 6.1, 6.12 and 6.18
+and on the latest stable kernel, and can also be started by hand. To do the same:
+
+```sh
+kernel=$(.github/newest-kernel.py 6.1) &&    # or "stable" instead of 6.1
+    KERNEL=$kernel tests/vm/run.sh
+```
+
 ## Rules
 
 - **Tests.** A change to what gets blocked needs a VM scenario that fails
