@@ -251,6 +251,76 @@ allowed "tool" as_service "curl --version"
 allowed "directory that would contain an entry" as_service "mkdir /srv/none && rmdir /srv/none"
 stop
 
+echo "== files that do not change"
+reset
+# The VM cannot read those of the host.
+for name in shadow sudoers; do echo old >/etc/$name.new && mv -f /etc/$name.new /etc/$name; done
+touch /srv/mounted
+mkdir -p /srv/mounted.d /etc/profile.d
+start
+# What the agent opens once, after the start, does not count.
+sleep 2.5
+watch_opens
+sleep 7
+nothing_opened "files that do not change are not opened again"
+# Other security tools report each time that these are opened.
+allowed "neither is /etc/shadow" opened_times shadow 0
+allowed "neither is /etc/sudoers" opened_times sudoers 0
+echo new >/etc/shadow.new && mv -f /etc/shadow.new /etc/shadow
+sleep 7
+allowed "a file that was replaced is opened once" opened_times shadow 1
+allowed "the others are still not opened" opened_times sudoers 0
+denied "file that was replaced" as_service "echo evil >>/etc/shadow"
+# Only the inode tells that these are protected, because their own names are others.
+mount --bind /srv/mounted /etc/shadow
+mount --bind /srv/mounted.d /etc/profile.d
+sleep 2.5
+denied "file mounted on a protected one" as_service "echo evil >>/etc/shadow"
+denied "directory mounted on a protected one" as_service "echo evil >/etc/profile.d/evil.sh"
+# The agent keeps them open.
+umount --lazy /etc/shadow /etc/profile.d
+sleep 2.5
+allowed "the same file, no longer mounted there" as_service "echo x >>/srv/mounted"
+allowed "the same directory, no longer mounted there" as_service "echo x >/srv/mounted.d/evil.sh"
+denied "file below it" as_service "echo evil >>/etc/shadow"
+stop
+
+echo "== files that do not change, own rules"
+# Files that the agent looks at, but does not use.
+cp /usr/bin/true /srv/runtime && chmod 777 /srv/runtime
+touch /srv/shell && mount --bind "$(readlink -f /bin/sh)" /srv/shell
+cp /usr/bin/true /srv/blocked
+cp /usr/bin/true /srv/replaced
+ln /srv/replaced /srv/other-name
+allowed "control: the program runs without the agent" /srv/other-name
+cat >$work/config.toml <<EOF
+[builtin]
+trusted-runtimes = ["/usr/bin/runc", "/srv/runtime"]
+[[rule]]
+name = "essential"
+path = "/srv/shell"
+action = "block"
+[[rule]]
+name = "blocked"
+path = "/srv/blocked"
+action = "block"
+EOF
+start --config $work/config.toml
+allowed "runtime that others can modify is reported" grep -q '/srv/runtime is ignored' $work/log
+allowed "essential program is reported" grep -q '/srv/shell is essential' $work/log
+sleep 2.5
+watch_opens
+sleep 7
+nothing_opened "files of own rules are not opened again either"
+allowed "program that has no rule yet" /srv/other-name
+mv /srv/replaced /srv/blocked
+sleep 2.5
+allowed "a program that was replaced is opened once" opened_times blocked 1
+denied "program that was replaced, by another name" /srv/other-name
+allowed "essential program" /bin/sh -c true
+stop
+umount /srv/shell
+
 echo "== off"
 reset
 printf '[builtin]\nservice-files = "off"\n' >$work/config.toml

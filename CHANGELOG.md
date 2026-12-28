@@ -6,6 +6,13 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Fixed
+
+- Torju no longer opens the files of rules and of `service-files` again every two
+  seconds, but only those that are new or were replaced. [Falco](https://falco.org)
+  reported each time that `/etc/shadow` and `/etc/sudoers` were opened, about 86,000 times
+  a day. It still does when Torju starts, and when one of these files is replaced.
+
 ## [0.3.0] - 2026-12-27
 
 **This version blocks more, even if you have set `unresolvable-path` to `"off"`:**
