@@ -61,7 +61,8 @@ and inode numbers would not work, because on overlayfs and btrfs those returned
 by `stat` are not the ones used internally. The agent learns the address through
 a second program, `file_fcntl`, attached only for that purpose. It then keeps the
 file open, so that the kernel cannot reuse the address. Every two seconds, it
-checks whether the path of the rule leads to another file.
+checks whether the path of the rule leads to another file, and updates the trie if a
+link on the way has changed.
 
 This check compares device and inode numbers, because all of them come from `stat`. The
 inode number of an open file is not used again, so a new file at the same path has another

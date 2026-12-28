@@ -68,7 +68,7 @@ fn run() -> Result<()> {
     let config = Config::load(cli.config.as_deref())?;
     let policy = Policy::compile(&config);
     match cli.command {
-        Command::Run => agent::run(&config, &policy),
+        Command::Run => agent::run(&config, policy),
         Command::Check => check(&config, &policy),
     }
 }

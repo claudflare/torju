@@ -97,7 +97,7 @@ const MAX_FINDINGS: usize = 1000;
 /// causes a steady stream of events could keep the agent from doing it.
 const MAX_EVENTS_PER_TURN: usize = 1024;
 
-pub fn run(config: &Config, policy: &Policy) -> Result<()> {
+pub fn run(config: &Config, mut policy: Policy) -> Result<()> {
     let mut output = Output::new().context("cannot start the output thread")?;
     check_bpf_lsm_is_active(&mut output)?;
     for finding in policy.findings() {
@@ -131,18 +131,19 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     }
 
     let cookie = random().context("cannot get random data")?;
-    let mut ebpf = load_maps(policy, cookie)?;
+    let mut ebpf = load_maps(&policy, cookie)?;
     load_programs(&mut ebpf, |name| !FILE_HOOKS.contains(&hook_of(name)))?;
     let mut rules = Trie::new(&mut ebpf, "RULES")?;
     rules.set(policy.kernel_rules().collect())?;
     let mut lists = Lists {
+        rules,
         services: Trie::new(&mut ebpf, "SERVICES")?,
         service_rules: Trie::new(&mut ebpf, "SERVICE_RULES")?,
         marks: AllMarks::new(&mut ebpf, cookie)?,
         findings: policy.findings().iter().map(Finding::to_string).collect(),
     };
     // Most rules work without the marks, so carry on if some cannot be set.
-    if let Err(error) = lists.refresh(&mut ebpf, config, policy, &mut output) {
+    if let Err(error) = lists.refresh(&mut ebpf, config, &mut policy, &mut output) {
         output.log(format_args!("problem: some rules may not apply: {error:#}"));
     }
     let mut events = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
@@ -194,8 +195,8 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     while !stop.load(Ordering::Relaxed) {
         let until_refresh = TICK.saturating_sub(last_refresh.elapsed());
         wait_for_events(&events, until_refresh, &mut output);
-        forward_events(&mut events, policy, &mut mounts, &mut limiter, &mut output);
-        report_suppressed(&mut limiter, false, policy, &mut output);
+        forward_events(&mut events, &policy, &mut mounts, &mut limiter, &mut output);
+        report_suppressed(&mut limiter, false, &policy, &mut output);
 
         let in_kernel: u64 = dropped.get(&0, 0).map_or(0, |cpus| cpus.iter().sum());
         let drops = in_kernel + output.dropped();
@@ -209,7 +210,7 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
             reported_drops = drops;
         }
         if last_refresh.elapsed() >= TICK {
-            if let Err(error) = lists.refresh(&mut ebpf, config, policy, &mut output) {
+            if let Err(error) = lists.refresh(&mut ebpf, config, &mut policy, &mut output) {
                 output.log(format_args!("cannot follow changed files: {error:#}"));
             }
             last_refresh = Instant::now();
@@ -222,13 +223,14 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     }
     // Detach the program before saying so.
     drop(ebpf);
-    report_suppressed(&mut limiter, true, policy, &mut output);
+    report_suppressed(&mut limiter, true, &policy, &mut output);
     output.log(format_args!("stopped, protection is no longer active"));
     Ok(())
 }
 
 /// What the kernel side must know about the files on this machine.
 struct Lists {
+    rules: Trie<RuleValue>,
     services: Trie<u32>,
     service_rules: Trie<RuleValue>,
     marks: AllMarks,
@@ -242,16 +244,19 @@ impl Lists {
         &mut self,
         ebpf: &mut Ebpf,
         config: &Config,
-        policy: &Policy,
+        policy: &mut Policy,
         output: &mut Output,
     ) -> Result<()> {
+        let findings = policy.look_up();
         let mut restrictions = policy.restrictions();
-        let findings = restrictions.findings.iter().map(Finding::to_string);
+        let findings = findings.iter().chain(&restrictions.findings);
+        let findings = findings.map(Finding::to_string);
         for finding in findings.collect::<BTreeSet<_>>() {
             if self.findings.len() < MAX_FINDINGS && self.findings.insert(finding.clone()) {
                 output.log(format_args!("{finding}"));
             }
         }
+        let own_rules = self.rules.set(policy.kernel_rules().collect());
         let programs = std::mem::take(&mut restrictions.programs);
         let services = self.services.set(programs);
         let rules = std::mem::take(&mut restrictions.rules);
@@ -260,7 +265,7 @@ impl Lists {
             .marks
             .refresh(ebpf, config, policy, restrictions, output);
         // One that fails must not stop the others.
-        services.and(service_rules).and(marks)
+        own_rules.and(services).and(service_rules).and(marks)
     }
 }
 

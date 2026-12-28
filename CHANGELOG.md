@@ -19,6 +19,10 @@ project follows [Semantic Versioning](https://semver.org).
 - If a rule that blocks leads to an essential program such as `bash` or `systemctl`, for
   example through a link, Torju ignores it. After an upgrade replaced that program, the
   rule did apply, and blocked it for the whole machine.
+- After a link in the path of a rule was changed, for example `current` in a directory with
+  several releases, the rule still applied to the old target too, and a rule that allows
+  something in a blocked directory did not apply to the new one. This lasted until Torju
+  was restarted.
 
 ## [0.3.0] - 2026-12-27
 

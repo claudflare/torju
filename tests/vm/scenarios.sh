@@ -135,8 +135,13 @@ cp /usr/bin/true /opt/xy
 cp /usr/bin/true /tmp/tool
 cp /bin/busybox /opt/busybox
 mkdir -p /run/torju-rel1 /run/torju-rel2
+cp /usr/bin/true /run/torju-rel1/x
 cp /usr/bin/true /run/torju-rel2/x
 ln -s torju-rel1 /run/torju-current
+mkdir /opt/uploads/bin1 /opt/uploads/bin2
+cp /usr/bin/true /opt/uploads/bin1/x
+cp /usr/bin/true /opt/uploads/bin2/x
+ln -s bin1 /opt/uploads/bin
 cat >$work/config.toml <<'EOF'
 [builtin]
 trusted-runtimes = ["/opt/trusted"]
@@ -165,6 +170,10 @@ name = "uploads"
 path = "/opt/uploads/"
 action = "block"
 [[rule]]
+name = "converters"
+path = "/opt/uploads/bin/"
+action = "allow"
+[[rule]]
 name = "late"
 path = "/run/torju-link/"
 action = "block"
@@ -192,11 +201,19 @@ allowed "memfd from a trusted caller" /opt/trusted $work/payload.py memfd x
 denied "memfd from a trusted caller run by a user" as_user /opt/trusted $work/payload.py memfd x
 allowed "unmounted filesystem from a trusted caller" /opt/trusted $work/payload.py unmounted /mnt
 denied "unmounted filesystem from an untrusted caller" payload unmounted /mnt
-ln -sfn torju-rel2 /run/torju-current; sleep 3
+denied "directory of a rule, through a link" /run/torju-rel1/x
+allowed "other directory" /run/torju-rel2/x
+allowed "allow rule inside a blocked directory, through a link" /opt/uploads/bin1/x
+denied "other directory" /opt/uploads/bin2/x
+ln -sfn torju-rel2 /run/torju-current; ln -sfn bin2 /opt/uploads/bin; sleep 3
 denied "link of a rule that was changed" /run/torju-current/x
+allowed "its old target" /run/torju-rel1/x
+allowed "link of an allow rule that was changed" /opt/uploads/bin/x
+denied "its old target" /opt/uploads/bin1/x
 mkdir -p /run/torju-late && cp /usr/bin/true /run/torju-late/x
 denied "directory created after the start, through a link" /run/torju-link/x
 grep -q 'could make this machine unusable' $work/log && pass "blocking /usr is refused" || fail "blocking /usr is refused"
+[ -z "$(sort $work/log | uniq -d)" ] && pass "each problem is reported once" || fail "each problem is reported once"
 logged "alert event" '"action":"alert","rule":"watch","path":"/var/tmp/x"'
 kill -HUP $agent; sleep 0.2
 denied "still active after SIGHUP" /tmp/x
