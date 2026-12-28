@@ -22,6 +22,9 @@ use torju_common::{
 /// Set in `file.f_mode` if the file was opened for writing.
 const FMODE_WRITE: u32 = 2;
 
+/// Set in `file.f_mode` if opening the file has created it.
+const FMODE_CREATED: u32 = 1 << 20;
+
 /// Longest name of a file, with a NUL.
 const NAME_CAPACITY: usize = 256;
 
@@ -213,8 +216,9 @@ pub fn file_inode(file: *const u8) -> Option<InodeAddress> {
 }
 
 #[inline(always)]
-pub fn is_open_for_writing(file: *const u8) -> bool {
-    field::<u32>(file, &OFF_FILE_MODE).unwrap_or(0) & FMODE_WRITE != 0
+pub fn is_new_or_open_for_writing(file: *const u8) -> bool {
+    let mode: u32 = field(file, &OFF_FILE_MODE).unwrap_or(0);
+    mode & (FMODE_WRITE | FMODE_CREATED) != 0
 }
 
 /// The `struct dentry` of an open file: its name and place in the filesystem.

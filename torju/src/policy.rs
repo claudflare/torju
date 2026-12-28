@@ -8,7 +8,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Error, Result, ensure};
 use torju_common::{
     ACTION_ALERT, ACTION_ALLOW, ACTION_BLOCK, FLAG_EXEMPT_TRUSTED_CALLERS, RULE_PATH_LEN,
     RULE_SERVICE_FILES, RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue,
@@ -97,9 +97,16 @@ impl fmt::Display for Finding {
 
 #[derive(Debug)]
 pub struct Policy {
+    host: Host,
+    /// The index of a rule is its id, which events refer to, so it must not change.
     rules: Vec<CompiledRule>,
-    /// Rule index by pattern. See [`pattern`] for the encoding.
+    /// The paths of the rules. If several rules cover the same, the first one applies.
+    paths: Vec<RulePath>,
+    /// Rule index by pattern, for the paths and what they currently lead to. See
+    /// [`pattern`] for the encoding.
     patterns: BTreeMap<Vec<u8>, usize>,
+    /// The essential programs that were found, and what they led to the last time.
+    essential: BTreeMap<PathBuf, PathBuf>,
     unresolvable_path: Action,
     services: ServicePolicy,
     /// What services must not change, and what happens if they try. `None` if this
@@ -117,7 +124,20 @@ struct CompiledRule {
     flags: u32,
 }
 
+#[derive(Debug)]
+struct RulePath {
+    path: String,
+    pattern: Vec<u8>,
+    /// Index of the rule.
+    rule: usize,
+    is_builtin: bool,
+    /// What the last successful lookup gave. `None` if the path itself is all that is
+    /// known.
+    target: Option<Resolved>,
+}
+
 /// What the policy needs to know about the machine.
+#[derive(Debug)]
 struct Host {
     essential_programs: Vec<PathBuf>,
     /// Symbolic links are only followed if they belong to this user.
@@ -130,13 +150,16 @@ impl Policy {
             essential_programs: ESSENTIAL_PROGRAMS.iter().map(PathBuf::from).collect(),
             trusted_uid: ROOT_UID,
         };
-        Self::compile_for(config, &host)
+        Self::compile_for(config, host)
     }
 
-    fn compile_for(config: &Config, host: &Host) -> Self {
+    fn compile_for(config: &Config, host: Host) -> Self {
         let mut policy = Self {
+            host,
             rules: Vec::new(),
+            paths: Vec::new(),
             patterns: BTreeMap::new(),
+            essential: BTreeMap::new(),
             unresolvable_path: config
                 .builtin
                 .unresolvable_path
@@ -153,23 +176,18 @@ impl Policy {
         };
 
         for rule in &config.rules {
-            if let Err(error) = policy.add_user_rule(&rule.name, &rule.path, rule.action, host) {
-                policy.problem(&rule.name, format_args!("ignored, {error:#}"));
+            if let Err(error) = policy.add_user_rule(&rule.name, &rule.path, rule.action) {
+                let finding = problem(&rule.name, format_args!("ignored, {error:#}"));
+                policy.findings.push(finding);
             }
         }
         // Added last, so that a user rule for the same path takes precedence.
         if let Some(action) = config.builtin.world_writable_dirs.action() {
-            policy.add_builtin(
-                WORLD_WRITABLE_DIRS_RULE,
-                action,
-                0,
-                WORLD_WRITABLE_DIRS,
-                host,
-            );
+            policy.add_builtin(WORLD_WRITABLE_DIRS_RULE, action, 0, WORLD_WRITABLE_DIRS);
         }
         if let Some(action) = config.builtin.memfd.action() {
             let flags = FLAG_EXEMPT_TRUSTED_CALLERS;
-            policy.add_builtin(MEMFD_RULE, action, flags, &[MEMFD_PREFIX], host);
+            policy.add_builtin(MEMFD_RULE, action, flags, &[MEMFD_PREFIX]);
         }
         for caller in &config.builtin.trusted_runtimes {
             if !caller.is_absolute() {
@@ -177,14 +195,15 @@ impl Policy {
                 policy.findings.push(Finding::Problem(text));
             }
         }
-        policy.spare_essential_programs(host);
-        policy.add_services(config, host);
+        let findings = policy.look_up();
+        policy.findings.extend(findings);
+        policy.add_services(config);
         let restrictions = policy.restrictions();
         policy.findings.extend(restrictions.findings);
         policy
     }
 
-    fn add_services(&mut self, config: &Config, host: &Host) {
+    fn add_services(&mut self, config: &Config) {
         let mut value = |name: &str, mode: Mode| {
             mode.action().map(|action| {
                 self.rules.push(CompiledRule {
@@ -199,13 +218,14 @@ impl Policy {
         let tools = value(SERVICE_TOOLS_RULE, config.builtin.service_tools);
         self.service_files = config.builtin.service_files.action().map(|action| {
             let list = &config.services.files;
-            let files = FilePolicy::new(list, host.trusted_uid, &mut self.findings);
+            let files = FilePolicy::new(list, self.host.trusted_uid, &mut self.findings);
             (action, files)
         });
         if shells.is_none() && tools.is_none() && self.service_files.is_none() {
             return;
         }
-        let essential = host
+        let essential = self
+            .host
             .essential_programs
             .iter()
             .filter_map(|program| program.canonicalize().ok())
@@ -216,7 +236,7 @@ impl Policy {
             shells,
             tools,
             essential,
-            host.trusted_uid,
+            self.host.trusted_uid,
             &mut self.findings,
         );
     }
@@ -227,26 +247,14 @@ impl Policy {
     /// A rule for a directory is not: a service may be able to write to it.
     pub fn restrictions(&self) -> Restrictions {
         let exceptions = self
-            .patterns
-            .iter()
-            .filter(|(pattern, _)| pattern.ends_with(b"\0"))
-            .filter(|&(_, &index)| self.rules[index].action != Action::Block)
-            .filter_map(|(pattern, _)| resolve(&display(pattern), ROOT_UID).ok())
-            .map(|resolved| resolved.path);
+            .targets()
+            .filter(|(target, _)| !target.path.ends_with('/'))
+            .filter(|&(_, index)| self.rules[index].action != Action::Block)
+            .map(|(target, _)| target.path.clone());
         self.services.resolve(exceptions)
     }
 
-    fn problem(&mut self, rule: &str, text: impl fmt::Display) {
-        let text = format!("rule \"{rule}\": {text}");
-        self.findings.push(Finding::Problem(text));
-    }
-
-    fn note(&mut self, rule: &str, text: impl fmt::Display) {
-        let text = format!("rule \"{rule}\": {text}");
-        self.findings.push(Finding::Note(text));
-    }
-
-    fn add_user_rule(&mut self, name: &str, path: &str, action: Action, host: &Host) -> Result<()> {
+    fn add_user_rule(&mut self, name: &str, path: &str, action: Action) -> Result<()> {
         ensure!(!name.is_empty(), "the name is empty");
         ensure!(
             !RESERVED_NAMES.contains(&name),
@@ -257,130 +265,86 @@ impl Policy {
             "the name is already used"
         );
         validate(path)?;
-        let literal = pattern(path)?;
-        ensure!(
-            self.patterns.len() + 2 + WORLD_WRITABLE_DIRS.len() * 2 < MAX_PATTERNS,
-            "there are too many rules"
-        );
-        if let Some(&other) = self.patterns.get(&literal) {
-            bail!(
-                "{path} is already covered by rule \"{}\"",
-                self.rules[other].name
-            );
-        }
-
-        let index = self.rules.len();
+        self.paths.push(RulePath {
+            path: path.to_owned(),
+            pattern: pattern(path)?,
+            rule: self.rules.len(),
+            is_builtin: false,
+            target: None,
+        });
         self.rules.push(CompiledRule {
             name: name.to_owned(),
             action,
             flags: 0,
         });
-        self.patterns.insert(literal, index);
-
-        // The kernel sees resolved paths, so a rule for a symbolic link must
-        // also cover its target.
-        let resolved = match resolve(path, host.trusted_uid) {
-            Ok(resolved) => resolved,
-            Err(error) => {
-                self.problem(name, format_args!("cannot resolve {path}: {error:#}"));
-                return Ok(());
-            }
-        };
-        match pattern(&resolved.path) {
-            Ok(alias) => {
-                let owner = *self.patterns.entry(alias).or_insert(index);
-                if owner != index {
-                    let other = self.rules[owner].name.clone();
-                    let target = &resolved.path;
-                    self.problem(
-                        name,
-                        format_args!("{target} is already covered by rule \"{other}\""),
-                    );
-                }
-            }
-            Err(error) => self.problem(name, error),
-        }
-        self.inspect(name, action, &resolved);
         Ok(())
     }
 
-    /// Reports likely mistakes in a rule.
-    fn inspect(&mut self, name: &str, action: Action, resolved: &Resolved) {
-        let path = &resolved.path;
-        if let Some(parent) = &resolved.missing_below {
-            self.note(name, format_args!("{path} does not exist"));
-            let world_writable = fs::metadata(parent).is_ok_and(|m| m.mode() & 0o002 != 0);
-            if action == Action::Allow && world_writable {
-                self.note(
-                    name,
-                    format_args!("any user can create it and run programs from it"),
-                );
-            }
-            return;
-        }
-        let Ok(metadata) = fs::metadata(path.trim_end_matches('/')) else {
-            return;
-        };
-        match (metadata.is_dir(), path.ends_with('/')) {
-            (true, false) => self.problem(
-                name,
-                format_args!("{path} is a directory, write \"{path}/\" to match its content"),
-            ),
-            (false, true) if path != "/" => self.problem(
-                name,
-                format_args!("{path} is not a directory, remove the trailing \"/\""),
-            ),
-            _ => {}
-        }
-    }
-
-    fn add_builtin(
-        &mut self,
-        name: &str,
-        action: Action,
-        flags: u32,
-        prefixes: &[&str],
-        host: &Host,
-    ) {
+    fn add_builtin(&mut self, name: &str, action: Action, flags: u32, prefixes: &[&str]) {
         let index = self.rules.len();
         self.rules.push(CompiledRule {
             name: name.to_owned(),
             action,
             flags,
         });
-        for prefix in prefixes {
-            self.patterns
-                .entry(prefix.as_bytes().to_vec())
-                .or_insert(index);
-            if let Ok(resolved) = resolve(prefix, host.trusted_uid)
-                && resolved.path.ends_with('/')
-                && let Ok(alias) = pattern(&resolved.path)
-            {
-                self.patterns.entry(alias).or_insert(index);
+        self.paths.extend(prefixes.iter().map(|&prefix| RulePath {
+            path: prefix.to_owned(),
+            // Not a program, even without a final `/`.
+            pattern: prefix.as_bytes().to_vec(),
+            rule: index,
+            is_builtin: true,
+            target: None,
+        }));
+    }
+
+    /// Looks up again what the paths of the rules lead to, because links may have changed.
+    /// Returns likely mistakes in the rules, also those that are known.
+    pub fn look_up(&mut self) -> Vec<Finding> {
+        let mut findings = Vec::new();
+        self.patterns.clear();
+        for path in &mut self.paths {
+            let problems = path.look_up(&self.rules, self.host.trusted_uid, &mut self.patterns);
+            if !path.is_builtin {
+                findings.extend(problems);
             }
         }
+        self.spare_essential_programs(&mut findings);
+        findings
     }
 
     /// Removes the patterns that would block an essential program.
-    fn spare_essential_programs(&mut self, host: &Host) {
-        for program in &host.essential_programs {
-            let Ok(program) = program.canonicalize() else {
-                continue;
-            };
-            while let Some((pattern, index)) = self.find(program.as_os_str().as_encoded_bytes())
+    fn spare_essential_programs(&mut self, findings: &mut Vec<Finding>) {
+        for program in &self.host.essential_programs {
+            // One that is missing may be about to come back, and must run then.
+            if let Ok(target) = program.canonicalize() {
+                self.essential.insert(program.clone(), target);
+            }
+        }
+        for program in self.essential.values() {
+            let path = program.as_os_str().as_encoded_bytes();
+            while let Some((pattern, index)) = find(&self.patterns, path)
                 && self.rules[index].action == Action::Block
             {
                 self.patterns.remove(&pattern);
                 let path = display(&pattern);
-                self.problem(
-                    &self.rules[index].name.clone(),
+                findings.push(problem(
+                    &self.rules[index].name,
                     format_args!(
                         "{path} is ignored, because blocking {} could make this machine unusable",
                         program.display()
                     ),
-                );
+                ));
             }
         }
+    }
+
+    /// What the paths of the rules currently lead to, with the index of the rule. Without
+    /// those that are ignored.
+    fn targets(&self) -> impl Iterator<Item = (&Resolved, usize)> {
+        self.paths
+            .iter()
+            .filter(|path| self.patterns.get(&path.pattern) == Some(&path.rule))
+            .filter_map(|path| Some((path.target.as_ref()?, path.rule)))
     }
 
     /// Patterns and values for the kernel's `RULES` map.
@@ -391,17 +355,11 @@ impl Policy {
     }
 
     /// Current location of the directories and programs named by a rule, for the
-    /// kernel's `MARKED` map. Links are resolved each time, because they may
-    /// have changed.
+    /// kernel's `MARKED` map.
     pub fn marked_paths(&self) -> impl Iterator<Item = (String, RuleValue)> {
-        self.patterns
-            .iter()
-            .filter(|(pattern, _)| pattern.ends_with(b"/") || pattern.ends_with(b"\0"))
-            .filter_map(|(pattern, &index)| {
-                let resolved = resolve(&display(pattern), ROOT_UID).ok()?;
-                let exists = resolved.missing_below.is_none();
-                exists.then(|| (resolved.path, self.kernel_value(index)))
-            })
+        self.targets()
+            .filter(|(target, _)| target.missing_below.is_none())
+            .map(|(target, index)| (target.path.clone(), self.kernel_value(index)))
     }
 
     fn kernel_value(&self, index: usize) -> RuleValue {
@@ -458,24 +416,133 @@ impl Policy {
         let rule = self.rules.get(value.rule_id as usize)?;
         (value.action != ACTION_ALLOW).then_some((rule.action, rule.name.as_str()))
     }
+}
 
-    /// Finds the pattern for a path the way the kernel's trie does.
-    fn find(&self, path: &[u8]) -> Option<(Vec<u8>, usize)> {
-        let mut path = path.to_vec();
-        path.push(0);
-        self.patterns
-            .iter()
-            .filter(|(pattern, _)| path.starts_with(pattern))
-            .max_by_key(|(pattern, _)| pattern.len())
-            .map(|(pattern, &index)| (pattern.clone(), index))
+impl RulePath {
+    /// Adds the patterns of this path and of what it currently leads to, unless an earlier
+    /// path covers them. Returns likely mistakes.
+    fn look_up(
+        &mut self,
+        rules: &[CompiledRule],
+        trusted_uid: u32,
+        patterns: &mut BTreeMap<Vec<u8>, usize>,
+    ) -> Vec<Finding> {
+        let CompiledRule { name, action, .. } = &rules[self.rule];
+        let path = &self.path;
+        let mut findings = Vec::new();
+        if !self.is_builtin {
+            let owner = patterns.get(&self.pattern);
+            let reason = if patterns.len() + 2 + WORLD_WRITABLE_DIRS.len() * 2 >= MAX_PATTERNS {
+                Some("there are too many rules".to_owned())
+            } else {
+                owner.map(|&other| already_covered(path, &rules[other]))
+            };
+            if let Some(reason) = reason {
+                self.target = None;
+                return vec![problem(name, format_args!("ignored, {reason}"))];
+            }
+        }
+        patterns.entry(self.pattern.clone()).or_insert(self.rule);
+        if path == MEMFD_PREFIX {
+            return findings;
+        }
+
+        // The kernel sees resolved paths, so a rule for a symbolic link must
+        // also cover its target.
+        match resolve(path, trusted_uid) {
+            Ok(target) => self.target = Some(target),
+            Err(error) => {
+                let text = format_args!("cannot resolve {path}: {error:#}");
+                findings.push(problem(name, text));
+                // Others may be able to cause such an error, for example with a filesystem
+                // that only they can read. The rule then goes on as before.
+                if !is_temporary(&error) {
+                    self.target = None;
+                }
+            }
+        }
+        let Some(target) = &self.target else {
+            return findings;
+        };
+        match pattern(&target.path) {
+            Ok(alias) => {
+                let owner = *patterns.entry(alias).or_insert(self.rule);
+                if owner != self.rule {
+                    let text = already_covered(&target.path, &rules[owner]);
+                    findings.push(problem(name, text));
+                }
+            }
+            Err(error) => findings.push(problem(name, error)),
+        }
+        findings.extend(inspect(name, *action, target));
+        findings
     }
 }
 
-/// Canonical paths of the programs that rules never block.
-pub fn essential_programs() -> impl Iterator<Item = PathBuf> {
-    ESSENTIAL_PROGRAMS
+fn already_covered(path: &str, rule: &CompiledRule) -> String {
+    format!("{path} is already covered by rule \"{}\"", rule.name)
+}
+
+/// Whether something may exist, but could not be looked up.
+fn is_temporary(error: &Error) -> bool {
+    error.downcast_ref::<io::Error>().is_some_and(|error| {
+        !matches!(
+            error.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    })
+}
+
+/// Finds likely mistakes in a rule.
+fn inspect(name: &str, action: Action, target: &Resolved) -> Vec<Finding> {
+    let path = &target.path;
+    if let Some(parent) = &target.missing_below {
+        let mut findings = vec![note(name, format_args!("{path} does not exist"))];
+        let world_writable = fs::metadata(parent).is_ok_and(|m| m.mode() & 0o002 != 0);
+        if action == Action::Allow && world_writable {
+            let text = "any user can create it and run programs from it";
+            findings.push(note(name, text));
+        }
+        return findings;
+    }
+    let Ok(metadata) = fs::metadata(path.trim_end_matches('/')) else {
+        return Vec::new();
+    };
+    match (metadata.is_dir(), path.ends_with('/')) {
+        (true, false) => vec![problem(
+            name,
+            format_args!("{path} is a directory, write \"{path}/\" to match its content"),
+        )],
+        (false, true) if path != "/" => vec![problem(
+            name,
+            format_args!("{path} is not a directory, remove the trailing \"/\""),
+        )],
+        _ => Vec::new(),
+    }
+}
+
+fn problem(rule: &str, text: impl fmt::Display) -> Finding {
+    Finding::Problem(format!("rule \"{rule}\": {text}"))
+}
+
+fn note(rule: &str, text: impl fmt::Display) -> Finding {
+    Finding::Note(format!("rule \"{rule}\": {text}"))
+}
+
+/// Finds the pattern for a path the way the kernel's trie does.
+fn find(patterns: &BTreeMap<Vec<u8>, usize>, path: &[u8]) -> Option<(Vec<u8>, usize)> {
+    let mut path = path.to_vec();
+    path.push(0);
+    patterns
         .iter()
-        .filter_map(|program| Path::new(program).canonicalize().ok())
+        .filter(|(pattern, _)| path.starts_with(pattern))
+        .max_by_key(|(pattern, _)| pattern.len())
+        .map(|(pattern, &index)| (pattern.clone(), index))
+}
+
+/// The programs that rules never block. Their paths can lead through links.
+pub fn essential_programs() -> impl Iterator<Item = &'static Path> {
+    ESSENTIAL_PROGRAMS.iter().map(Path::new)
 }
 
 pub fn kernel_action(action: Action) -> u32 {
@@ -528,6 +595,7 @@ pub fn validate(path: &str) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 pub struct Resolved {
     pub path: String,
     /// Deepest existing directory, if the path does not exist.
@@ -622,7 +690,7 @@ mod tests {
             // The test creates its own links.
             trusted_uid: fs::metadata("/proc/self").unwrap().uid(),
         };
-        Policy::compile_for(&toml::from_str(config).unwrap(), &host)
+        Policy::compile_for(&toml::from_str(config).unwrap(), host)
     }
 
     fn rule(name: &str, path: &str, action: &str) -> String {
@@ -630,7 +698,7 @@ mod tests {
     }
 
     fn matched<'a>(policy: &'a Policy, path: &str) -> Option<(&'a str, Action)> {
-        policy.find(path.as_bytes()).map(|(_, index)| {
+        find(&policy.patterns, path.as_bytes()).map(|(_, index)| {
             let rule = &policy.rules[index];
             (rule.name.as_str(), rule.action)
         })
@@ -728,6 +796,115 @@ mod tests {
             Some(("r", Action::Alert))
         );
         assert_eq!(problems(&policy), 0);
+    }
+
+    /// Rules for `dir/`, `tool` and `old/other`. The first two are links to `old/` and
+    /// `old/tool`.
+    fn policy_with_links(name: &str) -> (TempDir, Policy) {
+        let dir = TempDir::new(name);
+        for name in ["old", "new"] {
+            fs::create_dir(dir.path(name)).unwrap();
+            fs::write(dir.path(&format!("{name}/tool")), "").unwrap();
+        }
+        fs::write(dir.path("old/other"), "").unwrap();
+        switch_links(&dir, "old");
+        let policy = compile(
+            &("[builtin]\nworld-writable-dirs = \"off\"\n".to_owned()
+                + &rule("dir", &dir.path("dir/"), "allow")
+                + &rule("tool", &dir.path("tool"), "alert")
+                + &rule("other", &dir.path("old/other"), "block")),
+        );
+        assert_eq!(policy.findings, []);
+        (dir, policy)
+    }
+
+    fn switch_links(dir: &TempDir, target: &str) {
+        for (link, target) in [("dir", target), ("tool", &format!("{target}/tool"))] {
+            let _ = fs::remove_file(dir.path(link));
+            std::os::unix::fs::symlink(target, dir.path(link)).unwrap();
+        }
+    }
+
+    /// The names of the rules for these files, which do not have to exist.
+    fn names(policy: &Policy, dir: &TempDir, files: [&str; 3]) -> [Option<String>; 3] {
+        files.map(|file| matched(policy, &dir.path(file)).map(|(name, _)| name.to_owned()))
+    }
+
+    #[test]
+    fn rules_follow_links_that_change() {
+        let (dir, mut policy) = policy_with_links("switched");
+        let name = |name: &str| Some(name.to_owned());
+        let marks = |policy: &Policy| -> Vec<(String, u32)> {
+            let marks = policy.marked_paths();
+            marks.map(|(path, value)| (path, value.rule_id)).collect()
+        };
+        let other = (dir.path("old/other"), 2);
+        let old = ["old/x", "old/tool", "old/other"];
+        let new = ["new/x", "new/tool", "new/other"];
+        assert_eq!(
+            names(&policy, &dir, old),
+            [name("dir"), name("tool"), name("other")]
+        );
+        assert_eq!(names(&policy, &dir, new), [None, None, None]);
+        let expected = [
+            (dir.path("old/"), 0),
+            (dir.path("old/tool"), 1),
+            other.clone(),
+        ];
+        assert_eq!(marks(&policy), expected);
+
+        switch_links(&dir, "new");
+        assert_eq!(policy.look_up(), []);
+        assert_eq!(names(&policy, &dir, old), [None, None, name("other")]);
+        assert_eq!(
+            names(&policy, &dir, new),
+            [name("dir"), name("tool"), name("dir")]
+        );
+        let expected = [(dir.path("new/"), 0), (dir.path("new/tool"), 1), other];
+        assert_eq!(marks(&policy), expected);
+
+        // A link that is gone leads nowhere.
+        fs::remove_file(dir.path("dir")).unwrap();
+        assert_eq!(policy.look_up().len(), 1);
+        assert_eq!(names(&policy, &dir, new), [None, name("tool"), None]);
+    }
+
+    #[test]
+    fn a_failed_lookup_changes_nothing() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let (dir, mut policy) = policy_with_links("failed");
+        let patterns = policy.patterns.clone();
+        // For root, this is not an error.
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o000)).unwrap();
+        let findings = policy.look_up();
+        fs::set_permissions(&dir.0, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(findings.len() == 3 || findings.is_empty(), "{findings:?}");
+        assert_eq!(policy.patterns, patterns);
+    }
+
+    #[test]
+    fn rules_that_were_covered_apply_after_a_change() {
+        let (dir, _) = policy_with_links("covered");
+        let mut policy = compile(
+            &(rule("link", &dir.path("dir/"), "block")
+                + &rule("direct", &dir.path("old/"), "alert")),
+        );
+        assert_eq!(problems(&policy), 1);
+        assert_eq!(
+            matched(&policy, &dir.path("old/x")),
+            Some(("link", Action::Block))
+        );
+        switch_links(&dir, "new");
+        assert_eq!(policy.look_up(), []);
+        assert_eq!(
+            matched(&policy, &dir.path("old/x")),
+            Some(("direct", Action::Alert))
+        );
+        assert_eq!(
+            matched(&policy, &dir.path("new/x")),
+            Some(("link", Action::Block))
+        );
     }
 
     #[test]

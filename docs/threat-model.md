@@ -120,10 +120,17 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   one of them.
 - Paths are seen from the calling process's root directory. In a container, a
   rule for `/tmp/` therefore covers the container's own `/tmp`.
+- If a service changes a file on a filesystem that only its container can see, `path` in
+  the event starts at the root of that filesystem. It can look like a path of the host,
+  such as `/etc/passwd`.
 - Rootless container runtimes that run themselves from a memfd or an unmounted
   filesystem are blocked, because they do not run as root. So are those in a directory
   that `trusted-runtimes` does not list. Their containers then do not start.
 - After a file, directory or link named by a rule is replaced, it can take two
   seconds until the rule fully applies again.
+- Other security tools can report that Torju opens `/etc/shadow` and `/etc/sudoers`, as
+  Falco does with its rule "Read sensitive file untrusted". This happens when Torju
+  starts and when one of these files is replaced, for example by `passwd`. Torju only
+  opens them with `O_PATH`, to identify them, and never reads them.
 - The agent keeps the files and directories of rules open, so a filesystem that contains
   one cannot be unmounted while it runs, except with `umount --lazy`.

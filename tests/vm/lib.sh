@@ -19,7 +19,18 @@ mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 pass() { echo "ok    $1"; }
 fail() { echo "FAIL  $1"; failures=$((failures + 1)); }
 allowed() { local name=$1; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name (was denied)"; fi; }
-denied() { local name=$1; shift; if "$@" >/dev/null 2>&1; then fail "$name (was allowed)"; else pass "$name"; fi; }
+# A program that is missing (127) or takes too long (124) was not denied.
+denied() {
+    local name=$1 status
+    shift
+    "$@" >/dev/null 2>&1
+    status=$?
+    case $status in
+    0) fail "$name (was allowed)" ;;
+    124 | 127) fail "$name (was not denied, status $status)" ;;
+    *) pass "$name (status $status)" ;;
+    esac
+}
 # Documented gaps. If one starts being denied, update docs/threat-model.md.
 known_gap() { local name=$1; shift; if "$@" >/dev/null 2>&1; then echo "gap   $name"; else fail "$name is now denied, update the docs"; fi; }
 logged() {
@@ -42,6 +53,30 @@ start() {
     exit 1
 }
 stop() { kill $agent; wait $agent; }
+
+tracing=/sys/kernel/tracing
+# Records which files the agent opens from now on, except directories. inotify and
+# fanotify do not report files that are opened with O_PATH.
+watch_opens() {
+    local directory
+    directory=$(python3 -c 'import os; print(os.O_DIRECTORY)')
+    [ -e $tracing/trace ] || mount -t tracefs tracefs $tracing
+    [ -e $tracing/events/torju ] && echo 0 >$tracing/events/torju/opens/enable
+    echo 'p:torju/opens do_sys_openat2 name=+0($arg2):ustring flags=+0($arg3):x64' >$tracing/kprobe_events &&
+        echo "common_pid == $agent && !(flags & $directory)" >$tracing/events/torju/opens/filter &&
+        echo >$tracing/trace &&
+        echo 1 >$tracing/events/torju/opens/enable ||
+        fail "the files that the agent opens can be recorded"
+}
+# The last part of their paths, because the agent opens one part after the other.
+opened() { sed -n 's/.* name="\{0,1\}\([^"]*\)"\{0,1\} flags=.*/\1/p' $tracing/trace; }
+opened_times() { [ "$(opened | grep -cxF -- "$1")" = "$2" ]; }
+# Shows what was opened if there is something.
+nothing_opened() {
+    local name=$1 names
+    names=$(opened | sort | uniq -c)
+    if [ -z "$names" ]; then pass "$name"; else fail "$name, but these were, with the number of times:"; echo "$names"; fi
+}
 
 # Whether this VM runs that part of the script. run.sh starts a VM for each `part`, and
 # without one, everything runs.

@@ -1,7 +1,7 @@
 use aya_build::{Package, Toolchain};
 
 /// Nightly toolchain used for the eBPF object, which needs `-Z build-std`.
-/// Pinned so that builds are reproducible. Keep in sync with the CI workflow
+/// Pinned so that builds are reproducible. Keep in sync with the CI workflows
 /// and the README.
 const EBPF_TOOLCHAIN: &str = "nightly-2026-12-24";
 

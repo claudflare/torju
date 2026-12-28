@@ -62,7 +62,7 @@ directories that are not separate filesystems, and a record of the attempts.
 ## Requirements
 
 - Linux with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The end-to-end
-  tests have passed on 6.1, 6.12 and 6.18, on x86-64. Blocking was also checked
+  tests have passed on 6.1, 6.12, 6.18 and 7.4, on x86-64. Blocking was also checked
   on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14). A kernel that is
   older than 6.1.54 and fully preemptible, such as `linux-lowlatency`, can
   [skip checks under load](docs/threat-model.md#limitations). Torju warns about it.

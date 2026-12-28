@@ -10,11 +10,11 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use aya::{
     Ebpf, Pod,
-    maps::{self, Array, MapData},
+    maps::{self, Array, MapData, MapError},
     programs::{Lsm, lsm::LsmLinkId},
 };
 use rustix::{
-    fs::{FileType, Mode, OFlags, Stat, fstat, open, openat},
+    fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, open, openat, stat, statat},
     io::Errno,
 };
 use torju_common::{
@@ -28,6 +28,7 @@ use crate::{
     output::Output,
     policy::{self, Finding, Policy},
     services::Restrictions,
+    tries::is_missing,
 };
 
 const IDENTIFY_HOOK: &str = "file_fcntl";
@@ -44,6 +45,9 @@ type FileId = (u64, u64);
 /// Files to mark, with their value. The file can only be missing if it has a mark.
 type Wanted<V> = HashMap<FileId, (Option<OwnedFd>, V)>;
 
+/// A file that exists. It is only open if the caller needed that.
+type Found = (FileId, Option<OwnedFd>);
+
 /// A map keyed by inode address, and the files it has entries for.
 struct Marks<V: Pod> {
     map: maps::HashMap<MapData, InodeAddress, V>,
@@ -53,9 +57,17 @@ struct Marks<V: Pod> {
 struct Mark<V> {
     /// Must stay open for as long as the map has an entry for `inode`: this is
     /// what prevents the kernel from using the address for another inode.
-    _file: OwnedFd,
+    file: OwnedFd,
     inode: InodeAddress,
     value: V,
+}
+
+impl<V> Mark<V> {
+    /// Whether `id` still stands for this file. As long as the file is open, its inode
+    /// number is not used again, but btrfs reuses the device number of a deleted subvolume.
+    fn is_current(&self, id: &FileId) -> bool {
+        fstat(&self.file).is_ok_and(|stat| file_id(&stat) == *id)
+    }
 }
 
 impl<V: Pod + PartialEq> Marks<V> {
@@ -69,22 +81,42 @@ impl<V: Pod + PartialEq> Marks<V> {
         })
     }
 
+    /// Whether this file has a mark already, and so does not have to be opened again.
+    /// Security tools such as Falco report each time that `/etc/shadow` is opened.
+    fn has(&self, id: &FileId) -> bool {
+        self.marked.get(id).is_some_and(|mark| mark.is_current(id))
+    }
+
     /// Makes `wanted` the only marked files. They may have been replaced since
-    /// the last call, for example by a package upgrade.
+    /// the last call, for example by a package upgrade. If a mark cannot be changed, the
+    /// next call tries again.
     fn set(&mut self, mut wanted: Wanted<V>, ebpf: &mut Ebpf, cookie: u64) -> Result<()> {
         let map = &mut self.map;
+        let mut result = Ok(());
         self.marked.retain(|id, mark| {
-            if let Some((_, value)) = wanted.remove(id) {
-                if value != mark.value && map.insert(&mark.inode, &value, 0).is_ok() {
-                    mark.value = value;
+            if let Some((file, value)) = wanted.remove(id) {
+                // Another file has the same ID now. If this failed, closing the old one
+                // would leave a dangling address.
+                if file.is_some()
+                    && !mark.is_current(id)
+                    && is_removed(map.remove(&mark.inode), &mut result)
+                {
+                    wanted.insert(*id, (file, value));
+                    return false;
+                }
+                if value != mark.value {
+                    match map.insert(&mark.inode, &value, 0) {
+                        Ok(()) => mark.value = value,
+                        Err(error) => keep_first(&mut result, error, "cannot change a mark"),
+                    }
                 }
                 return true;
             }
-            // If this failed, closing the file would leave a dangling address.
-            map.remove(&mark.inode).is_err()
+            // The same goes for this.
+            !is_removed(map.remove(&mark.inode), &mut result)
         });
         if wanted.is_empty() {
-            return Ok(());
+            return result;
         }
         let mut identifier = Identifier::attach(ebpf, cookie)?;
         for (id, (file, value)) in wanted {
@@ -95,14 +127,27 @@ impl<V: Pod + PartialEq> Marks<V> {
             self.map
                 .insert(&inode, &value, 0)
                 .context("cannot store an inode")?;
-            let mark = Mark {
-                _file: file,
-                inode,
-                value,
-            };
+            let mark = Mark { file, inode, value };
             self.marked.insert(id, mark);
         }
-        Ok(())
+        result
+    }
+}
+
+/// Whether the mark is gone. Otherwise, this keeps the error if it is the first one.
+fn is_removed(removed: Result<(), MapError>, result: &mut Result<()>) -> bool {
+    match removed {
+        Err(error) if !is_missing(&error) => {
+            keep_first(result, error, "cannot remove a mark");
+            false
+        }
+        _ => true,
+    }
+}
+
+fn keep_first(result: &mut Result<()>, error: MapError, text: &'static str) {
+    if result.is_ok() {
+        *result = Err(error).context(text);
     }
 }
 
@@ -148,7 +193,7 @@ impl FileMarks {
         cookie: u64,
     ) -> Result<()> {
         // The other names must not depend on whether this works.
-        let result = self.inodes.set(inodes, ebpf, cookie);
+        let mut result = self.inodes.set(inodes, ebpf, cookie);
         let anywhere = anywhere.iter();
         let mut wanted: HashMap<FileName, u32> = anywhere
             .map(|name| (file_name(0, name), NAME_PROTECTED))
@@ -160,8 +205,9 @@ impl FileMarks {
         }
         // Remove first, to make room. Try again later if this fails.
         let map = &mut self.map;
-        self.names
-            .retain(|name, _| wanted.contains_key(name) || map.remove(name).is_err());
+        self.names.retain(|name, _| {
+            wanted.contains_key(name) || !is_removed(map.remove(name), &mut result)
+        });
         for (name, value) in wanted {
             if self.names.get(&name) != Some(&value) {
                 self.map
@@ -246,9 +292,9 @@ pub struct AllMarks {
     service_programs: Marks<RuleValue>,
     callers: Marks<u32>,
     files: FileMarks,
-    /// Essential programs and the directories that contain them, which are never
+    /// Essential programs with the directories that contain them, which are never
     /// blocked.
-    essential: HashSet<FileId>,
+    essential: HashMap<&'static Path, Vec<FileId>>,
     /// Paths already reported, to do it only once.
     reported: HashSet<String>,
     cookie: u64,
@@ -257,18 +303,12 @@ pub struct AllMarks {
 impl AllMarks {
     /// `cookie` is the value given to the `IDENTIFY_COOKIE` global.
     pub fn new(ebpf: &mut Ebpf, cookie: u64) -> Result<Self> {
-        let essential = policy::essential_programs()
-            .flat_map(|program| {
-                let with_parents = program.ancestors();
-                with_parents.filter_map(id_of).collect::<Vec<_>>()
-            })
-            .collect();
         Ok(Self {
             named: Marks::new(ebpf, "MARKED")?,
             service_programs: Marks::new(ebpf, "SERVICE_MARKED")?,
             callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
             files: FileMarks::new(ebpf)?,
-            essential,
+            essential: HashMap::new(),
             reported: HashSet::new(),
             cookie,
         })
@@ -283,6 +323,7 @@ impl AllMarks {
         restrictions: Restrictions,
         output: &mut Output,
     ) -> Result<()> {
+        self.look_up_essential();
         let named = self.open_strictest(policy.marked_paths(), output);
         let named = self.named.set(named, ebpf, self.cookie);
 
@@ -291,7 +332,10 @@ impl AllMarks {
             .service_programs
             .set(service_programs, ebpf, self.cookie);
 
-        let (callers, findings) = open_callers(&config.builtin.trusted_runtimes);
+        let (callers, findings) = {
+            let needed = |id: &FileId| !self.callers.has(id);
+            open_callers(&config.builtin.trusted_runtimes, needed)
+        };
         for finding in findings {
             let text = finding.to_string();
             if !self.reported.contains(&text) && output.log(format_args!("{text}")) {
@@ -320,7 +364,9 @@ impl AllMarks {
             for (path, problem) in &protected.problems {
                 self.report(output, path, &format!("is not protected: {problem}"));
             }
-            let (located, failure) = open_protected(protected, &mut wanted);
+            let previous = self.files.located.get(path);
+            let is_marked = |id: &FileId| self.files.inodes.has(id);
+            let (located, failure) = open_protected(protected, previous, is_marked, &mut wanted);
             if let Some(failure) = failure {
                 // A service can cause this, for example with a filesystem that only it
                 // can read. That must not remove a protection.
@@ -345,6 +391,27 @@ impl AllMarks {
             .set(wanted, &names, files.names(), ebpf, self.cookie)
     }
 
+    /// An upgrade can replace essential programs too, and a rule that leads to one must not
+    /// block the new one. This does not open them.
+    fn look_up_essential(&mut self) {
+        for program in policy::essential_programs() {
+            match with_parents(program) {
+                Ok(ids) => {
+                    self.essential.insert(program, ids);
+                }
+                Err(error) => {
+                    // Otherwise, it is better to keep what is known.
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                    ) {
+                        self.essential.remove(program);
+                    }
+                }
+            }
+        }
+    }
+
     /// Opens the files that have a rule. The same file can have several paths, to
     /// which the strictest rule applies.
     fn open_strictest(
@@ -354,10 +421,15 @@ impl AllMarks {
     ) -> Wanted<RuleValue> {
         let mut wanted: Wanted<RuleValue> = HashMap::new();
         for (path, value) in paths {
-            let Some((id, file)) = self.open(&path, ONLY_BY_PATH, output) else {
+            let is_spared = |id: &FileId| {
+                value.action == ACTION_BLOCK && self.essential.values().any(|ids| ids.contains(id))
+            };
+            let found = find(&path, |id| !self.named.has(id) && !is_spared(id));
+            let is_spared = found.as_ref().is_ok_and(|(id, _)| is_spared(id));
+            let Some((id, file)) = self.check(found, &path, output) else {
                 continue;
             };
-            if value.action == ACTION_BLOCK && self.essential.contains(&id) {
+            if is_spared {
                 self.report(
                     output,
                     &path,
@@ -369,7 +441,7 @@ impl AllMarks {
                 .get(&id)
                 .is_none_or(|(_, other)| other.action < value.action)
             {
-                wanted.insert(id, (Some(file), value));
+                wanted.insert(id, (file, value));
             }
         }
         wanted
@@ -383,21 +455,28 @@ impl AllMarks {
     ) -> Wanted<RuleValue> {
         let mut wanted = HashMap::new();
         for (path, value) in paths {
-            if let Some((id, file)) = self.open(&path, ONLY_BY_PATH, output) {
-                wanted.entry(id).or_insert((Some(file), value));
+            let found = find(&path, |id| !self.service_programs.has(id));
+            if let Some((id, file)) = self.check(found, &path, output) {
+                wanted.entry(id).or_insert((file, value));
             }
         }
         wanted
     }
 
-    /// Opens a file, or reports that it `failed`.
-    fn open(&mut self, path: &str, failed: &str, output: &mut Output) -> Option<(FileId, OwnedFd)> {
-        match open_marked(path) {
-            Ok(opened) => Some(opened),
-            // It was replaced just now. The next refresh will find it.
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+    /// Reports it if the file of a rule could not be looked up.
+    fn check(
+        &mut self,
+        found: rustix::io::Result<Found>,
+        path: &str,
+        output: &mut Output,
+    ) -> Option<Found> {
+        match found {
+            Ok(found) => Some(found),
+            // It was replaced just now. The next refresh will find it. If it does not fit
+            // the rule, the policy reports that.
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => None,
             Err(error) => {
-                let text = format!("{failed}: {error}");
+                let text = format!("{ONLY_BY_PATH}: {error}");
                 self.report(output, path, &text);
                 None
             }
@@ -411,19 +490,30 @@ impl AllMarks {
     }
 }
 
-/// Opens the files of an entry, and keeps them in `opened`. Also returns why the result
-/// is incomplete, if it is.
-fn open_protected(protected: Protected, opened: &mut Wanted<u32>) -> (Located, Option<String>) {
+/// Looks up the files of an entry. Those without a mark are kept open in `opened`. Also
+/// returns why the result is incomplete, if it is.
+fn open_protected(
+    protected: Protected,
+    previous: Option<&Located>,
+    is_marked: impl Fn(&FileId) -> bool,
+    opened: &mut Wanted<u32>,
+) -> (Located, Option<String>) {
     let mut located = Located::default();
     let mut failure = protected.failure;
-    let mut open = |path: &str, flags| match open_marked(path) {
+    // After a failure, the previous result is used, so other files are not needed.
+    let previous = previous.filter(|_| failure.is_some());
+    let is_used =
+        |id: &FileId| previous.is_none_or(|p| p.inodes.iter().any(|(known, _)| known == id));
+    let mut open = |path: &str, flags| match find(path, |id| !is_marked(id) && is_used(id)) {
         Ok((id, file)) => {
-            opened.entry(id).or_insert((None, 0)).0 = Some(file);
+            if file.is_some() {
+                opened.entry(id).or_insert((None, 0)).0 = file;
+            }
             located.inodes.push((id, flags));
             Some(id)
         }
         // It was replaced just now. The next refresh will find it.
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => None,
         Err(error) => {
             failure = Some(error.to_string());
             None
@@ -445,51 +535,67 @@ fn open_protected(protected: Protected, opened: &mut Wanted<u32>) -> (Located, O
     (located, failure)
 }
 
-/// Opens a file or, if `path` ends with `/`, a directory. Fails if any part of
-/// the path is a symbolic link, since the path is supposed to be resolved.
+/// Looks up a file or, if `path` ends with `/`, a directory, and opens it if it is
+/// `needed`. Fails if any part of the path is a symbolic link, since the path is supposed
+/// to be resolved.
 ///
-/// `openat2` could do this in one call, but systemd's `RestrictSUIDSGID=`
+/// The directories above are opened each time, so that none of them can become a link in
+/// between. `openat2` could do this in one call, but systemd's `RestrictSUIDSGID=`
 /// prevents its use. `O_PATH` needs no read permission.
-fn open_marked(path: &str) -> rustix::io::Result<(FileId, OwnedFd)> {
+fn find(path: &str, needed: impl FnOnce(&FileId) -> bool) -> rustix::io::Result<Found> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let mut file = open("/", flags | OFlags::DIRECTORY, Mode::empty())?;
-    let mut names = path.split('/').filter(|name| !name.is_empty()).peekable();
-    while let Some(name) = names.next() {
-        let is_directory = names.peek().is_some() || path.ends_with('/');
-        let kind = if is_directory {
-            OFlags::DIRECTORY
-        } else {
-            OFlags::empty()
-        };
-        file = openat(&file, name, flags | kind, Mode::empty())?;
+    let directory = flags | OFlags::DIRECTORY;
+    let is_directory = path.ends_with('/');
+    let mut names = path.split('/').filter(|name| !name.is_empty());
+    // The root directory is not in another one, but it contains itself as `.`.
+    let last = names.next_back().unwrap_or(".");
+    let mut parent = open("/", directory, Mode::empty())?;
+    for name in names {
+        parent = openat(&parent, name, directory, Mode::empty())?;
     }
-    let stat = fstat(&file)?;
-    if FileType::from_raw_mode(stat.st_mode).is_symlink() {
-        return Err(Errno::LOOP);
+
+    let id_of = |stat: Stat| match FileType::from_raw_mode(stat.st_mode) {
+        FileType::Symlink => Err(Errno::LOOP),
+        kind if is_directory && !kind.is_dir() => Err(Errno::NOTDIR),
+        // Otherwise, a rule for a program would cover everything in this directory.
+        kind if !is_directory && kind.is_dir() => Err(Errno::ISDIR),
+        _ => Ok(file_id(&stat)),
+    };
+    let id = id_of(statat(&parent, last, AtFlags::SYMLINK_NOFOLLOW)?)?;
+    if !needed(&id) {
+        return Ok((id, None));
     }
-    Ok((file_id(&stat), file))
+    let flags = if is_directory { directory } else { flags };
+    let file = openat(&parent, last, flags, Mode::empty())?;
+    // It may have been replaced since.
+    let id = id_of(fstat(&file)?)?;
+    Ok((id, Some(file)))
 }
 
 /// What is wrong with the list of trusted runtimes.
 pub fn check_callers(paths: &[PathBuf]) -> Vec<Finding> {
-    open_callers(paths).1
+    open_callers(paths, |_| false).1
 }
 
-/// Opens the trusted runtimes that are on this machine.
-fn open_callers(paths: &[PathBuf]) -> (Wanted<u32>, Vec<Finding>) {
+/// Looks up the trusted runtimes that are on this machine, and opens those that are
+/// `needed`.
+fn open_callers(
+    paths: &[PathBuf],
+    needed: impl Fn(&FileId) -> bool,
+) -> (Wanted<u32>, Vec<Finding>) {
     let default = Builtin::default().trusted_runtimes;
     let mut callers: Wanted<u32> = HashMap::new();
     let mut findings = Vec::new();
     // The policy reports the others.
     for path in paths.iter().filter(|path| path.is_absolute()) {
         let name = path.display();
-        match open_caller(path) {
+        match open_caller(path, |id| needed(id) && callers.len() < MAX_CALLERS) {
             Some((_, _, false)) => findings.push(Finding::Problem(format!(
                 "trusted-runtimes: {name} is ignored, because others than root can modify it"
             ))),
             Some((id, file, true)) => {
                 if callers.len() < MAX_CALLERS || callers.contains_key(&id) {
-                    callers.insert(id, (Some(file), 1));
+                    callers.entry(id).or_insert((file, 1));
                 } else {
                     findings.push(Finding::Problem(format!(
                         "trusted-runtimes: {name} is ignored, because there are more than \
@@ -506,23 +612,257 @@ fn open_callers(paths: &[PathBuf]) -> (Wanted<u32>, Vec<Finding>) {
     (callers, findings)
 }
 
-/// Opens a program, and tells whether only root can modify it.
-fn open_caller(path: &Path) -> Option<(FileId, OwnedFd, bool)> {
+/// Looks up a program, and tells whether only root can modify it. Opens it if that is so
+/// and it is `needed`.
+fn open_caller(
+    path: &Path,
+    needed: impl FnOnce(&FileId) -> bool,
+) -> Option<(FileId, Option<OwnedFd>, bool)> {
+    let is_trusted = |stat: &Stat| {
+        FileType::from_raw_mode(stat.st_mode).is_file()
+            && stat.st_uid == 0
+            && stat.st_mode & 0o022 == 0
+    };
     if !path.is_absolute() {
         return None;
     }
+    let found = stat(path).ok()?;
+    let id = file_id(&found);
+    if !is_trusted(&found) || !needed(&id) {
+        return Some((id, None, is_trusted(&found)));
+    }
     let file = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?;
-    let stat = fstat(&file).ok()?;
-    let trusted = FileType::from_raw_mode(stat.st_mode).is_file()
-        && stat.st_uid == 0
-        && stat.st_mode & 0o022 == 0;
-    Some((file_id(&stat), file, trusted))
+    // It may have been replaced since.
+    let found = fstat(&file).ok()?;
+    Some((file_id(&found), Some(file), is_trusted(&found)))
 }
 
-fn id_of(path: &Path) -> Option<FileId> {
-    rustix::fs::stat(path).ok().map(|stat| file_id(&stat))
+/// The file that `program` leads to, and the directories that contain it.
+fn with_parents(program: &Path) -> io::Result<Vec<FileId>> {
+    let program = program.canonicalize()?;
+    program.ancestors().map(|path| Ok(id_of(path)?)).collect()
+}
+
+fn id_of(path: &Path) -> rustix::io::Result<FileId> {
+    stat(path).map(|stat| file_id(&stat))
 }
 
 fn file_id(stat: &Stat) -> FileId {
     (stat.st_dev, stat.st_ino)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt as _, symlink},
+    };
+
+    use super::*;
+
+    /// A directory that is removed when dropped.
+    struct Machine(PathBuf);
+
+    impl Machine {
+        fn new(name: &str) -> Self {
+            let name = format!("torju-marks-{name}-{}", std::process::id());
+            let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn path(&self, name: &str) -> String {
+            self.0.join(name).to_str().unwrap().to_owned()
+        }
+    }
+
+    impl Drop for Machine {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Looks up a file that has no mark yet, which opens it.
+    fn found(path: &str) -> (FileId, OwnedFd) {
+        let (id, file) = find(path, |_| true).unwrap();
+        (id, file.unwrap())
+    }
+
+    /// Looks it up again while `id` has a mark. Returns whether it was opened.
+    fn is_opened(path: &str, id: FileId) -> bool {
+        find(path, |other| *other != id).unwrap().1.is_some()
+    }
+
+    #[test]
+    fn only_replaced_files_are_opened_again() {
+        let machine = Machine::new("replaced");
+        let (file, dir) = (machine.path("dir/file"), machine.path("dir/"));
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, "old").unwrap();
+        let (file_id, _file) = found(&file);
+        let (dir_id, _dir) = found(&dir);
+
+        fs::write(&file, "changed").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!is_opened(&file, file_id));
+        assert!(!is_opened(&dir, dir_id));
+
+        // The old file is still open, so its inode number is not free.
+        for _ in 0..50 {
+            fs::remove_file(&file).unwrap();
+            assert_eq!(find(&file, |_| true).unwrap_err(), Errno::NOENT);
+            fs::write(&file, "new").unwrap();
+            assert!(is_opened(&file, file_id));
+        }
+        fs::rename(&dir, machine.path("old")).unwrap();
+        assert_eq!(find(&file, |_| true).unwrap_err(), Errno::NOENT);
+        fs::create_dir(&dir).unwrap();
+        fs::write(&file, "new").unwrap();
+        assert!(is_opened(&dir, dir_id));
+        assert!(is_opened(&file, file_id));
+        // The same one is back.
+        fs::remove_dir_all(&dir).unwrap();
+        fs::rename(machine.path("old"), &dir).unwrap();
+        assert!(!is_opened(&dir, dir_id));
+    }
+
+    #[test]
+    fn a_file_that_is_replaced_during_the_lookup_is_noticed() {
+        let machine = Machine::new("race");
+        let file = machine.path("file");
+        let replace = |make: &dyn Fn()| {
+            fs::write(&file, "old").unwrap();
+            // This is called between looking at the file and opening it.
+            let found = find(&file, |_| {
+                fs::rename(&file, machine.path("old")).unwrap();
+                make();
+                true
+            });
+            let current = id_of(Path::new(&file)).ok();
+            let _ = fs::remove_file(&file);
+            (found.map(|(id, _)| id), current)
+        };
+        let (found, _) = replace(&|| symlink("old", &file).unwrap());
+        assert_eq!(found, Err(Errno::LOOP));
+        let (found, _) = replace(&|| {});
+        assert_eq!(found, Err(Errno::NOENT));
+        let (found, current) = replace(&|| fs::write(&file, "new").unwrap());
+        assert_eq!(found.ok(), current);
+    }
+
+    #[test]
+    fn a_mark_is_only_current_for_the_id_of_its_file() {
+        let machine = Machine::new("current");
+        let path = machine.path("file");
+        fs::write(&path, "").unwrap();
+        let (id, file) = found(&path);
+        let mark = Mark {
+            file,
+            inode: 1,
+            value: (),
+        };
+        assert!(mark.is_current(&id));
+        // As after deleting a subvolume, whose files then have no device.
+        assert!(!mark.is_current(&(0, id.1)));
+        fs::remove_file(&path).unwrap();
+        assert!(mark.is_current(&id));
+    }
+
+    #[test]
+    fn links_are_refused_even_if_they_lead_to_a_marked_file() {
+        let machine = Machine::new("links");
+        fs::create_dir(machine.path("dir")).unwrap();
+        fs::write(machine.path("dir/file"), "").unwrap();
+        symlink("dir", machine.path("link")).unwrap();
+        symlink("file", machine.path("dir/link")).unwrap();
+        for path in ["dir/link", "link/file", "link/", "link", "dir/file/"] {
+            for needed in [true, false] {
+                let error = find(&machine.path(path), |_| needed).unwrap_err();
+                assert!(matches!(error, Errno::LOOP | Errno::NOTDIR), "{path}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_path_tells_what_it_stands_for() {
+        let machine = Machine::new("kinds");
+        fs::create_dir(machine.path("dir")).unwrap();
+        fs::write(machine.path("file"), "").unwrap();
+        for needed in [true, false] {
+            let kind = |path: &str| find(&machine.path(path), |_| needed).map(drop);
+            assert_eq!(kind("dir/"), Ok(()));
+            assert_eq!(kind("file"), Ok(()));
+            // A rule for a program must not cover what is in a directory.
+            assert_eq!(kind("dir"), Err(Errno::ISDIR));
+            assert_eq!(kind("file/"), Err(Errno::NOTDIR));
+        }
+    }
+
+    #[test]
+    fn a_path_and_an_open_file_have_the_same_id() {
+        // They are on different filesystems.
+        for path in ["/", "/etc/", "/etc/passwd", "/proc/", "/dev/null"] {
+            let (id, file) = found(path);
+            assert_eq!(id, id_of(Path::new(path)).unwrap(), "{path}");
+            assert_eq!(id, file_id(&fstat(&file).unwrap()), "{path}");
+            assert!(!is_opened(path, id), "{path}");
+        }
+    }
+
+    #[test]
+    fn after_a_failure_only_files_that_were_found_before_are_opened() {
+        let machine = Machine::new("failure");
+        fs::write(machine.path("old"), "").unwrap();
+        fs::write(machine.path("new"), "").unwrap();
+        let (old, _file) = found(&machine.path("old"));
+        let (new, _file) = found(&machine.path("new"));
+        let previous = Located {
+            inodes: vec![(old, INODE_PROTECTED)],
+            ..Located::default()
+        };
+        let open = |failure: Option<&str>, previous, is_marked: bool| {
+            let protected = Protected {
+                existing: ["old", "new"].map(|name| machine.path(name)).into(),
+                failure: failure.map(str::to_owned),
+                ..Protected::default()
+            };
+            let mut opened = HashMap::new();
+            let (located, result) = open_protected(protected, previous, |_| is_marked, &mut opened);
+            assert_eq!(result.as_deref(), failure);
+            assert_eq!(located.inodes.len(), 2);
+            assert!(opened.values().all(|(file, _)| file.is_some()));
+            let mut ids: Vec<FileId> = opened.into_keys().collect();
+            ids.sort_unstable();
+            ids
+        };
+        let mut both = vec![old, new];
+        both.sort_unstable();
+        assert_eq!(open(None, Some(&previous), false), both);
+        assert_eq!(open(Some("failed"), None, false), both);
+        assert_eq!(open(Some("failed"), Some(&previous), false), [old]);
+        assert_eq!(open(None, Some(&previous), true), []);
+    }
+
+    #[test]
+    fn only_trusted_runtimes_are_opened() {
+        // It belongs to root, unlike the files of this test.
+        let program = Path::new("/bin/sh").canonicalize().unwrap();
+        let (id, file, is_trusted) = open_caller(&program, |_| true).unwrap();
+        assert!(is_trusted && file.is_some());
+        let (same, file, is_trusted) = open_caller(&program, |other| *other != id).unwrap();
+        assert!(is_trusted && file.is_none() && same == id);
+
+        let machine = Machine::new("callers");
+        let other = machine.path("runtime");
+        fs::write(&other, "").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o777)).unwrap();
+        let (_, file, is_trusted) = open_caller(Path::new(&other), |_| true).unwrap();
+        assert!(!is_trusted && file.is_none());
+
+        // The same program twice.
+        let (callers, findings) = open_callers(&[program.clone(), program], |_| true);
+        assert_eq!(findings, []);
+        assert!(callers.len() == 1 && callers[&id].0.is_some());
+    }
 }

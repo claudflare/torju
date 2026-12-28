@@ -33,9 +33,9 @@ The end-to-end tests also need KVM and
 sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3 wget curl
 ```
 
-The first run downloads PHP and Apache with `apt-get` into `target/`, without
-installing it. On distributions without `apt`, set `SKIP_PHP=1` to leave out the
-test that needs it.
+The first run downloads PHP, Apache and the tools for btrfs with `apt-get` into
+`target/`, without installing them. On distributions without `apt`, set `SKIP_PHP=1` to
+leave out the PHP test. The btrfs scenario is then skipped too.
 
 ## Before you open a pull request
 
@@ -54,6 +54,15 @@ times longer: `sudo usermod -aG kvm $USER`, then log in again.
 
 The VM tests boot a disposable machine, so that a faulty rule cannot affect
 yours. Please do not test blocking rules directly on a machine you depend on.
+
+For each pull request, CI runs them on the first release of a few kernel versions. The
+workflow "Kernel updates" runs them each week on the newest updates of 6.1, 6.12 and 6.18
+and on the latest stable kernel, and can also be started by hand. To do the same:
+
+```sh
+kernel=$(.github/newest-kernel.py 6.1) &&    # or "stable" instead of 6.1
+    KERNEL=$kernel tests/vm/run.sh
+```
 
 ## Rules
 

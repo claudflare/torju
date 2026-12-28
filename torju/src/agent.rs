@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use aya::{
     Btf, Ebpf, EbpfLoader,
     maps::{MapData, PerCpuArray, RingBuf},
@@ -70,6 +70,19 @@ const FILE_HOOKS: &[&str] = &[
 /// Programs that check what is started through the dynamic loader.
 const LOADER_HOOKS: &[&str] = &["mmap_file"];
 
+/// Those of the above that have one more argument since Linux 7.4, and how many they have
+/// without it.
+const IDMAP_HOOKS: &[(&str, usize)] = &[
+    ("inode_create", 3),
+    ("inode_mkdir", 3),
+    ("inode_mknod", 4),
+    ("inode_symlink", 3),
+    ("inode_link", 3),
+];
+
+/// Ends the name of the programs for these hooks that expect this argument.
+const IDMAP_SUFFIX: &str = "_idmap";
+
 pub const SKIPPED_CHECKS: &str = "this kernel can skip checks when many programs run at the \
      same time, because it is fully preemptible and older than 6.1.54. Update it, or start it \
      with preempt=voluntary if it supports that";
@@ -87,7 +100,7 @@ const MAX_FINDINGS: usize = 1000;
 /// causes a steady stream of events could keep the agent from doing it.
 const MAX_EVENTS_PER_TURN: usize = 1024;
 
-pub fn run(config: &Config, policy: &Policy) -> Result<()> {
+pub fn run(config: &Config, mut policy: Policy) -> Result<()> {
     let mut output = Output::new().context("cannot start the output thread")?;
     check_bpf_lsm_is_active(&mut output)?;
     for finding in policy.findings() {
@@ -121,20 +134,21 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     }
 
     let cookie = random().context("cannot get random data")?;
-    let mut ebpf = load_maps(policy, cookie)?;
+    let mut ebpf = load_maps(&policy, cookie)?;
     load_programs(&mut ebpf, |name| {
-        !FILE_HOOKS.contains(&name) && !LOADER_HOOKS.contains(&name)
+        !FILE_HOOKS.contains(&hook_of(name)) && !LOADER_HOOKS.contains(&name)
     })?;
     let mut rules = Trie::new(&mut ebpf, "RULES")?;
     rules.set(policy.kernel_rules().collect())?;
     let mut lists = Lists {
+        rules,
         services: Trie::new(&mut ebpf, "SERVICES")?,
         service_rules: Trie::new(&mut ebpf, "SERVICE_RULES")?,
         marks: AllMarks::new(&mut ebpf, cookie)?,
         findings: policy.findings().iter().map(Finding::to_string).collect(),
     };
     // Most rules work without the marks, so carry on if some cannot be set.
-    if let Err(error) = lists.refresh(&mut ebpf, config, policy, &mut output) {
+    if let Err(error) = lists.refresh(&mut ebpf, config, &mut policy, &mut output) {
         output.log(format_args!("problem: some rules may not apply: {error:#}"));
     }
     let mut events = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
@@ -174,7 +188,10 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
         ));
     }
     if policy.service_files().is_some()
-        && let Err(error) = start_optional(&mut ebpf, FILE_HOOKS)
+        && let Err(error) = file_programs().and_then(|programs| {
+            let programs: Vec<&str> = programs.iter().map(String::as_str).collect();
+            start_optional(&mut ebpf, &programs)
+        })
     {
         output.log(format_args!(
             "problem: service-files does not work on this kernel: {error:#}"
@@ -192,8 +209,8 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     while !stop.load(Ordering::Relaxed) {
         let until_refresh = TICK.saturating_sub(last_refresh.elapsed());
         wait_for_events(&events, until_refresh, &mut output);
-        forward_events(&mut events, policy, &mut mounts, &mut limiter, &mut output);
-        report_suppressed(&mut limiter, false, policy, &mut output);
+        forward_events(&mut events, &policy, &mut mounts, &mut limiter, &mut output);
+        report_suppressed(&mut limiter, false, &policy, &mut output);
 
         let in_kernel: u64 = dropped.get(&0, 0).map_or(0, |cpus| cpus.iter().sum());
         let drops = in_kernel + output.dropped();
@@ -207,7 +224,7 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
             reported_drops = drops;
         }
         if last_refresh.elapsed() >= TICK {
-            if let Err(error) = lists.refresh(&mut ebpf, config, policy, &mut output) {
+            if let Err(error) = lists.refresh(&mut ebpf, config, &mut policy, &mut output) {
                 output.log(format_args!("cannot follow changed files: {error:#}"));
             }
             last_refresh = Instant::now();
@@ -220,13 +237,14 @@ pub fn run(config: &Config, policy: &Policy) -> Result<()> {
     }
     // Detach the program before saying so.
     drop(ebpf);
-    report_suppressed(&mut limiter, true, policy, &mut output);
+    report_suppressed(&mut limiter, true, &policy, &mut output);
     output.log(format_args!("stopped, protection is no longer active"));
     Ok(())
 }
 
 /// What the kernel side must know about the files on this machine.
 struct Lists {
+    rules: Trie<RuleValue>,
     services: Trie<u32>,
     service_rules: Trie<RuleValue>,
     marks: AllMarks,
@@ -240,16 +258,19 @@ impl Lists {
         &mut self,
         ebpf: &mut Ebpf,
         config: &Config,
-        policy: &Policy,
+        policy: &mut Policy,
         output: &mut Output,
     ) -> Result<()> {
+        let findings = policy.look_up();
         let mut restrictions = policy.restrictions();
-        let findings = restrictions.findings.iter().map(Finding::to_string);
+        let findings = findings.iter().chain(&restrictions.findings);
+        let findings = findings.map(Finding::to_string);
         for finding in findings.collect::<BTreeSet<_>>() {
             if self.findings.len() < MAX_FINDINGS && self.findings.insert(finding.clone()) {
                 output.log(format_args!("{finding}"));
             }
         }
+        let own_rules = self.rules.set(policy.kernel_rules().collect());
         let programs = std::mem::take(&mut restrictions.programs);
         let services = self.services.set(programs);
         let rules = std::mem::take(&mut restrictions.rules);
@@ -258,7 +279,7 @@ impl Lists {
             .marks
             .refresh(ebpf, config, policy, restrictions, output);
         // One that fails must not stop the others.
-        services.and(service_rules).and(marks)
+        own_rules.and(services).and(service_rules).and(marks)
     }
 }
 
@@ -360,7 +381,7 @@ fn load_programs(ebpf: &mut Ebpf, wanted: impl Fn(&str) -> bool) -> Result<()> {
     for (name, program) in ebpf.programs_mut().filter(|(name, _)| wanted(name)) {
         let loaded = match program {
             Program::BtfTracePoint(program) => program.load(name, &btf),
-            Program::Lsm(program) => program.load(name, &btf),
+            Program::Lsm(program) => program.load(hook_of(name), &btf),
             _ => bail!("{name} has an unexpected type"),
         };
         loaded.with_context(|| format!("the kernel rejected the {name} program"))?;
@@ -368,30 +389,52 @@ fn load_programs(ebpf: &mut Ebpf, wanted: impl Fn(&str) -> bool) -> Result<()> {
     Ok(())
 }
 
+/// The LSM hook or tracepoint that a program is for.
+fn hook_of(program: &str) -> &str {
+    program.strip_suffix(IDMAP_SUFFIX).unwrap_or(program)
+}
+
 /// Attaches these programs, in this order.
-fn attach_programs(ebpf: &mut Ebpf, hooks: &[&str]) -> Result<()> {
-    for hook in hooks {
+fn attach_programs(ebpf: &mut Ebpf, names: &[&str]) -> Result<()> {
+    for name in names {
         let program = ebpf
-            .program_mut(hook)
-            .with_context(|| format!("no {hook} program"))?;
+            .program_mut(name)
+            .with_context(|| format!("no {name} program"))?;
         let attached = match program {
             Program::BtfTracePoint(program) => program.attach().map(drop),
             Program::Lsm(program) => program.attach().map(drop),
-            _ => bail!("{hook} has an unexpected type"),
+            _ => bail!("{name} has an unexpected type"),
         };
-        attached.with_context(|| format!("cannot attach the {hook} program"))?;
+        attached.with_context(|| format!("cannot attach the {name} program"))?;
     }
     Ok(())
 }
 
-/// Starts all the programs in `hooks`, or none. The other protections do not need them,
-/// and must work without.
-fn start_optional(ebpf: &mut Ebpf, hooks: &[&str]) -> Result<()> {
-    let result = load_programs(ebpf, |name| hooks.contains(&name))
-        .and_then(|()| attach_programs(ebpf, hooks));
+/// The programs for `FILE_HOOKS` that fit the arguments which the running kernel passes.
+fn file_programs() -> Result<Vec<String>> {
+    let hooks: Vec<&str> = IDMAP_HOOKS.iter().map(|&(hook, _)| hook).collect();
+    let counts = btf::hook_arguments(&hooks)?;
+    let mut programs: Vec<String> = FILE_HOOKS.iter().map(|&hook| hook.to_owned()).collect();
+    for (&(hook, usual), count) in IDMAP_HOOKS.iter().zip(counts) {
+        if count == usual {
+            continue;
+        }
+        ensure!(count == usual + 1, "{hook} has {count} arguments");
+        for program in programs.iter_mut().filter(|program| *program == hook) {
+            program.push_str(IDMAP_SUFFIX);
+        }
+    }
+    Ok(programs)
+}
+
+/// Starts all of these programs, or none. The other protections do not need them, and must
+/// work without.
+fn start_optional(ebpf: &mut Ebpf, programs: &[&str]) -> Result<()> {
+    let result = load_programs(ebpf, |name| programs.contains(&name))
+        .and_then(|()| attach_programs(ebpf, programs));
     if result.is_err() {
-        for hook in hooks {
-            if let Some(Program::Lsm(program)) = ebpf.program_mut(hook) {
+        for name in programs {
+            if let Some(Program::Lsm(program)) = ebpf.program_mut(name) {
                 // This fails for those that were not loaded.
                 let _ = program.unload();
             }

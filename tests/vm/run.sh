@@ -4,6 +4,7 @@
 #
 # Usage: tests/vm/run.sh [NAME]...      (all tests, or those that start with a NAME:
 #                                        "scenarios", "files-own", ...)
+#        tests/vm/run.sh -NAME...      (leaves out those that start with a NAME)
 #        KERNEL=v6.1 tests/vm/run.sh   (downloads that version)
 #        SKIP_PHP=1 tests/vm/run.sh    (on distributions without apt)
 #        JOBS=4 tests/vm/run.sh        (how many VMs run at the same time)
@@ -16,6 +17,8 @@ command -v vng >/dev/null || { echo "virtme-ng is required (apt install virtme-n
 # each other. They often wait, for example for the kernel to detach the agent's programs, so
 # a few more VMs than processors are faster.
 php=$PWD/target/vm/php
+btrfs=
+if command -v apt-get >/dev/null; then btrfs=$PWD/target/vm/btrfs; fi
 deb=$PWD/target/release-files/torju_amd64.deb
 old=$PWD/target/vm/torju-0.1.0.deb
 all=(
@@ -27,6 +30,7 @@ all=(
     "php-apache php.sh $php/root apache"
     "php-fpm php.sh $php/root fpm"
     "files-own files.sh own"
+    "files-unchanged files.sh unchanged $btrfs"
     "scenarios-rules scenarios.sh rules"
     "services-running services.sh running"
     "package-by-hand package.sh $deb $old by-hand"
@@ -35,17 +39,30 @@ all=(
     "services-config services.sh config"
     "services-default services.sh default"
 )
+# A misspelled name must not leave out tests, or run others than expected.
+for argument in "$@"; do
+    [[ -n ${argument#-} && " ${all[*]%% *}" == *" ${argument#-}"* ]] ||
+        { echo "no test has the name ${argument#-}" >&2; exit 1; }
+done
+# Whether a test was asked for: by its name, or because only others are left out.
+wanted() {
+    local argument named=no result=1
+    for argument in "${@:2}"; do
+        case $argument in
+        -*) [[ $1 != "${argument#-}"* ]] || return 1 ;;
+        *) named=yes; [[ $1 != "$argument"* ]] || result=0 ;;
+        esac
+    done
+    [ $named = no ] || return $result
+}
 tests=()
 for test in "${all[@]}"; do
     name=${test%% *}
     [[ $name == php-* && -n ${SKIP_PHP:-} ]] && continue
     [[ $name == package-* ]] && ! command -v dpkg-deb >/dev/null && continue
-    [ $# = 0 ] && tests+=("$test")
-    for wanted in "$@"; do
-        [[ $name == "$wanted"* ]] && { tests+=("$test"); break; }
-    done
+    wanted "$name" "$@" && tests+=("$test")
 done
-[ ${#tests[@]} != 0 ] || { echo "no test has this name" >&2; exit 1; }
+[ ${#tests[@]} != 0 ] || { echo "no tests are left" >&2; exit 1; }
 selected() { [[ " ${tests[*]%% *}" == *" $1-"* ]]; }
 
 cargo build --release
@@ -96,8 +113,18 @@ run_vm() {
 
 # The first VM downloads the kernel, so that the others find it.
 if [[ $kernel == v* ]] && ! compgen -G "$HOME/.cache/virtme-ng/$kernel/*/boot/vmlinuz*" >/dev/null; then
+    SECONDS=0
     timeout 600 script -qec "vng --run $kernel -- true" /dev/null </dev/null >/dev/null 2>&1 || true
+    echo "downloading $kernel took $SECONDS s" >&2
 fi
+# Since 7.0, the packages have the modules in usr/lib. virtme-ng 1.35, the version of
+# Debian 13, only looks for them in lib.
+if [[ $kernel == v* ]]; then
+    for dir in "$HOME/.cache/virtme-ng/$kernel"/*/; do
+        if [ -d "$dir/usr/lib/modules" ] && ! [ -e "$dir/lib" ]; then ln -s usr/lib "$dir/lib"; fi
+    done
+fi
+if selected files && [ -n "$btrfs" ]; then tests/vm/fetch-btrfs.sh "$btrfs"; fi
 if selected php && ! tests/vm/fetch-php.sh "$php"; then
     echo "cannot get PHP, set SKIP_PHP=1 to leave out its tests" >&2
 fi

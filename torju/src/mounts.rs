@@ -33,7 +33,9 @@ impl Mounts {
             self.update(MAX_AGE_IF_MISSING);
             self.find(device, path)
         });
-        found.unwrap_or_else(|| path.to_vec())
+        let path = found.unwrap_or_else(|| path.to_vec());
+        // The root directory has no name.
+        if path.is_empty() { b"/".to_vec() } else { path }
     }
 
     fn update(&mut self, max_age: Duration) {
@@ -120,9 +122,9 @@ mod tests {
 25 22 8:1 /srv/www /containers/a rw - ext4 /dev/sda1 rw
 26 22 0:31 / /mnt/a\040b rw - tmpfs tmpfs rw
 ";
-        let mounts = Mounts {
+        let mut mounts = Mounts {
             list: parse(text),
-            read_at: None,
+            read_at: Some(Instant::now()),
         };
         let find = |major: u32, minor, path: &str| {
             let path = mounts.find(major << 20 | minor, path.as_bytes());
@@ -138,6 +140,12 @@ mod tests {
             (9, 9, "/x", None),
         ] {
             assert_eq!(find(major, minor, path).as_deref(), expected, "{path}");
+        }
+        // The root directory of a filesystem has no name. An empty path would mean that
+        // it was too long.
+        for (major, minor, expected) in [(8, 1, "/"), (8, 2, "/var"), (9, 9, "/")] {
+            let path = mounts.locate(major << 20 | minor, b"");
+            assert_eq!(path, expected.as_bytes());
         }
     }
 

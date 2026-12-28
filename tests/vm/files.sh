@@ -1,9 +1,12 @@
 #!/usr/bin/env bash
 # Checks which files a service can change.
 #
-# Usage: files.sh TORJU_BINARY [default|own]
+# Usage: files.sh TORJU_BINARY [default|own|unchanged] [BTRFS_TOOLS]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
+
+# The modules of a downloaded kernel cannot be found below the overlay on /usr.
+modprobe -a loop btrfs 2>/dev/null
 
 # Nothing here reaches the host.
 mount -t tmpfs tmpfs /mnt
@@ -129,7 +132,7 @@ harmless
 
 echo "== default policy"
 start
-grep 'cannot be protected' $work/log && fail "every entry can be protected"
+grep -E 'is not protected|cannot be looked up' $work/log && fail "every entry can be protected"
 each denied
 known_gap "startup file of a shell" as_www_data "echo evil >>/srv/user/.bashrc"
 mount -t tmpfs tmpfs /etc/systemd/system
@@ -147,6 +150,8 @@ as_service "echo job >/etc/cron.d/evil" 2>/dev/null
 logged "event for a cron job" '"event":"write","action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
 as_service "mount -t tmpfs tmpfs /etc/cron.d" 2>/dev/null
 logged "event for a mount" '"event":"mount","action":"block","rule":"service-files","path":"/etc/cron.d"'
+as_service "mount -t tmpfs tmpfs /" 2>/dev/null
+logged "event for a mount on the root directory" '"event":"mount","action":"block","rule":"service-files","path":"/","path_truncated":false'
 mkdir /srv/new && mount -t tmpfs tmpfs /srv/new
 as_service "echo key >/srv/new/authorized_keys" 2>/dev/null
 logged "event on a filesystem that was just mounted" '"event":"write","action":"block","rule":"service-files","path":"/srv/new/authorized_keys"'
@@ -161,7 +166,8 @@ echo "== administrators"
 admin_changes() {
     echo job >/etc/cron.d/evil && echo key >>/srv/user/.ssh/authorized_keys &&
         cp /etc/passwd /etc/passwd+ && mv /etc/passwd+ /etc/passwd &&
-        mkdir -p $home/.ssh && echo key >$keys && ln -s /srv/x /etc/systemd/system/evil.wants
+        mkdir -p $home/.ssh && echo key >$keys && ln -s /srv/x /etc/systemd/system/evil.wants &&
+        mkdir /etc/systemd/evil && ln $keys $home/.ssh/authorized_keys2 && mknod /etc/cron.d/null c 1 3
 }
 allowed "administrators can change everything" admin_changes
 denied "account, right after an administrator replaced the file" as_service "echo evil >>/etc/passwd"
@@ -192,7 +198,13 @@ logged "event for it" '"event":"write","action":"alert","rule":"service-files","
 allowed "key file" as_app "mkdir $home/.ssh && echo key >$keys"
 sleep 0.5
 # Older kernels open a file on overlayfs, as /etc is here, twice.
-allowed "one event for a new file" [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = 1 ]
+key_events() { [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = "$1" ]; }
+allowed "one event for a new file" key_events 1
+rm $keys
+allowed "key file, created without write access" as_app "python3 -c 'import os; os.open(\"$keys\", os.O_CREAT | os.O_RDONLY)'"
+allowed "reading it" as_app "cat $keys"
+sleep 0.5
+allowed "one event for creating it" key_events 2
 denied "cron job of a web server that an application started" as_app "$nginx -c 'echo job >/etc/cron.d/evil; exit \$?'"
 stop
 
@@ -258,6 +270,129 @@ allowed "default entries, which are replaced" as_service "echo job >/etc/cron.d/
 allowed "tool" as_service "curl --version"
 allowed "directory that would contain an entry" as_service "mkdir /srv/none && rmdir /srv/none"
 stop
+
+fi
+if runs unchanged; then
+
+echo "== files that do not change"
+reset
+# The VM cannot read those of the host.
+for name in shadow sudoers; do echo old >/etc/$name.new && mv -f /etc/$name.new /etc/$name; done
+touch /srv/mounted
+mkdir -p /srv/mounted.d /etc/profile.d
+start
+# What the agent opens once, after the start, does not count.
+sleep 2.5
+watch_opens
+sleep 7
+nothing_opened "files that do not change are not opened again"
+# Other security tools report each time that these are opened.
+allowed "neither is /etc/shadow" opened_times shadow 0
+allowed "neither is /etc/sudoers" opened_times sudoers 0
+echo new >/etc/shadow.new && mv -f /etc/shadow.new /etc/shadow
+sleep 7
+allowed "a file that was replaced is opened once" opened_times shadow 1
+allowed "the others are still not opened" opened_times sudoers 0
+denied "file that was replaced" as_service "echo evil >>/etc/shadow"
+# Only the inode tells that these are protected, because their own names are others.
+mount --bind /srv/mounted /etc/shadow
+mount --bind /srv/mounted.d /etc/profile.d
+sleep 2.5
+denied "file mounted on a protected one" as_service "echo evil >>/etc/shadow"
+denied "directory mounted on a protected one" as_service "echo evil >/etc/profile.d/evil.sh"
+# The agent keeps them open.
+umount --lazy /etc/shadow /etc/profile.d
+sleep 2.5
+allowed "the same file, no longer mounted there" as_service "echo x >>/srv/mounted"
+allowed "the same directory, no longer mounted there" as_service "echo x >/srv/mounted.d/evil.sh"
+denied "file below it" as_service "echo evil >>/etc/shadow"
+stop
+
+echo "== files that do not change, own rules"
+# Files that the agent looks at, but does not use.
+cp /usr/bin/true /srv/runtime && chmod 777 /srv/runtime
+touch /srv/shell && mount --bind "$(readlink -f /bin/sh)" /srv/shell
+ln -s /usr/bin/systemctl /srv/essential
+cp /usr/bin/true /srv/blocked
+cp /usr/bin/true /srv/replaced
+ln /srv/replaced /srv/other-name
+allowed "control: the program runs without the agent" /srv/other-name
+cat >$work/config.toml <<EOF
+[builtin]
+trusted-runtimes = ["/usr/bin/runc", "/srv/runtime"]
+[[rule]]
+name = "essential"
+path = "/srv/shell"
+action = "block"
+[[rule]]
+name = "essential-link"
+path = "/srv/essential"
+action = "block"
+[[rule]]
+name = "blocked"
+path = "/srv/blocked"
+action = "block"
+EOF
+start --config $work/config.toml
+allowed "runtime that others can modify is reported" grep -q '/srv/runtime is ignored' $work/log
+allowed "essential program is reported" grep -q '/srv/shell is essential' $work/log
+sleep 2.5
+watch_opens
+sleep 7
+nothing_opened "files of own rules are not opened again either"
+allowed "program that has no rule yet" /srv/other-name
+mv /srv/replaced /srv/blocked
+sleep 2.5
+allowed "a program that was replaced is opened once" opened_times blocked 1
+denied "program that was replaced, by another name" /srv/other-name
+allowed "essential program" /bin/sh -c true
+allowed "essential program behind a link" /srv/essential --version
+# As a package upgrade does it.
+cp -p /usr/bin/systemctl /usr/bin/systemctl.new && mv -f /usr/bin/systemctl.new /usr/bin/systemctl
+sleep 2.5
+allowed "essential program that was replaced" /usr/bin/systemctl --version
+allowed "it is not opened" opened_times systemctl 0
+stop
+umount /srv/shell
+
+echo "== btrfs"
+# A new subvolume can have the device and inode numbers of one that was deleted, even if
+# files of the old one are still open.
+tools=${3:-}/root
+subvolume=/srv/btrfs/app
+# Ubuntu 24.04 has them in /bin, /sbin and /lib, and newer distributions in /usr.
+with_tools() {
+    local libraries=lib/$(uname -m)-linux-gnu
+    env "PATH=$tools/usr/bin:$tools/usr/sbin:$tools/bin:$tools/sbin:$PATH" \
+        "LD_LIBRARY_PATH=$tools/usr/$libraries:$tools/$libraries" "$@"
+}
+btrfs() { with_tools btrfs -q "$@"; }
+prepare_btrfs() {
+    truncate -s 300M /srv/disk && mkdir /srv/btrfs &&
+        with_tools mkfs.btrfs -q /srv/disk && mount -o loop /srv/disk /srv/btrfs &&
+        btrfs subvolume create $subvolume && mkdir $subvolume/etc && echo own >$subvolume/etc/config &&
+        btrfs subvolume snapshot $subvolume /srv/btrfs/copy
+}
+change_config() { as_service "echo x >>$subvolume/etc/config"; }
+if [ -z "${3:-}" ]; then
+    echo "skip  btrfs, whose tools are only downloaded with apt"
+elif ! prepare_btrfs; then
+    fail "btrfs can be used"
+else
+    allowed "control: the file can be changed without the agent" change_config
+    printf '[services]\nfiles = ["%s"]\n' $subvolume/etc/config >$work/config.toml
+    start --config $work/config.toml
+    denied "file in a subvolume" change_config
+    btrfs subvolume delete $subvolume && btrfs subvolume snapshot /srv/btrfs/copy $subvolume ||
+        fail "the subvolume can be replaced"
+    sleep 2.5
+    denied "file in a subvolume that was replaced" change_config
+    watch_opens
+    sleep 5
+    nothing_opened "files in the new subvolume are not opened again"
+    stop
+    umount /srv/btrfs
+fi
 
 fi
 if runs default; then

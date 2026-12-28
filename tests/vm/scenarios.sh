@@ -259,11 +259,17 @@ ln -s /run/torju-late /run/torju-link
 cp "$(readlink -f /usr/bin/python3)" /opt/trusted
 cp /usr/bin/true /tmp/ci/x
 cp /usr/bin/true /opt/xy
+cp /usr/bin/true /opt/replaced
 cp /usr/bin/true /tmp/tool
 cp /bin/busybox /opt/busybox
 mkdir -p /run/torju-rel1 /run/torju-rel2
+cp /usr/bin/true /run/torju-rel1/x
 cp /usr/bin/true /run/torju-rel2/x
 ln -s torju-rel1 /run/torju-current
+mkdir /opt/uploads/bin1 /opt/uploads/bin2
+cp /usr/bin/true /opt/uploads/bin1/x
+cp /usr/bin/true /opt/uploads/bin2/x
+ln -s bin1 /opt/uploads/bin
 cat >$work/config.toml <<'EOF'
 [builtin]
 trusted-runtimes = ["/opt/trusted"]
@@ -288,9 +294,17 @@ name = "exact"
 path = "/opt/x"
 action = "block"
 [[rule]]
+name = "exact-replaced"
+path = "/opt/replaced"
+action = "block"
+[[rule]]
 name = "uploads"
 path = "/opt/uploads/"
 action = "block"
+[[rule]]
+name = "converters"
+path = "/opt/uploads/bin/"
+action = "allow"
 [[rule]]
 name = "late"
 path = "/run/torju-link/"
@@ -323,11 +337,24 @@ allowed "memfd from a trusted caller" /opt/trusted $work/payload.py memfd x
 denied "memfd from a trusted caller run by a user" as_user /opt/trusted $work/payload.py memfd x
 allowed "unmounted filesystem from a trusted caller" /opt/trusted $work/payload.py unmounted /mnt
 denied "unmounted filesystem from an untrusted caller" payload unmounted /mnt
-ln -sfn torju-rel2 /run/torju-current; sleep 3
+denied "directory of a rule, through a link" /run/torju-rel1/x
+allowed "other directory" /run/torju-rel2/x
+allowed "allow rule inside a blocked directory, through a link" /opt/uploads/bin1/x
+denied "other directory" /opt/uploads/bin2/x
+denied "program that will be replaced" /opt/replaced
+ln -sfn torju-rel2 /run/torju-current; ln -sfn bin2 /opt/uploads/bin
+rm /opt/replaced; mkdir -p /opt/replaced/sub; cp /usr/bin/true /opt/replaced/sub/x
+sleep 3
 denied "link of a rule that was changed" /run/torju-current/x
+allowed "its old target" /run/torju-rel1/x
+allowed "link of an allow rule that was changed" /opt/uploads/bin/x
+denied "its old target" /opt/uploads/bin1/x
+allowed "program below a directory that replaced the program of a rule" /opt/replaced/sub/x
+allowed "that is reported" grep -q '/opt/replaced is a directory' $work/log
 mkdir -p /run/torju-late && cp /usr/bin/true /run/torju-late/x
 denied "directory created after the start, through a link" /run/torju-link/x
 grep -q 'could make this machine unusable' $work/log && pass "blocking /usr is refused" || fail "blocking /usr is refused"
+[ -z "$(sort $work/log | uniq -d)" ] && pass "each problem is reported once" || fail "each problem is reported once"
 logged "alert event" '"action":"alert","rule":"watch","path":"/var/tmp/x"'
 allowed "alert rule does not block the loader" $loader /var/tmp/x
 logged "alert event of the loader" '"action":"alert","rule":"watch","path":"/var/tmp/x",.*"comm":"ld-linux-x86-64"'
@@ -459,6 +486,26 @@ SECONDS=0
 stop
 [ $SECONDS -le 4 ] && pass "the agent stops" || fail "the agent took $SECONDS s to stop"
 kill $reader
+
+echo "== events cannot be written"
+"$torju" --config /dev/null run >/dev/full 2>$work/log & agent=$!
+for _ in $(seq 200); do grep -q 'protection active' $work/log && break; sleep 0.1; done
+for _ in 1 2 3; do denied "program in /tmp" /tmp/x; sleep 0.2; done
+sleep 1
+stop
+lost=$(awk '/events were lost/ { n += $2 } END { print n + 0 }' $work/log)
+[ "$lost" = 3 ] && pass "each lost event is counted once" || fail "each lost event is counted once ($lost of 3)"
+
+echo "== marks cannot be changed"
+cp /usr/bin/true /opt/marked
+printf '[[rule]]\nname = "marked"\npath = "/opt/marked"\naction = "block"\n' >$work/config.toml
+start --config $work/config.toml
+denied "program of a rule" /opt/marked
+allowed "the kernel refuses changes" python3 $here/freeze_map.py MARKED
+rm /opt/marked
+sleep 3
+allowed "that is reported" grep -q 'cannot follow changed files: cannot remove a mark' $work/log
+stop
 
 echo "== service"
 # A second systemd in its own PID namespace, since the VM does not boot one.

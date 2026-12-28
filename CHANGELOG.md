@@ -24,6 +24,55 @@ project follows [Semantic Versioning](https://semver.org).
   either. Set `unresolvable-path` to `"alert"`, and `memfd` too if the huge pages are in a
   memfd. Both settings apply to all programs.
 
+## [0.3.1] - 2026-12-28
+
+**If you use Linux 7.4, update soon:** `service-files` does not work there with older
+versions. Also update soon if you have a rule that blocks a link to an essential program,
+such as `/usr/bin/rbash`, which leads to `bash` on Debian. After an upgrade of the system,
+that rule could block `bash` itself for the whole machine.
+
+**If you have rules of your own**, run `torju check`. A rule for a single program no longer
+applies to a directory. If it was meant to, add a `/` to the end of its path.
+
+If you have changed the configuration, `apt` can ask what to do with it. The default
+answer keeps yours, which is fine: only comments have changed.
+
+### Fixed
+
+- Torju no longer opens the files of rules and of `service-files` again every two
+  seconds, but only those that are new or were replaced. [Falco](https://falco.org)
+  reported each time that `/etc/shadow` and `/etc/sudoers` were opened, about 86,000 times
+  a day. It still does when Torju starts, and when one of these files is replaced.
+- On btrfs, Torju did not always notice that a subvolume was deleted and replaced by
+  another one. Services could then change files in it that `service-files` lists.
+- On Linux 7.4, `service-files` did not work, and Torju only said so in its log. The
+  other protections were not affected.
+- If a rule that blocks leads to an essential program such as `bash` or `systemctl`, for
+  example through a link, Torju ignores it. After an upgrade replaced that program, the
+  rule did apply, and blocked it for the whole machine.
+- After a link in the path of a rule was changed, for example `current` in a directory with
+  several releases, the rule still applied to the old target too, and a rule that allows
+  something in a blocked directory did not apply to the new one. This lasted until Torju
+  was restarted.
+- If the path of a rule for a program was a directory, the rule applied to everything in it,
+  although `torju check` says that it does not. If you relied on this, add a `/` to the end
+  of the path.
+- An entry of `programs` or `apps` with the same name as PID 1, for example `init`, made
+  Torju treat all programs that were already running as a service.
+- With `service-files` or `service-apps` set to `"alert"`, which is the default for
+  Node.js and Java, Torju did not report a protected file that was created empty, without
+  write access.
+- Events that could not be written, for example because the disk is full, are now counted
+  and logged like other lost events.
+- `torju check` printed control characters in names, so that a terminal could act on them.
+- Events about the root directory had an empty `path`. It is now `/`.
+- An update of the Debian package restarted Torju even if `policy-rc.d` forbids that.
+- With `unresolvable-path = "off"`, a service that started while the table of threads was
+  full was not restricted, and nothing was reported. It is now always reported. The table
+  can only be full if the limit on threads was raised after Torju started.
+- If the kernel refused to change or remove a mark of a file, Torju tried again every two
+  seconds, but did not say so. It now logs the error.
+
 ## [0.3.0] - 2026-12-27
 
 **This version blocks more, even if you have set `unresolvable-path` to `"off"`:**
@@ -147,7 +196,8 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/claudflare/torju/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/claudflare/torju/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/claudflare/torju/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/claudflare/torju/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/claudflare/torju/compare/v0.1.1...v0.1.2

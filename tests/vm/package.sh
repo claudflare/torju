@@ -299,6 +299,17 @@ allowed "update" installed
 allowed "service" is_active
 denied "/tmp" dropped
 allowed "own configuration is kept" in_systemd grep -q '^# mine' /etc/torju/config.toml
+main_pid() { in_systemd systemctl show -P MainPID torju; }
+pid=$(main_pid)
+printf '#!/bin/sh\nexit 101\n' >/usr/sbin/policy-rc.d
+chmod +x /usr/sbin/policy-rc.d
+allowed "update while policy-rc.d forbids to restart services" installed
+allowed "the service still runs" is_active
+allowed "it was not restarted" [ "$(main_pid)" = "$pid" ]
+rm /usr/sbin/policy-rc.d
+allowed "update" installed
+allowed "service" is_active
+denied "the old process still runs" [ "$(main_pid)" = "$pid" ]
 in_systemd systemctl stop torju
 allowed "update while stopped" installed
 denied "stopped service" is_active

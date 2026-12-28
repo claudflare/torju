@@ -1,11 +1,11 @@
 //! Path patterns in the kernel.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, io};
 
 use anyhow::{Context as _, Result, ensure};
 use aya::{
     Ebpf, Pod,
-    maps::{LpmTrie, MapData, lpm_trie::Key},
+    maps::{LpmTrie, MapData, MapError, lpm_trie::Key},
 };
 use torju_common::RULE_PATH_LEN;
 
@@ -26,27 +26,52 @@ impl<V: Pod + PartialEq> Trie<V> {
         })
     }
 
-    /// Makes `wanted` the only patterns.
+    /// Makes `wanted` the only patterns. If one fails, the others are still updated, and
+    /// the next call tries again. Returns the first error.
     pub fn set(&mut self, wanted: BTreeMap<Vec<u8>, V>) -> Result<()> {
+        let map = &mut self.map;
+        let mut result = Ok(());
         // Remove first, to make room.
-        for pattern in self.current.keys() {
-            if !wanted.contains_key(pattern) {
-                self.map
-                    .remove(&key(pattern)?)
-                    .context("cannot remove a path pattern")?;
+        self.current.retain(|pattern, _| {
+            if wanted.contains_key(pattern) {
+                return true;
             }
-        }
-        self.current
-            .retain(|pattern, _| wanted.contains_key(pattern));
+            let removed = key(pattern).and_then(|key| match map.remove(&key) {
+                Err(error) if !is_missing(&error) => {
+                    Err(error).context("cannot remove a path pattern")
+                }
+                _ => Ok(()),
+            });
+            let failed = removed.is_err();
+            if result.is_ok() {
+                result = removed;
+            }
+            failed
+        });
         for (pattern, value) in wanted {
-            if self.current.get(&pattern) != Some(&value) {
-                self.map
-                    .insert(&key(&pattern)?, &value, 0)
-                    .context("cannot add a path pattern")?;
+            if self.current.get(&pattern) == Some(&value) {
+                continue;
+            }
+            let added = key(&pattern).and_then(|key| {
+                let added = map.insert(&key, &value, 0);
+                added.context("cannot add a path pattern")
+            });
+            if added.is_ok() {
                 self.current.insert(pattern, value);
+            } else if result.is_ok() {
+                result = added;
             }
         }
-        Ok(())
+        result
+    }
+}
+
+/// Whether there was nothing to remove.
+pub fn is_missing(error: &MapError) -> bool {
+    match error {
+        MapError::KeyNotFound => true,
+        MapError::SyscallError(error) => error.io_error.kind() == io::ErrorKind::NotFound,
+        _ => false,
     }
 }
 
