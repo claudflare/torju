@@ -4,6 +4,7 @@
 #
 # Usage: tests/vm/run.sh [NAME]...      (all tests, or those that start with a NAME:
 #                                        "scenarios", "files-own", ...)
+#        tests/vm/run.sh -NAME...      (leaves out those that start with a NAME)
 #        KERNEL=v6.1 tests/vm/run.sh   (downloads that version)
 #        SKIP_PHP=1 tests/vm/run.sh    (on distributions without apt)
 #        JOBS=4 tests/vm/run.sh        (how many VMs run at the same time)
@@ -38,17 +39,30 @@ all=(
     "services-config services.sh config"
     "services-default services.sh default"
 )
+# A misspelled name must not leave out tests, or run others than expected.
+for argument in "$@"; do
+    [[ -n ${argument#-} && " ${all[*]%% *}" == *" ${argument#-}"* ]] ||
+        { echo "no test has the name ${argument#-}" >&2; exit 1; }
+done
+# Whether a test was asked for: by its name, or because only others are left out.
+wanted() {
+    local argument named=no result=1
+    for argument in "${@:2}"; do
+        case $argument in
+        -*) [[ $1 != "${argument#-}"* ]] || return 1 ;;
+        *) named=yes; [[ $1 != "$argument"* ]] || result=0 ;;
+        esac
+    done
+    [ $named = no ] || return $result
+}
 tests=()
 for test in "${all[@]}"; do
     name=${test%% *}
     [[ $name == php-* && -n ${SKIP_PHP:-} ]] && continue
     [[ $name == package-* ]] && ! command -v dpkg-deb >/dev/null && continue
-    [ $# = 0 ] && tests+=("$test")
-    for wanted in "$@"; do
-        [[ $name == "$wanted"* ]] && { tests+=("$test"); break; }
-    done
+    wanted "$name" "$@" && tests+=("$test")
 done
-[ ${#tests[@]} != 0 ] || { echo "no test has this name" >&2; exit 1; }
+[ ${#tests[@]} != 0 ] || { echo "no tests are left" >&2; exit 1; }
 selected() { [[ " ${tests[*]%% *}" == *" $1-"* ]]; }
 
 cargo build --release

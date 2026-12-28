@@ -38,13 +38,16 @@ jobs:
       - run: cargo test --locked
 
   vm:
-    name: End-to-end (${{ matrix.kernel }})
+    name: VM tests (${{ matrix.kernel }}, ${{ matrix.tests == 'package' && 'package' || 'others' }})
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         kernel: [v6.1, v6.12, v6.18, v7.4]
+        # Two halves that take about the same time. With "-", everything else runs, so that a
+        # new test cannot be forgotten here.
+        tests: [package, -package]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -68,10 +71,28 @@ jobs:
           path: |
             ~/.cache/virtme-ng
             target/vm
-          key: vm-${{ matrix.kernel }}-${{ steps.image.outputs.version }}-${{ hashFiles('tests/vm/fetch-*.sh', 'tests/vm/run.sh') }}
-      - run: tests/vm/run.sh
+          key: vm-${{ matrix.kernel }}-${{ matrix.tests }}-${{ steps.image.outputs.version }}-${{ hashFiles('tests/vm/fetch-*.sh', 'tests/vm/run.sh') }}
+      - run: tests/vm/run.sh ${{ matrix.tests }}
         env:
           KERNEL: ${{ matrix.kernel }}
+
+  # The rules for `main` require checks with these names. A job that is skipped would count as
+  # passed, so this one always runs.
+  end-to-end:
+    name: End-to-end (${{ matrix.kernel }})
+    needs: vm
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    strategy:
+      matrix:
+        kernel: [v6.1, v6.12, v6.18, v7.4]
+    steps:
+      - name: Check that the VM tests of all kernels passed
+        run: '[ "$RESULT" = success ]'
+        env:
+          RESULT: ${{ needs.vm.result }}
 
   dependencies:
     name: Dependency licenses and advisories
