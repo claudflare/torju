@@ -14,6 +14,8 @@ project follows [Semantic Versioning](https://semver.org).
   a day. It still does when Torju starts, and when one of these files is replaced.
 - On btrfs, Torju did not always notice that a subvolume was deleted and replaced by
   another one. Services could then change files in it that `service-files` lists.
+- On Linux 7.4, `service-files` did not work, and Torju only said so in its log. The
+  other protections were not affected.
 
 ## [0.3.0] - 2026-12-27
 

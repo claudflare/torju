@@ -1,8 +1,9 @@
-//! Looks up structure field offsets in the running kernel's type information.
+//! Looks up structure field offsets and function parameters in the running kernel's type
+//! information.
 //!
 //! This is a minimal reader for the [BTF format]: it only decodes what is
 //! needed to find the offset of a named member, including members that sit in
-//! anonymous structs or unions.
+//! anonymous structs or unions, and to count the parameters of a function.
 //!
 //! [BTF format]: https://docs.kernel.org/bpf/btf.html
 
@@ -20,6 +21,7 @@ const KIND_ARRAY: u32 = 3;
 const KIND_STRUCT: u32 = 4;
 const KIND_UNION: u32 = 5;
 const KIND_ENUM: u32 = 6;
+const KIND_FUNC: u32 = 12;
 const KIND_FUNC_PROTO: u32 = 13;
 const KIND_VAR: u32 = 14;
 const KIND_DATASEC: u32 = 15;
@@ -69,9 +71,7 @@ const OPTIONAL_OFFSETS: &[(&str, &str, &str)] = &[
 
 /// Resolves every offset the eBPF program needs, by global variable name.
 pub fn kernel_offsets() -> Result<Vec<(&'static str, u64)>> {
-    let data = std::fs::read(Path::new(VMLINUX)).with_context(|| {
-        format!("cannot read {VMLINUX}; the kernel must be built with CONFIG_DEBUG_INFO_BTF=y")
-    })?;
+    let data = read_vmlinux()?;
     let btf = Btf::parse(&data).context("cannot parse the kernel's BTF")?;
     let required = OFFSETS
         .iter()
@@ -81,6 +81,22 @@ pub fn kernel_offsets() -> Result<Vec<(&'static str, u64)>> {
         Ok((global, offset))
     });
     required.chain(optional).collect()
+}
+
+/// Number of arguments that the running kernel passes to programs on these LSM hooks.
+pub fn hook_arguments(hooks: &[&str]) -> Result<Vec<usize>> {
+    let data = read_vmlinux()?;
+    let btf = Btf::parse(&data).context("cannot parse the kernel's BTF")?;
+    let hooks = hooks.iter();
+    hooks
+        .map(|hook| btf.parameter_count(&format!("bpf_lsm_{hook}")))
+        .collect()
+}
+
+fn read_vmlinux() -> Result<Vec<u8>> {
+    std::fs::read(Path::new(VMLINUX)).with_context(|| {
+        format!("cannot read {VMLINUX}; the kernel must be built with CONFIG_DEBUG_INFO_BTF=y")
+    })
 }
 
 struct Btf<'a> {
@@ -95,6 +111,8 @@ struct Type<'a> {
     kind: u32,
     /// Whether member offsets also encode a bitfield size.
     kind_flag: bool,
+    /// The size of a structure, or the id of the type that this one refers to.
+    size_or_type: u32,
     /// Data that follows the common header, such as the member list.
     extra: &'a [u8],
 }
@@ -123,6 +141,7 @@ impl<'a> Btf<'a> {
             name_off: 0,
             kind: 0,
             kind_flag: false,
+            size_or_type: 0,
             extra: &[],
         }];
         while !rest.is_empty() {
@@ -134,14 +153,15 @@ impl<'a> Btf<'a> {
                 KIND_ARRAY => 12,
                 KIND_STRUCT | KIND_UNION | KIND_DATASEC | KIND_ENUM64 => 12 * vlen,
                 KIND_ENUM | KIND_FUNC_PROTO => 8 * vlen,
-                // PTR, FWD, TYPEDEF, VOLATILE, CONST, RESTRICT, FUNC, FLOAT, TYPE_TAG
-                2 | 7..=12 | 16 | 18 => 0,
+                // PTR, FWD, TYPEDEF, VOLATILE, CONST, RESTRICT, FLOAT, TYPE_TAG
+                KIND_FUNC | 2 | 7..=11 | 16 | 18 => 0,
                 _ => bail!("unknown type kind {kind}"),
             };
             types.push(Type {
                 name_off: u32_at(rest, 0)?,
                 kind,
                 kind_flag: info >> 31 == 1,
+                size_or_type: u32_at(rest, 8)?,
                 extra: rest.get(12..12 + extra_len).context("truncated type")?,
             });
             rest = &rest[12 + extra_len..];
@@ -192,6 +212,18 @@ impl<'a> Btf<'a> {
         Ok(None)
     }
 
+    /// Number of parameters of a kernel function.
+    fn parameter_count(&self, function: &str) -> Result<usize> {
+        let mut functions = self.types.iter().filter(|ty| ty.kind == KIND_FUNC);
+        let function = functions
+            .find(|ty| self.name(ty.name_off) == function.as_bytes())
+            .with_context(|| format!("this kernel has no function {function}"))?;
+        let prototype = self.types.get(function.size_or_type as usize);
+        let prototype = prototype.filter(|ty| ty.kind == KIND_FUNC_PROTO);
+        let prototype = prototype.context("a function has no prototype")?;
+        Ok(prototype.extra.len() / 8)
+    }
+
     fn name(&self, offset: u32) -> &'a [u8] {
         let tail = self.strings.get(offset as usize..).unwrap_or_default();
         tail.split(|&b| b == 0).next().unwrap_or_default()
@@ -212,8 +244,9 @@ mod tests {
 
     /// Encodes:
     /// `struct s { int a; union { int b; struct { int pad; int c; }; }; int bits:3; }`
+    /// `int none(void)` and `int two(int a, int b)`
     fn sample() -> Vec<u8> {
-        let strings = b"\0int\0s\0a\0b\0c\0pad\0bits\0";
+        let strings = b"\0int\0s\0a\0b\0c\0pad\0bits\0none\0two\0";
         let mut types: Vec<u32> = Vec::new();
         let kind = |kind: u32, vlen: u32| (kind << 24) | vlen;
         // 1: int
@@ -225,6 +258,11 @@ mod tests {
         // 4: struct s, with kind_flag set
         types.extend([5, kind(KIND_STRUCT, 3) | 1 << 31, 16]);
         types.extend([7, 1, 0, 0, 3, 32, 17, 1, (3 << 24) | 96]);
+        // 5 and 6: the functions, 7 and 8: their prototypes
+        types.extend([22, kind(KIND_FUNC, 1), 7]);
+        types.extend([27, kind(KIND_FUNC, 1), 8]);
+        types.extend([0, kind(KIND_FUNC_PROTO, 0), 1]);
+        types.extend([0, kind(KIND_FUNC_PROTO, 2), 1, 7, 1, 9, 1]);
 
         encode(&types, strings)
     }
@@ -256,6 +294,18 @@ mod tests {
         assert!(btf.offset_of("s", "missing").is_err());
         assert!(btf.offset_of("missing", "a").is_err());
         assert!(btf.offset_of("s", "bits").is_err());
+    }
+
+    #[test]
+    fn counts_the_parameters_of_functions() {
+        let data = sample();
+        let btf = Btf::parse(&data).unwrap();
+        assert_eq!(btf.parameter_count("none").unwrap(), 0);
+        assert_eq!(btf.parameter_count("two").unwrap(), 2);
+        // The second is a structure.
+        for name in ["missing", "s"] {
+            assert!(btf.parameter_count(name).is_err(), "{name}");
+        }
     }
 
     #[test]

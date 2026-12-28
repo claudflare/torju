@@ -40,6 +40,13 @@ run_vm() {
 if [[ $kernel == v* ]] && ! compgen -G "$HOME/.cache/virtme-ng/$kernel/*/boot/vmlinuz*" >/dev/null; then
     timeout 600 script -qec "vng --run $kernel -- true" /dev/null </dev/null >/dev/null 2>&1 || true
 fi
+# Since 7.0, the packages have the modules in usr/lib. virtme-ng 1.35, the version of
+# Debian 13, only looks for them in lib.
+if [[ $kernel == v* ]]; then
+    for dir in "$HOME/.cache/virtme-ng/$kernel"/*/; do
+        if [ -d "$dir/usr/lib/modules" ] && ! [ -e "$dir/lib" ]; then ln -s usr/lib "$dir/lib"; fi
+    done
+fi
 tests=(scenarios services files)
 run_vm scenarios scenarios.sh &
 run_vm services services.sh &

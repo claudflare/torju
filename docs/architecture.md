@@ -181,6 +181,11 @@ them in the running kernel's BTF and stores them in read-only globals. The
 verifier treats these as constants, so it still checks the type of every
 access.
 
+The arguments of a hook can change too. Linux 7.4 passes one more to those that create a
+file, and it comes first. The verifier does not accept a position that is only known at
+run time, so these programs exist twice, and the agent loads the one that fits the number
+of arguments in the BTF.
+
 ### Trusted container runtimes
 
 `runc` protects itself from CVE-2019-5736 by running a copy of itself, from a

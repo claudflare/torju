@@ -159,7 +159,8 @@ echo "== administrators"
 admin_changes() {
     echo job >/etc/cron.d/evil && echo key >>/srv/user/.ssh/authorized_keys &&
         cp /etc/passwd /etc/passwd+ && mv /etc/passwd+ /etc/passwd &&
-        mkdir -p $home/.ssh && echo key >$keys && ln -s /srv/x /etc/systemd/system/evil.wants
+        mkdir -p $home/.ssh && echo key >$keys && ln -s /srv/x /etc/systemd/system/evil.wants &&
+        mkdir /etc/systemd/evil && ln $keys $home/.ssh/authorized_keys2 && mknod /etc/cron.d/null c 1 3
 }
 allowed "administrators can change everything" admin_changes
 denied "account, right after an administrator replaced the file" as_service "echo evil >>/etc/passwd"
