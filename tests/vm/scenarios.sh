@@ -316,6 +316,15 @@ stop
 [ $SECONDS -le 4 ] && pass "the agent stops" || fail "the agent took $SECONDS s to stop"
 kill $reader
 
+echo "== events cannot be written"
+"$torju" --config /dev/null run >/dev/full 2>$work/log & agent=$!
+for _ in $(seq 200); do grep -q 'protection active' $work/log && break; sleep 0.1; done
+for _ in 1 2 3; do denied "program in /tmp" /tmp/x; sleep 0.2; done
+sleep 1
+stop
+lost=$(awk '/events were lost/ { n += $2 } END { print n + 0 }' $work/log)
+[ "$lost" = 3 ] && pass "each lost event is counted once" || fail "each lost event is counted once ($lost of 3)"
+
 echo "== service"
 # A second systemd in its own PID namespace, since the VM does not boot one.
 mount -t tmpfs tmpfs /etc/systemd/system

@@ -31,6 +31,10 @@ project follows [Semantic Versioning](https://semver.org).
 - With `service-files` or `service-apps` set to `"alert"`, which is the default for
   Node.js and Java, Torju did not report a protected file that was created empty, without
   write access.
+- Events that could not be written, for example because the disk is full, are now counted
+  and logged like other lost events.
+- `torju check` printed control characters in names, so that a terminal could act on them.
+- Events about the root directory had an empty `path`. It is now `/`.
 
 ## [0.3.0] - 2026-12-27
 

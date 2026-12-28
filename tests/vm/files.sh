@@ -145,6 +145,8 @@ as_service "echo job >/etc/cron.d/evil" 2>/dev/null
 logged "event for a cron job" '"event":"write","action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
 as_service "mount -t tmpfs tmpfs /etc/cron.d" 2>/dev/null
 logged "event for a mount" '"event":"mount","action":"block","rule":"service-files","path":"/etc/cron.d"'
+as_service "mount -t tmpfs tmpfs /" 2>/dev/null
+logged "event for a mount on the root directory" '"event":"mount","action":"block","rule":"service-files","path":"/","path_truncated":false'
 mkdir /srv/new && mount -t tmpfs tmpfs /srv/new
 as_service "echo key >/srv/new/authorized_keys" 2>/dev/null
 logged "event on a filesystem that was just mounted" '"event":"write","action":"block","rule":"service-files","path":"/srv/new/authorized_keys"'
