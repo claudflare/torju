@@ -56,9 +56,17 @@ struct Marks<V: Pod> {
 struct Mark<V> {
     /// Must stay open for as long as the map has an entry for `inode`: this is
     /// what prevents the kernel from using the address for another inode.
-    _file: OwnedFd,
+    file: OwnedFd,
     inode: InodeAddress,
     value: V,
+}
+
+impl<V> Mark<V> {
+    /// Whether `id` still stands for this file. As long as the file is open, its inode
+    /// number is not used again, but btrfs reuses the device number of a deleted subvolume.
+    fn is_current(&self, id: &FileId) -> bool {
+        fstat(&self.file).is_ok_and(|stat| file_id(&stat) == *id)
+    }
 }
 
 impl<V: Pod + PartialEq> Marks<V> {
@@ -75,7 +83,7 @@ impl<V: Pod + PartialEq> Marks<V> {
     /// Whether this file has a mark already, and so does not have to be opened again.
     /// Security tools such as Falco report each time that `/etc/shadow` is opened.
     fn has(&self, id: &FileId) -> bool {
-        self.marked.contains_key(id)
+        self.marked.get(id).is_some_and(|mark| mark.is_current(id))
     }
 
     /// Makes `wanted` the only marked files. They may have been replaced since
@@ -83,13 +91,19 @@ impl<V: Pod + PartialEq> Marks<V> {
     fn set(&mut self, mut wanted: Wanted<V>, ebpf: &mut Ebpf, cookie: u64) -> Result<()> {
         let map = &mut self.map;
         self.marked.retain(|id, mark| {
-            if let Some((_, value)) = wanted.remove(id) {
+            if let Some((file, value)) = wanted.remove(id) {
+                // Another file has the same ID now. If this failed, closing the old one
+                // would leave a dangling address.
+                if file.is_some() && !mark.is_current(id) && map.remove(&mark.inode).is_ok() {
+                    wanted.insert(*id, (file, value));
+                    return false;
+                }
                 if value != mark.value && map.insert(&mark.inode, &value, 0).is_ok() {
                     mark.value = value;
                 }
                 return true;
             }
-            // If this failed, closing the file would leave a dangling address.
+            // The same goes for this.
             map.remove(&mark.inode).is_err()
         });
         if wanted.is_empty() {
@@ -104,11 +118,7 @@ impl<V: Pod + PartialEq> Marks<V> {
             self.map
                 .insert(&inode, &value, 0)
                 .context("cannot store an inode")?;
-            let mark = Mark {
-                _file: file,
-                inode,
-                value,
-            };
+            let mark = Mark { file, inode, value };
             self.marked.insert(id, mark);
         }
         Ok(())
@@ -686,6 +696,24 @@ mod tests {
         assert_eq!(found, Err(Errno::NOENT));
         let (found, current) = replace(&|| fs::write(&file, "new").unwrap());
         assert_eq!(found.ok(), current);
+    }
+
+    #[test]
+    fn a_mark_is_only_current_for_the_id_of_its_file() {
+        let machine = Machine::new("current");
+        let path = machine.path("file");
+        fs::write(&path, "").unwrap();
+        let (id, file) = found(&path);
+        let mark = Mark {
+            file,
+            inode: 1,
+            value: (),
+        };
+        assert!(mark.is_current(&id));
+        // As after deleting a subvolume, whose files then have no device.
+        assert!(!mark.is_current(&(0, id.1)));
+        fs::remove_file(&path).unwrap();
+        assert!(mark.is_current(&id));
     }
 
     #[test]

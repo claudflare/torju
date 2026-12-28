@@ -65,9 +65,11 @@ checks whether the path of the rule leads to another file.
 
 This check compares device and inode numbers, because all of them come from `stat`. The
 inode number of an open file is not used again, so a new file at the same path has another
-one, and only then does the agent open it. Opening every file each time would be simpler,
-but tools such as Falco report whenever `/etc/shadow` is opened, even if only with
-`O_PATH`, which cannot read it. The directories above a file are still opened each time. This way, none
+one, and only then does the agent open it. btrfs can give the device number of a deleted
+subvolume to a new one, so the agent also checks that the file it holds open still has
+the numbers from before. Opening every file each time would be simpler, but tools
+such as Falco report whenever `/etc/shadow` is opened, even if only with `O_PATH`, which
+cannot read it. The directories above a file are still opened each time. This way, none
 of them can be swapped for a symbolic link during the check.
 
 BPF inode storage would be a more natural fit, but recent kernels do not let a

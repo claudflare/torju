@@ -2,6 +2,9 @@
 # Checks which files a service can change.
 source "$(dirname "$0")/lib.sh"
 
+# The modules of a downloaded kernel cannot be found below the overlay on /usr.
+modprobe -a loop btrfs 2>/dev/null
+
 # Nothing here reaches the host.
 mount -t tmpfs tmpfs /mnt
 for dir in etc usr; do
@@ -320,6 +323,40 @@ denied "program that was replaced, by another name" /srv/other-name
 allowed "essential program" /bin/sh -c true
 stop
 umount /srv/shell
+
+echo "== btrfs"
+# A new subvolume can have the device and inode numbers of one that was deleted, even if
+# files of the old one are still open.
+tools=${2:-}/root/usr
+subvolume=/srv/btrfs/app
+with_libraries() { LD_LIBRARY_PATH=$tools/lib/$(uname -m)-linux-gnu "$@"; }
+btrfs() { with_libraries "$tools/bin/btrfs" -q "$@"; }
+prepare_btrfs() {
+    truncate -s 300M /srv/disk && mkdir /srv/btrfs &&
+        with_libraries "$tools/sbin/mkfs.btrfs" -q /srv/disk && mount -o loop /srv/disk /srv/btrfs &&
+        btrfs subvolume create $subvolume && mkdir $subvolume/etc && echo own >$subvolume/etc/config &&
+        btrfs subvolume snapshot $subvolume /srv/btrfs/copy
+}
+change_config() { as_service "echo x >>$subvolume/etc/config"; }
+if [ -z "${2:-}" ]; then
+    echo "skip  btrfs, whose tools are only downloaded with apt"
+elif ! prepare_btrfs; then
+    fail "btrfs can be used"
+else
+    allowed "control: the file can be changed without the agent" change_config
+    printf '[services]\nfiles = ["%s"]\n' $subvolume/etc/config >$work/config.toml
+    start --config $work/config.toml
+    denied "file in a subvolume" change_config
+    btrfs subvolume delete $subvolume && btrfs subvolume snapshot /srv/btrfs/copy $subvolume ||
+        fail "the subvolume can be replaced"
+    sleep 2.5
+    denied "file in a subvolume that was replaced" change_config
+    watch_opens
+    sleep 5
+    nothing_opened "files in the new subvolume are not opened again"
+    stop
+    umount /srv/btrfs
+fi
 
 echo "== off"
 reset

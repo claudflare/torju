@@ -12,6 +12,8 @@ project follows [Semantic Versioning](https://semver.org).
   seconds, but only those that are new or were replaced. [Falco](https://falco.org)
   reported each time that `/etc/shadow` and `/etc/sudoers` were opened, about 86,000 times
   a day. It still does when Torju starts, and when one of these files is replaced.
+- On btrfs, Torju did not always notice that a subvolume was deleted and replaced by
+  another one. Services could then change files in it that `service-files` lists.
 
 ## [0.3.0] - 2026-12-27
 
