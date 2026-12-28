@@ -64,8 +64,9 @@ trusted-runtimes = [
 
 # What the service protections apply to. A name is looked up in /bin, /sbin,
 # /usr/bin, /usr/sbin, /usr/local/bin and /usr/local/sbin. Use an absolute path
-# for other places. A final "*" matches any ending, and "/*/" any directory. A
-# list you set replaces the default one, so copy the entries you want to keep.
+# for other places. A final "*" matches any ending, also of a directory: "/opt/app*"
+# includes the programs in /opt/app-tools. "/*/" matches any directory. A list you
+# set replaces the default one, so copy the entries you want to keep.
 # `torju check` shows what is found on this machine.
 #
 # To let services use one of the tools or shells, add a rule at the end of this

@@ -67,7 +67,7 @@ impl<V: Pod + PartialEq> Trie<V> {
 }
 
 /// Whether there was nothing to remove.
-fn is_missing(error: &MapError) -> bool {
+pub fn is_missing(error: &MapError) -> bool {
     match error {
         MapError::KeyNotFound => true,
         MapError::SyscallError(error) => error.io_error.kind() == io::ErrorKind::NotFound,

@@ -101,7 +101,8 @@ without a report, because Node.js does this to use several processors.
 The table has room for as many threads as the kernel allows, which `threads-max` and
 `pid_max` limit. If it is full
 anyway, because that limit was raised later, creating a thread fails, as it does
-when any other limit on processes is reached.
+when any other limit on processes is reached. A service that starts then cannot be
+followed. `unresolvable-path` decides whether it is blocked, and it is always reported.
 
 Services that are already running when the agent starts are found in `/proc`, by
 their program or their name, with their descendants. The agent calls `getpgid` on

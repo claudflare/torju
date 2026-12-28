@@ -333,6 +333,17 @@ stop
 lost=$(awk '/events were lost/ { n += $2 } END { print n + 0 }' $work/log)
 [ "$lost" = 3 ] && pass "each lost event is counted once" || fail "each lost event is counted once ($lost of 3)"
 
+echo "== marks cannot be changed"
+cp /usr/bin/true /opt/marked
+printf '[[rule]]\nname = "marked"\npath = "/opt/marked"\naction = "block"\n' >$work/config.toml
+start --config $work/config.toml
+denied "program of a rule" /opt/marked
+allowed "the kernel refuses changes" python3 $here/freeze_map.py MARKED
+rm /opt/marked
+sleep 3
+allowed "that is reported" grep -q 'cannot follow changed files: cannot remove a mark' $work/log
+stop
+
 echo "== service"
 # A second systemd in its own PID namespace, since the VM does not boot one.
 mount -t tmpfs tmpfs /etc/systemd/system

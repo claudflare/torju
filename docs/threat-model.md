@@ -99,6 +99,9 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   one of them.
 - Paths are seen from the calling process's root directory. In a container, a
   rule for `/tmp/` therefore covers the container's own `/tmp`.
+- If a service changes a file on a filesystem that only its container can see, `path` in
+  the event starts at the root of that filesystem. It can look like a path of the host,
+  such as `/etc/passwd`.
 - Rootless container runtimes that run themselves from a memfd or an unmounted
   filesystem are blocked, because they do not run as root. So are those in a directory
   that `trusted-runtimes` does not list. Their containers then do not start.

@@ -10,7 +10,7 @@ use std::{
 use anyhow::{Context as _, Result, ensure};
 use aya::{
     Ebpf, Pod,
-    maps::{self, Array, MapData},
+    maps::{self, Array, MapData, MapError},
     programs::{Lsm, lsm::LsmLinkId},
 };
 use rustix::{
@@ -28,6 +28,7 @@ use crate::{
     output::Output,
     policy::{self, Finding, Policy},
     services::Restrictions,
+    tries::is_missing,
 };
 
 const IDENTIFY_HOOK: &str = "file_fcntl";
@@ -87,27 +88,35 @@ impl<V: Pod + PartialEq> Marks<V> {
     }
 
     /// Makes `wanted` the only marked files. They may have been replaced since
-    /// the last call, for example by a package upgrade.
+    /// the last call, for example by a package upgrade. If a mark cannot be changed, the
+    /// next call tries again.
     fn set(&mut self, mut wanted: Wanted<V>, ebpf: &mut Ebpf, cookie: u64) -> Result<()> {
         let map = &mut self.map;
+        let mut result = Ok(());
         self.marked.retain(|id, mark| {
             if let Some((file, value)) = wanted.remove(id) {
                 // Another file has the same ID now. If this failed, closing the old one
                 // would leave a dangling address.
-                if file.is_some() && !mark.is_current(id) && map.remove(&mark.inode).is_ok() {
+                if file.is_some()
+                    && !mark.is_current(id)
+                    && is_removed(map.remove(&mark.inode), &mut result)
+                {
                     wanted.insert(*id, (file, value));
                     return false;
                 }
-                if value != mark.value && map.insert(&mark.inode, &value, 0).is_ok() {
-                    mark.value = value;
+                if value != mark.value {
+                    match map.insert(&mark.inode, &value, 0) {
+                        Ok(()) => mark.value = value,
+                        Err(error) => keep_first(&mut result, error, "cannot change a mark"),
+                    }
                 }
                 return true;
             }
             // The same goes for this.
-            map.remove(&mark.inode).is_err()
+            !is_removed(map.remove(&mark.inode), &mut result)
         });
         if wanted.is_empty() {
-            return Ok(());
+            return result;
         }
         let mut identifier = Identifier::attach(ebpf, cookie)?;
         for (id, (file, value)) in wanted {
@@ -121,7 +130,24 @@ impl<V: Pod + PartialEq> Marks<V> {
             let mark = Mark { file, inode, value };
             self.marked.insert(id, mark);
         }
-        Ok(())
+        result
+    }
+}
+
+/// Whether the mark is gone. Otherwise, this keeps the error if it is the first one.
+fn is_removed(removed: Result<(), MapError>, result: &mut Result<()>) -> bool {
+    match removed {
+        Err(error) if !is_missing(&error) => {
+            keep_first(result, error, "cannot remove a mark");
+            false
+        }
+        _ => true,
+    }
+}
+
+fn keep_first(result: &mut Result<()>, error: MapError, text: &'static str) {
+    if result.is_ok() {
+        *result = Err(error).context(text);
     }
 }
 
@@ -167,7 +193,7 @@ impl FileMarks {
         cookie: u64,
     ) -> Result<()> {
         // The other names must not depend on whether this works.
-        let result = self.inodes.set(inodes, ebpf, cookie);
+        let mut result = self.inodes.set(inodes, ebpf, cookie);
         let anywhere = anywhere.iter();
         let mut wanted: HashMap<FileName, u32> = anywhere
             .map(|name| (file_name(0, name), NAME_PROTECTED))
@@ -179,8 +205,9 @@ impl FileMarks {
         }
         // Remove first, to make room. Try again later if this fails.
         let map = &mut self.map;
-        self.names
-            .retain(|name, _| wanted.contains_key(name) || map.remove(name).is_err());
+        self.names.retain(|name, _| {
+            wanted.contains_key(name) || !is_removed(map.remove(name), &mut result)
+        });
         for (name, value) in wanted {
             if self.names.get(&name) != Some(&value) {
                 self.map

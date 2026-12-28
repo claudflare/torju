@@ -324,9 +324,12 @@ unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -
         && !track(task, active | class << STARTING_SHIFT)
         && rule.action < ACTION_BLOCK
     {
+        let unresolvable = unresolvable();
         rule = RuleValue {
             rule_id: RULE_TOO_MANY_THREADS,
-            ..unresolvable()
+            // Nothing restricts this service from now on, so never let it start silently.
+            action: unresolvable.action.max(ACTION_ALERT),
+            ..unresolvable
         };
     }
     rule

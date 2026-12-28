@@ -6,6 +6,19 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-28
+
+**If you use Linux 7.4, update soon:** `service-files` does not work there with older
+versions. Also update soon if you have a rule that blocks a link to an essential program,
+such as `/usr/bin/rbash`, which leads to `bash` on Debian. After an upgrade of the system,
+that rule could block `bash` itself for the whole machine.
+
+**If you have rules of your own**, run `torju check`. A rule for a single program no longer
+applies to a directory. If it was meant to, add a `/` to the end of its path.
+
+If you have changed the configuration, `apt` can ask what to do with it. The default
+answer keeps yours, which is fine: only comments have changed.
+
 ### Fixed
 
 - Torju no longer opens the files of rules and of `service-files` again every two
@@ -36,6 +49,11 @@ project follows [Semantic Versioning](https://semver.org).
 - `torju check` printed control characters in names, so that a terminal could act on them.
 - Events about the root directory had an empty `path`. It is now `/`.
 - An update of the Debian package restarted Torju even if `policy-rc.d` forbids that.
+- With `unresolvable-path = "off"`, a service that started while the table of threads was
+  full was not restricted, and nothing was reported. It is now always reported. The table
+  can only be full if the limit on threads was raised after Torju started.
+- If the kernel refused to change or remove a mark of a file, Torju tried again every two
+  seconds, but did not say so. It now logs the error.
 
 ## [0.3.0] - 2026-12-27
 
@@ -160,7 +178,8 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/claudflare/torju/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/claudflare/torju/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/claudflare/torju/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/claudflare/torju/compare/v0.1.2...v0.2.0
 [0.1.2]: https://github.com/claudflare/torju/compare/v0.1.1...v0.1.2
