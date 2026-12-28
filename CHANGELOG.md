@@ -8,6 +8,17 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [0.3.1] - 2026-12-28
 
+**If you use Linux 7.4, update soon:** `service-files` does not work there with older
+versions. Also update soon if you have a rule that blocks a link to an essential program,
+such as `/usr/bin/rbash`, which leads to `bash` on Debian. After an upgrade of the system,
+that rule could block `bash` itself for the whole machine.
+
+**If you have rules of your own**, run `torju check`. A rule for a single program no longer
+applies to a directory. If it was meant to, add a `/` to the end of its path.
+
+If you have changed the configuration, `apt` can ask what to do with it. The default
+answer keeps yours, which is fine: only comments have changed.
+
 ### Fixed
 
 - Torju no longer opens the files of rules and of `service-files` again every two
