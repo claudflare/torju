@@ -191,7 +191,13 @@ logged "event for it" '"event":"write","action":"alert","rule":"service-files","
 allowed "key file" as_app "mkdir $home/.ssh && echo key >$keys"
 sleep 0.5
 # Older kernels open a file on overlayfs, as /etc is here, twice.
-allowed "one event for a new file" [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = 1 ]
+key_events() { [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = "$1" ]; }
+allowed "one event for a new file" key_events 1
+rm $keys
+allowed "key file, created without write access" as_app "python3 -c 'import os; os.open(\"$keys\", os.O_CREAT | os.O_RDONLY)'"
+allowed "reading it" as_app "cat $keys"
+sleep 0.5
+allowed "one event for creating it" key_events 2
 denied "cron job of a web server that an application started" as_app "$nginx -c 'echo job >/etc/cron.d/evil; exit \$?'"
 stop
 

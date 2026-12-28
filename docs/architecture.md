@@ -156,7 +156,7 @@ Protecting `.ssh` instead would break sites that use SSH as a client, for exampl
 deploy with git, and would not stop an attacker from renaming a directory to `.ssh`.
 
 `file_open` runs for every file that any program opens. It first checks whether the
-file is opened for writing, then whether a service does it, and only then looks at
+file is new or opened for writing, then whether a service does it, and only then looks at
 the names. With `service-files = "off"`, these programs are not loaded at all. If a
 kernel refuses them, the agent reports this and the other protections still work.
 

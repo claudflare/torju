@@ -332,7 +332,7 @@ unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -
     rule
 }
 
-/// Stops a service from opening a protected file for writing.
+/// Stops a service from opening a protected file for writing, or creating it.
 ///
 /// This runs for every file that any program opens, so the checks that end it
 /// most often come first.
@@ -343,7 +343,7 @@ pub fn file_open(ctx: LsmContext) -> i32 {
         return previous;
     }
     let file = ctx.arg(0);
-    if !kernel::is_open_for_writing(file) {
+    if !kernel::is_new_or_open_for_writing(file) {
         return 0;
     }
     if files_action() < ACTION_ALERT {

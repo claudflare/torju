@@ -28,6 +28,9 @@ project follows [Semantic Versioning](https://semver.org).
   of the path.
 - An entry of `programs` or `apps` with the same name as PID 1, for example `init`, made
   Torju treat all programs that were already running as a service.
+- With `service-files` or `service-apps` set to `"alert"`, which is the default for
+  Node.js and Java, Torju did not report a protected file that was created empty, without
+  write access.
 
 ## [0.3.0] - 2026-12-27
 
