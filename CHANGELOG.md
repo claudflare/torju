@@ -23,6 +23,9 @@ project follows [Semantic Versioning](https://semver.org).
   several releases, the rule still applied to the old target too, and a rule that allows
   something in a blocked directory did not apply to the new one. This lasted until Torju
   was restarted.
+- If the path of a rule for a program was a directory, the rule applied to everything in it,
+  although `torju check` says that it does not. If you relied on this, add a `/` to the end
+  of the path.
 
 ## [0.3.0] - 2026-12-27
 

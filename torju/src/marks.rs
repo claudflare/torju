@@ -445,8 +445,9 @@ impl AllMarks {
     ) -> Option<Found> {
         match found {
             Ok(found) => Some(found),
-            // It was replaced just now. The next refresh will find it.
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+            // It was replaced just now. The next refresh will find it. If it does not fit
+            // the rule, the policy reports that.
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => None,
             Err(error) => {
                 let text = format!("{ONLY_BY_PATH}: {error}");
                 self.report(output, path, &text);
@@ -485,7 +486,7 @@ fn open_protected(
             Some(id)
         }
         // It was replaced just now. The next refresh will find it.
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => None,
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => None,
         Err(error) => {
             failure = Some(error.to_string());
             None
@@ -529,6 +530,8 @@ fn find(path: &str, needed: impl FnOnce(&FileId) -> bool) -> rustix::io::Result<
     let id_of = |stat: Stat| match FileType::from_raw_mode(stat.st_mode) {
         FileType::Symlink => Err(Errno::LOOP),
         kind if is_directory && !kind.is_dir() => Err(Errno::NOTDIR),
+        // Otherwise, a rule for a program would cover everything in this directory.
+        kind if !is_directory && kind.is_dir() => Err(Errno::ISDIR),
         _ => Ok(file_id(&stat)),
     };
     let id = id_of(statat(&parent, last, AtFlags::SYMLINK_NOFOLLOW)?)?;
@@ -751,6 +754,21 @@ mod tests {
                 let error = find(&machine.path(path), |_| needed).unwrap_err();
                 assert!(matches!(error, Errno::LOOP | Errno::NOTDIR), "{path}");
             }
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_path_tells_what_it_stands_for() {
+        let machine = Machine::new("kinds");
+        fs::create_dir(machine.path("dir")).unwrap();
+        fs::write(machine.path("file"), "").unwrap();
+        for needed in [true, false] {
+            let kind = |path: &str| find(&machine.path(path), |_| needed).map(drop);
+            assert_eq!(kind("dir/"), Ok(()));
+            assert_eq!(kind("file"), Ok(()));
+            // A rule for a program must not cover what is in a directory.
+            assert_eq!(kind("dir"), Err(Errno::ISDIR));
+            assert_eq!(kind("file/"), Err(Errno::NOTDIR));
         }
     }
 

@@ -132,6 +132,7 @@ ln -s /run/torju-late /run/torju-link
 cp "$(readlink -f /usr/bin/python3)" /opt/trusted
 cp /usr/bin/true /tmp/ci/x
 cp /usr/bin/true /opt/xy
+cp /usr/bin/true /opt/replaced
 cp /usr/bin/true /tmp/tool
 cp /bin/busybox /opt/busybox
 mkdir -p /run/torju-rel1 /run/torju-rel2
@@ -164,6 +165,10 @@ action = "block"
 [[rule]]
 name = "exact"
 path = "/opt/x"
+action = "block"
+[[rule]]
+name = "exact-replaced"
+path = "/opt/replaced"
 action = "block"
 [[rule]]
 name = "uploads"
@@ -205,11 +210,16 @@ denied "directory of a rule, through a link" /run/torju-rel1/x
 allowed "other directory" /run/torju-rel2/x
 allowed "allow rule inside a blocked directory, through a link" /opt/uploads/bin1/x
 denied "other directory" /opt/uploads/bin2/x
-ln -sfn torju-rel2 /run/torju-current; ln -sfn bin2 /opt/uploads/bin; sleep 3
+denied "program that will be replaced" /opt/replaced
+ln -sfn torju-rel2 /run/torju-current; ln -sfn bin2 /opt/uploads/bin
+rm /opt/replaced; mkdir -p /opt/replaced/sub; cp /usr/bin/true /opt/replaced/sub/x
+sleep 3
 denied "link of a rule that was changed" /run/torju-current/x
 allowed "its old target" /run/torju-rel1/x
 allowed "link of an allow rule that was changed" /opt/uploads/bin/x
 denied "its old target" /opt/uploads/bin1/x
+allowed "program below a directory that replaced the program of a rule" /opt/replaced/sub/x
+allowed "that is reported" grep -q '/opt/replaced is a directory' $work/log
 mkdir -p /run/torju-late && cp /usr/bin/true /run/torju-late/x
 denied "directory created after the start, through a link" /run/torju-link/x
 grep -q 'could make this machine unusable' $work/log && pass "blocking /usr is refused" || fail "blocking /usr is refused"
