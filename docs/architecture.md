@@ -81,8 +81,8 @@ program use it on inodes reached by walking up directories.
 
 With `/lib64/ld-linux-x86-64.so.2 /tmp/x`, the kernel starts the loader, which is allowed.
 The loader then maps `/tmp/x` itself. So `mmap_file` applies the same rules to every file
-that such a process maps as executable code. Both hooks share one function, so that their
-answers cannot differ. The kernel cannot tell a program from its libraries here, so the
+that such a process maps as executable code. Both hooks share one function, so that the
+rules about places work in the same way. The kernel cannot tell a program from its libraries here, so the
 rules apply to both. If a service started the loader, the rules for what services start
 apply too. Otherwise, a service that may start the loader could start everything with it.
 
@@ -96,25 +96,39 @@ containers, without a list of loaders to keep up to date. Whoever can copy or re
 loader, or create a hard link to it, can avoid this, but only where they could run their
 program directly.
 
-Three things differ from a normal start:
+Some things differ from a normal start:
 
+- `world-writable-dirs` does not apply to root outside of services. When dracut builds an
+  initramfs, it runs `ldd` on each program in a directory below `/var/tmp`. If that fails,
+  dracut takes the program for a static one, leaves out its libraries and reports success.
+  The machine could then not boot after an update of the kernel. Rules of your own, `memfd`
+  and `unresolvable-path` still apply to root.
 - A service that is started through the loader is not followed, because services are
   recognised when the kernel starts them.
 - The exemption for `trusted-runtimes` does not apply, because the process that maps the
   file is the loader and no longer the runtime.
+- An application that starts its own program again is reported, because its executable is
+  the loader.
 - `comm` in the event is the name of the thread that maps the file. At first this is the
   name that the loader was started by, which can be that of a link, and a program can
   change it.
 
 `mmap_file` also runs for memory without a file. The verifier of some kernels wrongly
 assumes that there is always one, and can remove a check for null. The program therefore
-also tries to read from the file.
+also tries to read from the file. If a kernel refuses the program, the agent logs that
+programs started through the dynamic loader are not checked, and the other protections still
+work.
+
+The hook also applies to processes that were started through a loader before the agent. They
+can fail when they load the next library from a blocked directory.
 
 A file can also be mapped without the right to execute it, and become executable later
 through `mprotect`, which this hook does not see. This is still a
 [known gap](threat-model.md#known-gaps). When it relocates a program, glibc's loader only
 does this for segments that were executable from the start, but musl's does it for a whole
 file that has text relocations. A program that already runs can do it with any file.
+It can also change which file counts as its executable, with `prctl`. The kernel requires a
+capability for this, but one in a user namespace is enough.
 
 ### Follow what a service starts
 

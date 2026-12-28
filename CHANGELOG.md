@@ -11,19 +11,23 @@ project follows [Semantic Versioning](https://semver.org).
 ### Changed
 
 - A program that is started through the dynamic loader, as with
-  `/lib64/ld-linux-x86-64.so.2 /tmp/x`, is now treated as if it were started directly. All
+  `/lib64/ld-linux-x86-64.so.2 /tmp/x`, is now treated as if it were started directly. The
   rules about the place of a program apply: `world-writable-dirs`, `memfd`,
   `unresolvable-path` and your own. They also apply to the libraries that such a program
-  loads. The events have the path of the program. `comm` is the name of the thread that
-  loads it, at first the name that the loader was started by.
+  loads. The events have the path of the file that was refused. `comm` is the name of the
+  thread that loads it, at first the name that the loader was started by.
+- `world-writable-dirs` does not apply if root starts a program through the loader outside
+  of a service, also in a container. dracut runs `ldd` in `/var/tmp` for each program of an
+  initramfs, and would leave out their libraries without an error.
 - The rules for what services start, such as `service-shells`, now also apply to programs
   that a service starts through the dynamic loader. Before, this only depended on whether
   the loader itself was blocked. With `service-shells = "block"` and `service-tools` set to
   `"alert"` or `"off"`, a service could start a shell in this way.
 - The exemption for `trusted-runtimes` does not apply to programs that they start through
   the dynamic loader.
-- As a result, **`ldd` fails for files in `/tmp`**, `/var/tmp` and `/dev/shm`. If your
-  builds need it, add a rule that allows their directory.
+- As a result, **`ldd` fails for files in `/tmp`**, `/var/tmp` and `/dev/shm`, except for
+  root. It says "not a dynamic executable", so a script can take the file for a static
+  program. If your builds need it, add a rule that allows their directory.
 - Applications that are started through their own dynamic loader can no longer load code
   from these directories or from memory. Allow the directory, or set `world-writable-dirs`
   or `memfd` to `"alert"`.

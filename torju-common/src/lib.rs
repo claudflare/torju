@@ -32,6 +32,9 @@ pub const ACTION_BLOCK: u32 = 3;
 
 /// The rule does not apply to callers marked in the `TRUSTED_CALLERS` map.
 pub const FLAG_EXEMPT_TRUSTED_CALLERS: u32 = 1;
+/// The rule does not apply to what root starts through the dynamic loader, except in
+/// services.
+pub const FLAG_EXEMPT_ROOT_IN_LOADER: u32 = 2;
 
 /// Directory levels checked above a file. Programs that are deeper are always
 /// blocked, and files that services change count as not protected.
@@ -122,7 +125,8 @@ pub struct RuleValue {
     pub flags: u32,
 }
 
-/// A program was executed. [`Event::path`] is its path, NUL-terminated.
+/// A program was executed, or a process that was started through the dynamic loader mapped
+/// a program or library. [`Event::path`] is its path, NUL-terminated.
 pub const EVENT_EXEC: u32 = 0;
 /// A service changed a protected file. [`Event::path`] holds the names of the file
 /// and of the directories above it, up to the root of the filesystem. Each one ends

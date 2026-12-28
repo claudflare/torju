@@ -65,6 +65,16 @@ sh=$(readlink -f /bin/sh)
 
 echo "== control: everything works without the agent"
 allowed "loader" $nginx -c "$loader /bin/sh -c true && $loader /usr/bin/curl --version"
+# A shell that init adopts, because the process that started it ends.
+detached_shell() {
+    rm -f $work/detached
+    $nginx -c "setsid --fork $loader /bin/sh -c 'touch $work/detached'"
+    for _ in $(seq 20); do [ -e $work/detached ] && return; sleep 0.1; done
+    return 1
+}
+allowed "detached shell through the loader" detached_shell
+cp /usr/bin/true /tmp/x
+allowed "loader with a program in /tmp" $nginx -c "$loader /tmp/x"
 allowed "service" $nginx -c 'curl --version && sh -c true'
 allowed "service in a directory given by a star" $remi -c 'curl --version'
 allowed "service that is a script" $script 'curl --version && sh -c true'
@@ -331,8 +341,10 @@ for mode in alert off; do
     start --config $work/config.toml
     denied "shell" $nginx -c '/bin/sh -c true; exit $?'
     loader_denied "shell through the loader" service-shells "$sh" $nginx -c "$loader /bin/sh -c true; exit \$?"
-    loader_denied "shell through the loader, detached" service-shells "$sh" \
-        $nginx -c "(setsid $loader /bin/sh -c 'touch $work/detached') & wait; [ -e $work/detached ]"
+    loader_denied "shell through the loader, detached" service-shells "$sh" detached_shell
+    # Outside of services, root could.
+    loader_denied "program in /tmp through the loader, as root" world-writable-dirs /tmp/x \
+        $nginx -c "$loader /tmp/x; exit \$?"
     seen=$(wc -l <$work/events)
     allowed "tool through the loader" $nginx -c "$loader /usr/bin/curl --version"
     allowed "other program through the loader" $nginx -c "$loader /usr/bin/true"
@@ -340,7 +352,9 @@ for mode in alert off; do
     if [ $mode = alert ]; then
         logged "event for the tool" '"action":"alert","rule":"service-tools","path":"/usr/bin/curl".*"comm":"ld-'
     fi
-    sleep 0.5
+    # Later events are written after those of the loader.
+    denied "interpreter" $nginx -c '/usr/bin/python3 -c 1; exit $?'
+    logged "event for it" '"action":"block","rule":"service-shells","path":"/usr/bin/python3'
     # One for each start, and none for the loader's own file when it is mapped.
     expected=0; [ $mode = off ] || expected=2
     allowed "$expected events for the loader itself" \

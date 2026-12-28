@@ -10,8 +10,9 @@ use std::{
 
 use anyhow::{Context as _, Error, Result, ensure};
 use torju_common::{
-    ACTION_ALERT, ACTION_ALLOW, ACTION_BLOCK, FLAG_EXEMPT_TRUSTED_CALLERS, RULE_PATH_LEN,
-    RULE_SERVICE_FILES, RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue,
+    ACTION_ALERT, ACTION_ALLOW, ACTION_BLOCK, FLAG_EXEMPT_ROOT_IN_LOADER,
+    FLAG_EXEMPT_TRUSTED_CALLERS, RULE_PATH_LEN, RULE_SERVICE_FILES, RULE_TOO_MANY_THREADS,
+    RULE_UNRESOLVABLE_PATH, RuleValue,
 };
 
 use crate::{
@@ -183,7 +184,10 @@ impl Policy {
         }
         // Added last, so that a user rule for the same path takes precedence.
         if let Some(action) = config.builtin.world_writable_dirs.action() {
-            policy.add_builtin(WORLD_WRITABLE_DIRS_RULE, action, 0, WORLD_WRITABLE_DIRS);
+            // dracut runs ldd in /var/tmp on what it puts into an initramfs. If that fails,
+            // it leaves out the libraries without an error, and the system cannot boot.
+            let flags = FLAG_EXEMPT_ROOT_IN_LOADER;
+            policy.add_builtin(WORLD_WRITABLE_DIRS_RULE, action, flags, WORLD_WRITABLE_DIRS);
         }
         if let Some(action) = config.builtin.memfd.action() {
             let flags = FLAG_EXEMPT_TRUSTED_CALLERS;

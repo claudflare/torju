@@ -28,6 +28,8 @@ when one is closed.
 | A container's own `/tmp`, for its root user or in a user namespace | | `chroot /tmp /x` inside the container |
 | Shared libraries in blocked directories, unless the program is started through the dynamic loader | ✓ | `LD_PRELOAD=/tmp/x.so ls` |
 | Files that only become executable after they were mapped, in a program that is started through the dynamic loader | | `mprotect` on a file from `/tmp`. musl's loader does this itself for a file that has text relocations and no executable segment: `ld-musl-x86_64.so.1 /tmp/x` on Alpine |
+| Programs that change which file counts as their executable, after they were started through the dynamic loader | | `prctl(PR_SET_MM, PR_SET_MM_MAP, ...)` in a user namespace |
+| Programs in `/tmp`, `/var/tmp` and `/dev/shm` that root starts through the dynamic loader outside of a service, also in a container | ✓ | `sudo /lib64/ld-linux-x86-64.so.2 /tmp/x` |
 | A dynamic loader with an unusual name | ✓ | A loader installed as `/opt/app/loader`, or a hard link with that name |
 | Services that are started through the dynamic loader: what they start is not restricted | ✓ | `/lib64/ld-linux-x86-64.so.2 /usr/sbin/nginx`, or a bundle that starts Node.js in this way |
 | Files without executable code that only steer the code of system libraries, given to the dynamic loader | | Through their relocations |
@@ -57,8 +59,10 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
 - Node.js installed with nvm for a user other than root must be added with its
   path, and so must a Java that comes with an application, as with Elasticsearch.
 - `ldd` fails for files in blocked directories, and this is reported as a block. It starts
-  the dynamic loader on the file, which cannot be told apart from running it. This can
-  affect builds in `/tmp`. A rule that allows the build directory helps.
+  the dynamic loader on the file, which cannot be told apart from running it. It then says
+  "not a dynamic executable", so that a script can take the file for a static program. This
+  can affect builds in `/tmp`. A rule that allows the build directory helps. Root is only
+  affected in directories of your own rules.
 - An application that is started through its own dynamic loader, as some bundles are,
   cannot load code from blocked directories or from memory (`memfd_create`), which some
   JIT compilers do. Allow the directory, or set the protection to `"alert"`.
@@ -95,7 +99,7 @@ Debian, or `user.max_user_namespaces=0` elsewhere.
   interrupted on the same processor. This only happens if the kernel is fully
   preemptible: `linux-lowlatency`, real-time kernels, or `preempt=full`. Under heavy
   load, some blocked programs then run. This is more likely through the dynamic loader,
-  because that check runs each time any program loads code. Version 6.1.54 also has the
+  because that check runs each time any program maps memory. Version 6.1.54 also has the
   fix. Torju logs a warning at the start, and cannot prevent this.
 - After 1000 events with the same rule and user within 30 seconds, the others are only
   counted. An attacker can hide which program they started among many reports of the

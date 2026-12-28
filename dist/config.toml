@@ -7,14 +7,15 @@
 # Programs in /tmp, /var/tmp and /dev/shm. This also affects installers, build
 # tools and containers that run programs from their temporary directory. Use
 # "alert" first if you are not sure. Programs that are started through the dynamic
-# loader count too, with the libraries that they load. So ldd fails for files in these
-# directories: if a build needs it, add a rule at the end of this file that allows its
-# directory.
+# loader count too, with the libraries that they load, except if root does this outside of a
+# service, as dracut does for an initramfs. So for other users, ldd calls files in these
+# directories "not a dynamic executable". If a build needs it, add a rule at the end of this
+# file that allows its directory.
 world-writable-dirs = "block"
 
 # Programs that only exist in memory (memfd_create), a common way to run
-# malware without leaving a file behind. An application that brings its own dynamic
-# loader cannot run code from memory files either, which some JIT compilers do.
+# malware without leaving a file behind. An application that is started through its
+# own dynamic loader cannot run code from memory files either, which some JIT compilers do.
 memfd = "block"
 
 # Programs whose location cannot be determined, mainly those on filesystems that were
@@ -22,8 +23,8 @@ memfd = "block"
 # directory levels deep, are always blocked and reported, even with "alert" or "off":
 # they could be a way around the other rules.
 #
-# Before version 6.17 of the kernel, this also stops an application that brings its own
-# dynamic loader from using executable huge pages, as a JIT compiler may do. If you need
+# Before version 6.17 of the kernel, this also stops an application that is started
+# through its own dynamic loader from using executable huge pages, as a JIT compiler may do. If you need
 # that, set this to "alert", and memfd too if the huge pages are in a memfd. Both then only
 # report, for all programs.
 unresolvable-path = "block"
@@ -107,7 +108,8 @@ apps = [
     "/opt/java/openjdk/bin/java",
     "/opt/bitnami/java/bin/java",
 ]
-# The last ones are the dynamic loader, which can start any other program.
+# The last ones are the dynamic loader, which can start any other program. If you allow it,
+# the rules for services still apply to what it starts.
 tools = [
     "wget", "wget2", "curl", "aria2c", "axel", "lftp", "ftp", "tftp",
     "nc", "nc.openbsd", "nc.traditional", "ncat", "netcat", "socat", "telnet",

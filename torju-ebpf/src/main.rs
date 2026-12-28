@@ -20,10 +20,10 @@ use aya_ebpf::{
 use torju_common::{
     ACTION_ALERT, ACTION_BLOCK, ACTION_NONE, CLASS_APP, COMM_LEN, DIR_HAS_NAMES,
     DIR_LEADS_TO_PROTECTED, EVENT_EXEC, EVENT_MOUNT, EVENT_WRITE, Event, FILE_NAME_LEN,
-    FLAG_EXEMPT_TRUSTED_CALLERS, FileName, INODE_PROTECTED, InodeAddress, MAX_DIRECTORY_DEPTH,
-    NAME_OF_LINK, PATH_CAPACITY, PATH_LEN_UNKNOWN, RULE_PATH_LEN, RULE_SERVICE_FILES,
-    RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue, SCAN_ADDED, SCAN_FAILED,
-    SCAN_UNCHANGED, TaskAddress, TaskScan,
+    FLAG_EXEMPT_ROOT_IN_LOADER, FLAG_EXEMPT_TRUSTED_CALLERS, FileName, INODE_PROTECTED,
+    InodeAddress, MAX_DIRECTORY_DEPTH, NAME_OF_LINK, PATH_CAPACITY, PATH_LEN_UNKNOWN,
+    RULE_PATH_LEN, RULE_SERVICE_FILES, RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RuleValue,
+    SCAN_ADDED, SCAN_FAILED, SCAN_UNCHANGED, TaskAddress, TaskScan,
 };
 
 use crate::kernel::MountScope;
@@ -163,10 +163,9 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
     let bprm = ctx.arg(0);
     // SAFETY: the first argument of this hook is the `struct linux_binprm *`.
     let file = unsafe { kernel::program_file(bprm) };
-    decide(file, |key| {
-        // SAFETY: `decide` passes a map value as `check_service` needs it.
-        unsafe { check_service(bprm, file, key) }
-    })
+    // SAFETY: `file` comes from `program_file`, and `decide` passes a map value as
+    // `check_service` needs it.
+    unsafe { decide(file, 0, |key| check_service(bprm, file, key)) }
 }
 
 /// Applies the rules to what a process started through the dynamic loader maps as
@@ -188,36 +187,63 @@ pub fn mmap_file(ctx: LsmContext) -> i32 {
     if prot & PROT_EXEC == 0 {
         return 0;
     }
-    // Memory without a file, as JIT compilers use. Kernels after 6.18 refuse the program
-    // without this check.
+    // Memory without a file, as JIT compilers use. Since 7.0, the kernel refuses the
+    // program without this check.
     let file: *const u8 = ctx.arg(0);
     if file.is_null() || !kernel::is_started_by_loader() {
         return 0;
     }
-    // The same again: the verifier of 6.5 to 6.18 wrongly assumes that there is always a
+    // The same again: the verifier of 6.5 to 6.19 wrongly assumes that there is always a
     // file. Depending on how the compiler arranges the code, it removes the check above.
     if kernel::file_inode(file).is_none() {
         return 0;
     }
-    decide(file, |key| {
-        // SAFETY: `decide` passes a map value as `check_loaded_by_service` needs it.
-        unsafe { check_loaded_by_service(file, key) }
-    })
+    // The kernel also maps the loader itself here, which was checked when it was started.
+    if is_current_executable(file) {
+        return 0;
+    }
+    let active = current_class();
+    let exemption = if active == 0 && is_root() {
+        FLAG_EXEMPT_ROOT_IN_LOADER
+    } else {
+        0
+    };
+    // The loader itself may be allowed for a service, which must not allow every other
+    // program.
+    let service = |key: *const Scratch| {
+        if active == 0 {
+            return NO_RULE;
+        }
+        // SAFETY: `decide` passes a map value. `Scratch` starts with the same layout as
+        // the key.
+        service_rule(file, unsafe { &*key.cast() }, active)
+    };
+    // SAFETY: `file` is an argument of the hook, and not null.
+    unsafe { decide(file, exemption, service) }
 }
 
-/// Returns the kernel's answer to running `file`, a `struct file *` that the verifier
-/// knows, and reports it if needed.
+/// Returns the kernel's answer to running `file`, and reports it if needed.
 ///
-/// `service` finds the rule for what services start. It gets a map value that holds the
-/// path of `file`, or only zeros if the path is not known.
+/// Rules with the flag `exemption` do not apply. `service` finds the rule for what services
+/// start. It gets a map value that holds the path of `file`, or only zeros if the path is
+/// not known.
+///
+/// # Safety
+///
+/// `file` must be a `struct file *` as `kernel::file_path` needs it.
 #[inline(always)]
-fn decide(file: *const u8, service: impl FnOnce(*const Scratch) -> RuleValue) -> i32 {
+unsafe fn decide(
+    file: *const u8,
+    exemption: u32,
+    service: impl FnOnce(*const Scratch) -> RuleValue,
+) -> i32 {
     let thread = bpf_get_current_pid_tgid();
     let rule = match ZERO_SCRATCH.get(0) {
         Some(zero) => {
             // If there is no room, `check` goes on without a path.
             let _ = SCRATCH.insert(&thread, zero, 0);
-            let rule = check(file, thread, zero, service);
+            // SAFETY: the caller guarantees it.
+            let rule = unsafe { check(file, thread, zero, exemption, service) };
             let _ = SCRATCH.remove(&thread);
             rule
         }
@@ -237,11 +263,16 @@ fn decide(file: *const u8, service: impl FnOnce(*const Scratch) -> RuleValue) ->
 }
 
 /// Finds the rule that applies to `file`, and reports it if needed. See `decide`.
+///
+/// # Safety
+///
+/// As for `decide`.
 #[inline(always)]
-fn check(
+unsafe fn check(
     file: *const u8,
     thread: u64,
     zero: &Scratch,
+    exemption: u32,
     service: impl FnOnce(*const Scratch) -> RuleValue,
 ) -> RuleValue {
     // Without a path, the rules that are known by inode still apply. An empty key
@@ -251,7 +282,8 @@ fn check(
     let mut path_len = 0;
     let mut too_long = false;
     if let Some(scratch) = SCRATCH.get_ptr_mut(&thread) {
-        // SAFETY: `scratch` is a live map value that only this thread uses.
+        // SAFETY: `scratch` is a live map value that only this thread uses. The caller
+        // guarantees that `file` is valid.
         unsafe {
             let len = kernel::file_path(file, &raw mut (*scratch).path);
             if len > 0 {
@@ -266,7 +298,9 @@ fn check(
     let mut rule = NO_RULE;
     // SAFETY: `key` is one of the two above. `Scratch` starts with the same layout as
     // the key.
-    if let Some(by_path) = RULES.get(unsafe { &*key.cast::<Key<[u8; RULE_PATH_LEN]>>() }) {
+    if let Some(by_path) = RULES.get(unsafe { &*key.cast::<Key<[u8; RULE_PATH_LEN]>>() })
+        && by_path.flags & exemption == 0
+    {
         rule = *by_path;
     }
     // The strictest of the two applies, so that a misleading path can neither
@@ -276,6 +310,10 @@ fn check(
         let Some(by_mark) = (unsafe { MARKED.get(&inode) }) else {
             return false;
         };
+        // A rule for a directory further up can still apply.
+        if by_mark.flags & exemption != 0 {
+            return false;
+        }
         if by_mark.action > rule.action {
             rule = *by_mark;
         }
@@ -376,23 +414,19 @@ unsafe fn check_service(bprm: *const u8, file: *const u8, key: *const Scratch) -
     rule
 }
 
-/// Finds the rule for what a service starts through the dynamic loader. The loader itself
-/// may be allowed, which must not allow every other program.
-///
-/// # Safety
-///
-/// `key` must point to a map value, which holds the path of `file` or only zeros.
+/// The class of the service that the current thread belongs to, or zero.
 #[inline(always)]
-unsafe fn check_loaded_by_service(file: *const u8, key: *const Scratch) -> RuleValue {
+fn current_class() -> u32 {
     // SAFETY: the values are plain numbers.
     let state = unsafe { SERVICE_TASKS.get(&kernel::current_task_address()) };
-    let active = state.copied().unwrap_or(0) & ACTIVE_MASK;
-    // The kernel also maps the loader itself here, which was checked when it was started.
-    if active == 0 || is_current_executable(file) {
-        return NO_RULE;
-    }
-    // SAFETY: `Scratch` starts with the same layout as the key.
-    service_rule(file, unsafe { &*key.cast() }, active)
+    state.copied().unwrap_or(0) & ACTIVE_MASK
+}
+
+/// Whether the calling process belongs to root in the initial user namespace. This includes
+/// root of a container without a user namespace, but not other users of setuid programs.
+#[inline(always)]
+fn is_root() -> bool {
+    bpf_get_current_uid_gid() as u32 == 0
 }
 
 /// Whether the current process was started from `file`.
@@ -906,7 +940,7 @@ fn track(task: TaskAddress, state: u32) -> bool {
 /// trusted executable and influence it, for example through `LD_PRELOAD`.
 #[inline(always)]
 fn caller_is_trusted() -> bool {
-    if bpf_get_current_uid_gid() as u32 != 0 {
+    if !is_root() {
         return false;
     }
     match kernel::current_executable() {
@@ -915,7 +949,8 @@ fn caller_is_trusted() -> bool {
     }
 }
 
-/// Reports an execution. `path_len` is zero if the path is not known.
+/// Reports an execution, or what the dynamic loader maps. `path_len` is zero if the path
+/// is not known.
 ///
 /// `scratch` always points to a map value. An `Option` of both would do as well, but
 /// the verifier of 5.15 and 6.1 refuses how it is stored.

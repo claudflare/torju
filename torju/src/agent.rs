@@ -70,7 +70,7 @@ const FILE_HOOKS: &[&str] = &[
 /// Programs that check what is started through the dynamic loader.
 const LOADER_HOOKS: &[&str] = &["mmap_file"];
 
-/// Those of the above that have one more argument since Linux 7.4, and how many they have
+/// Those of `FILE_HOOKS` that have one more argument since Linux 7.4, and how many they have
 /// without it.
 const IDMAP_HOOKS: &[(&str, usize)] = &[
     ("inode_create", 3),

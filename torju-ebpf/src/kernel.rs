@@ -473,6 +473,7 @@ pub fn is_started_by_loader() -> bool {
                 // musl and uClibc.
                 | [b'l', b'd', b'-', b'm', b'u', b's', b'l', b'-', ..]
                 | [b'l', b'd', b'-', b'u', b'C', b'l', b'i', b'b', b'c', ..]
+                | [b'l', b'd', b'6', b'4', b'-', b'u', b'C', b'l', b'i', b'b', b'c', ..]
                 // Other names of glibc's loader.
                 | [b'l', b'd', b'.', b's', b'o', ..]
                 | [b'l', b'd', b'6', b'4', b'.', b's', b'o', ..]

@@ -26,7 +26,7 @@ sensitive files in this table:
 
 | Protection | Applies to |
 | --- | --- |
-| `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm`. Also programs there that are started through the dynamic loader |
+| `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm`. Also programs there that a service, or a user other than root, starts through the dynamic loader |
 | `memfd` | Programs that only exist in memory, except when started by root with one of the container runtimes in [`trusted-runtimes`](dist/config.toml) |
 | `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
 | `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
@@ -63,7 +63,8 @@ directories that are not separate filesystems, and a record of the attempts.
 
 - Linux with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The end-to-end
   tests have passed on 6.1, 6.12, 6.18 and 7.4, on x86-64. Blocking was also checked
-  on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14). A kernel that is
+  on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14), but on 5.14 not yet for
+  programs started through the dynamic loader. A kernel that is
   older than 6.1.54 and fully preemptible, such as `linux-lowlatency`, can
   [skip checks under load](docs/threat-model.md#limitations). Torju warns about it.
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
@@ -138,9 +139,10 @@ $ sudo journalctl -u torju -o cat -n 1
 
 Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
 container builds that run scripts from their own `/tmp`, and containers whose
-volumes are stored in the host's `/tmp`. `ldd` fails for files in `/tmp`, and so do
-applications that bring their own dynamic loader and load code from there. To see what would
-be affected on your server, start with `world-writable-dirs = "alert"`.
+volumes are stored in the host's `/tmp`. Except for root, `ldd` fails for files in
+`/tmp`, and so do applications that are started through their own dynamic loader and load
+code from there. To see what would be affected on your server, start with
+`world-writable-dirs = "alert"`.
 Likewise, start with `service-tools = "alert"` if your sites may run tools such
 as `curl`, and add a rule that allows each one they need. If your
 sites manage cron jobs or accounts, use `crontab` or `at`, or store files named
