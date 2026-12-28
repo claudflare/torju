@@ -520,7 +520,9 @@ ln -s /dev/null /etc/systemd/system/ldconfig.service
 mkdir /etc/systemd/system/torju.service.d
 printf '[Service]\nStandardError=append:%s\n' $work/service.log >/etc/systemd/system/torju.service.d/log.conf
 unshare -pf --mount-proc env container=test /usr/lib/systemd/systemd --system --unit=basic.target >$work/systemd.log 2>&1 &
-in_systemd() { nsenter -t "$(pgrep -f 'systemd --system --unit=basic' | tail -1)" -m -p -- "$@"; }
+unshared=$!
+# Not by its command line: until they start their program, its children have the same.
+in_systemd() { nsenter -t "$(pgrep -P $unshared)" -m -p -- "$@"; }
 for _ in $(seq 60); do in_systemd systemctl list-units >/dev/null 2>&1 && break; sleep 1; done
 allowed "the service starts" in_systemd timeout 90 systemctl start torju
 grep -qs 'protection active' $work/service.log || {

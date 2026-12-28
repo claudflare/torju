@@ -40,7 +40,9 @@ mount -t tmpfs -o mode=1777 tmpfs /tmp
 
 # See scenarios.sh for why there is a second systemd.
 unshare -pf --mount-proc env container=test /usr/lib/systemd/systemd --system --unit=basic.target >$work/systemd.log 2>&1 &
-in_systemd() { nsenter -t "$(pgrep -f 'systemd --system --unit=basic' | tail -1)" -m -p -- "$@"; }
+unshared=$!
+# Not by its command line: until they start their program, its children have the same.
+in_systemd() { nsenter -t "$(pgrep -P $unshared)" -m -p -- "$@"; }
 for _ in $(seq 60); do in_systemd systemctl list-units >/dev/null 2>&1 && break; sleep 1; done
 # systemd forgets a service that has stopped, unless another unit refers to it. On
 # a real system, that is multi-user.target.
