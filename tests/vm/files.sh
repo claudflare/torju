@@ -127,7 +127,7 @@ harmless
 
 echo "== default policy"
 start
-grep 'cannot be protected' $work/log && fail "every entry can be protected"
+grep -E 'is not protected|cannot be looked up' $work/log && fail "every entry can be protected"
 each denied
 known_gap "startup file of a shell" as_www_data "echo evil >>/srv/user/.bashrc"
 mount -t tmpfs tmpfs /etc/systemd/system
