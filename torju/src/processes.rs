@@ -149,7 +149,12 @@ impl Scanner<'_> {
             // A process can change its name, and a file can be replaced by an
             // upgrade or be in a container. So check both.
             let by_file = self.executables.get(&executable).copied().unwrap_or(0);
-            let by_name = self.services.class_of_name(comm);
+            // Everything descends from PID 1, so its name is not enough.
+            let by_name = if pid == 1 {
+                0
+            } else {
+                self.services.class_of_name(comm)
+            };
             // Parents are usually listed first.
             let inherited = self.processes.get(&parent).map_or(0, |parent| parent.class);
             let class = by_file.max(by_name).max(inherited);

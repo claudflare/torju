@@ -26,6 +26,8 @@ project follows [Semantic Versioning](https://semver.org).
 - If the path of a rule for a program was a directory, the rule applied to everything in it,
   although `torju check` says that it does not. If you relied on this, add a `/` to the end
   of the path.
+- An entry of `programs` or `apps` with the same name as PID 1, for example `init`, made
+  Torju treat all programs that were already running as a service.
 
 ## [0.3.0] - 2026-12-27
 
