@@ -5,13 +5,12 @@
 //! if a task is interrupted in the middle of a check, so only on a kernel that is
 //! fully preemptible. Version 6.1.54 and some distributions also have the fix.
 
-use std::{
-    fs::{self, File},
-    io::{BufRead as _, BufReader},
-};
+use std::fs;
+
+use crate::symbols;
 
 /// A function that was added with the fix.
-const FIXED_BY: &[u8] = b" __bpf_prog_enter_recur";
+const FIXED_BY: &str = "__bpf_prog_enter_recur";
 
 /// Whether checks can be skipped on this kernel. `false` if that is unknown.
 pub fn can_skip_checks() -> bool {
@@ -23,21 +22,7 @@ pub fn can_skip_checks() -> bool {
         command_line: &read("/proc/cmdline"),
         config: &read(&format!("/boot/config-{}", release.trim())),
     };
-    kernel.is_fully_preemptible() && has_fix() == Some(false)
-}
-
-fn has_fix() -> Option<bool> {
-    let mut symbols = BufReader::new(File::open("/proc/kallsyms").ok()?);
-    let mut line = Vec::new();
-    let mut is_empty = true;
-    while symbols.read_until(b'\n', &mut line).ok()? > 0 {
-        if line.trim_ascii_end().ends_with(FIXED_BY) {
-            return Some(true);
-        }
-        line.clear();
-        is_empty = false;
-    }
-    (!is_empty).then_some(false)
+    kernel.is_fully_preemptible() && symbols::exists(FIXED_BY) == Some(false)
 }
 
 /// Contents of files that tell how the kernel was built and started. Those that do

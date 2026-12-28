@@ -66,6 +66,8 @@ directories that are not separate filesystems, and a record of the attempts.
   on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14). A kernel that is
   older than 6.1.54 and fully preemptible, such as `linux-lowlatency`, can
   [skip checks under load](docs/threat-model.md#limitations). Torju warns about it.
+- `CONFIG_FUNCTION_TRACER=y`, as most distributions have it. Alpine's `linux-virt` does
+  not, so use `linux-lts` there.
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
   `lsm=` kernel parameter and reboot. Torju prints the exact value to use.
   Debian 13, and RHEL 9 and 10, need no change.

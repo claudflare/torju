@@ -17,6 +17,8 @@ project follows [Semantic Versioning](https://semver.org).
   did, and add them again.
 - When one of the `trusted-runtimes` was updated, the new program was blocked for up to two
   seconds, and the old one as soon as the new one was known, even if it was still working.
+- Torju explains why it cannot start on kernels without `CONFIG_FUNCTION_TRACER`, such as
+  Alpine's `linux-virt`, and systemd no longer starts it again each second.
 
 ## [0.3.1] - 2026-12-28
 

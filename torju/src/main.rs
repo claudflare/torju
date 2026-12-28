@@ -13,6 +13,7 @@ mod policy;
 mod preemption;
 mod processes;
 mod services;
+mod symbols;
 mod tries;
 mod watcher;
 
@@ -50,15 +51,15 @@ enum Command {
 }
 
 /// `torju.service` does not start the agent again after this status.
-const EXIT_LSM_INACTIVE: u8 = 78;
+const EXIT_NEEDS_REBOOT: u8 = 78;
 
 fn main() -> ExitCode {
     let Err(error) = run() else {
         return ExitCode::SUCCESS;
     };
     eprintln!("Error: {error:?}");
-    if error.is::<agent::LsmInactive>() {
-        ExitCode::from(EXIT_LSM_INACTIVE)
+    if error.is::<agent::LsmInactive>() || error.is::<agent::CannotAttach>() {
+        ExitCode::from(EXIT_NEEDS_REBOOT)
     } else {
         ExitCode::FAILURE
     }

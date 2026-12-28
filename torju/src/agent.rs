@@ -35,7 +35,7 @@ use crate::{
     mounts::Mounts,
     output::Output,
     policy::{Finding, Policy, kernel_action},
-    preemption, processes,
+    preemption, processes, symbols,
     tries::Trie,
     watcher::Watcher,
 };
@@ -85,6 +85,10 @@ const IDMAP_SUFFIX: &str = "_idmap";
 pub const SKIPPED_CHECKS: &str = "this kernel can skip checks when many programs run at the \
      same time, because it is fully preemptible and older than 6.1.54. Update it, or start it \
      with preempt=voluntary if it supports that";
+
+/// A function that only exists if the kernel leaves room at the start of its functions,
+/// where BPF programs are attached. This needs `CONFIG_FUNCTION_TRACER`.
+const MAKES_ROOM: &str = "ftrace_set_filter_ip";
 
 const ACTIVE_LSMS: &str = "/sys/kernel/security/lsm";
 
@@ -146,6 +150,10 @@ pub fn run(config: &Config, mut policy: Policy) -> Result<()> {
     };
     // Most rules work without the marks, so carry on if some cannot be set.
     if let Err(error) = lists.refresh(&mut ebpf, config, &mut policy, &mut output) {
+        let error = explain(error);
+        if error.is::<CannotAttach>() {
+            return Err(error);
+        }
         output.log(format_args!("problem: some rules may not apply: {error:#}"));
     }
     let mut events = RingBuf::try_from(ebpf.take_map("EVENTS").context("no EVENTS map")?)?;
@@ -155,7 +163,7 @@ pub fn run(config: &Config, mut policy: Policy) -> Result<()> {
     )?;
 
     // Attach last, once every map is filled in.
-    attach_programs(&mut ebpf, HOOKS)?;
+    attach_programs(&mut ebpf, HOOKS).map_err(explain)?;
     attach_programs(&mut ebpf, &[FORK_HOOK])?;
     // The programs above follow services that start from now on.
     match processes::add_running(&mut ebpf, cookie, &policy.restrictions()) {
@@ -339,6 +347,38 @@ impl std::fmt::Display for LsmInactive {
 }
 
 impl std::error::Error for LsmInactive {}
+
+/// The kernel was built in a way that no program can be attached. Only another kernel can
+/// change that.
+#[derive(Debug)]
+pub struct CannotAttach;
+
+impl std::fmt::Display for CannotAttach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "this kernel was built without CONFIG_FUNCTION_TRACER, which the BPF LSM needs, so \
+             nothing could be blocked.\n\
+             Install another kernel and reboot. On Alpine, use linux-lts instead of linux-virt.",
+        )
+    }
+}
+
+impl std::error::Error for CannotAttach {}
+
+/// Replaces the error if this kernel can never attach a program.
+fn explain(error: anyhow::Error) -> anyhow::Error {
+    // The kernel does not find the room it expects. This has other causes too.
+    if is_busy(&error) && symbols::exists(MAKES_ROOM) == Some(false) {
+        CannotAttach.into()
+    } else {
+        error
+    }
+}
+
+fn is_busy(error: &anyhow::Error) -> bool {
+    let mut causes = error.chain().filter_map(|cause| cause.downcast_ref());
+    causes.any(|cause: &std::io::Error| cause.raw_os_error() == Some(libc::EBUSY))
+}
 
 fn random() -> std::io::Result<u64> {
     let mut bytes = [0; 8];
@@ -528,5 +568,17 @@ mod tests {
         let wanted = |active| LsmInactive::new(active).wanted;
         assert_eq!(wanted("lockdown,yama"), "lockdown,yama,integrity,bpf");
         assert_eq!(wanted("integrity,yama"), "integrity,yama,bpf");
+    }
+
+    #[test]
+    fn a_busy_kernel_is_recognised() {
+        let error = |code| {
+            let error = std::io::Error::from_raw_os_error(code);
+            anyhow::Error::from(error).context("cannot attach")
+        };
+        assert!(is_busy(&error(libc::EBUSY)));
+        assert!(!is_busy(&error(libc::EPERM)));
+        // Whatever the kernel is.
+        assert!(!explain(error(libc::EPERM)).is::<CannotAttach>());
     }
 }
