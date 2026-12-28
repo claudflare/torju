@@ -183,6 +183,26 @@ echo "$threads_max" >/proc/sys/kernel/threads-max
 denied "more threads than the table has room for" living_threads
 allowed "service after that" $nginx -c '/bin/true && /bin/true'
 stop
+# While the table is full, a service that starts cannot be followed.
+printf '[builtin]\nunresolvable-path = "off"\n' >$work/config.toml
+echo 1500 >/proc/sys/kernel/threads-max
+start --config $work/config.toml
+echo "$threads_max" >/proc/sys/kernel/threads-max
+rm -f $work/ready
+$nginx -c 'exec python3 -c "
+import sys, threading, time
+threading.stack_size(65536)
+try:
+    while True: threading.Thread(target=time.sleep, args=(1000,), daemon=True).start()
+except RuntimeError: open(sys.argv[1], \"w\").write(\"full\")
+time.sleep(1000)" '$work/ready &
+filler=$!
+for _ in $(seq 200); do [ -s $work/ready ] && break; sleep 0.1; done
+allowed "the table is full" [ -s $work/ready ]
+allowed "service that cannot be followed" $nginx -c '/bin/true && /bin/true'
+logged "event for it" '"action":"alert","rule":"too-many-service-threads","path":"/usr/local/sbin/nginx"'
+kill $filler; wait $filler 2>/dev/null
+stop
 
 fi
 if runs default; then

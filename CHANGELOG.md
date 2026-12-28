@@ -36,6 +36,9 @@ project follows [Semantic Versioning](https://semver.org).
 - `torju check` printed control characters in names, so that a terminal could act on them.
 - Events about the root directory had an empty `path`. It is now `/`.
 - An update of the Debian package restarted Torju even if `policy-rc.d` forbids that.
+- With `unresolvable-path = "off"`, a service that started while the table of threads was
+  full was not restricted, and nothing was reported. It is now always reported. The table
+  can only be full if the limit on threads was raised after Torju started.
 
 ## [0.3.0] - 2026-12-27
 
