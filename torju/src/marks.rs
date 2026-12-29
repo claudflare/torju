@@ -1,52 +1,44 @@
 //! Tells the kernel side which files and directories have a special role.
 
 use std::{
-    collections::{HashMap, HashSet},
-    io,
-    os::fd::{AsRawFd, OwnedFd},
-    path::{Path, PathBuf},
+    collections::{BTreeSet, HashMap, HashSet},
+    os::fd::OwnedFd,
+    path::PathBuf,
 };
 
 use anyhow::{Context as _, Result, ensure};
 use aya::{
     Ebpf, Pod,
-    maps::{self, Array, MapData, MapError},
-    programs::{Lsm, lsm::LsmLinkId},
+    maps::{self, MapData, MapError},
 };
 use rustix::{
-    fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, open, openat, stat, statat},
+    fs::{AtFlags, FileType, Mode, OFlags, Stat, fstat, open, openat, statat},
     io::Errno,
 };
 use torju_common::{
-    ACTION_BLOCK, DIR_HAS_NAMES, DIR_LEADS_TO_PROTECTED, FILE_NAME_LEN, FileName, INODE_PROTECTED,
-    InodeAddress, NAME_PROTECTED, RuleValue,
+    DIR_HAS_NAMES, DIR_LEADS_TO_PROTECTED, FILE_NAME_LEN, FileName, InodeAddress, LAUNCHES,
+    NAME_PROTECTED,
 };
 
 use crate::{
-    config::{Builtin, Config},
-    files::{FilePolicy, Protected},
+    allow::Place,
+    files::{FilePolicy, Protected, Writable},
+    kernel::Kernel,
     output::Output,
-    policy::{self, Finding, Policy},
-    services::Restrictions,
     tries::is_missing,
 };
 
-const IDENTIFY_HOOK: &str = "file_fcntl";
-
-/// Capacity of the kernel's `TRUSTED_CALLERS` map.
-const MAX_CALLERS: usize = 64;
-
-/// What it means for a rule if its file cannot be opened.
+/// What it means for a program if its file cannot be opened.
 const ONLY_BY_PATH: &str = "can only be matched by path";
 
 /// Device and inode number, as `stat` returns them.
-type FileId = (u64, u64);
+pub type FileId = (u64, u64);
 
 /// Files to mark, with their value. The file can only be missing if it has a mark.
 type Wanted<V> = HashMap<FileId, (Option<OwnedFd>, V)>;
 
 /// A file that exists. It is only open if the caller needed that.
-type Found = (FileId, Option<OwnedFd>);
+pub type Found = (FileId, Option<OwnedFd>);
 
 /// A map keyed by inode address, and the files it has entries for.
 struct Marks<V: Pod> {
@@ -63,11 +55,15 @@ struct Mark<V> {
 }
 
 impl<V> Mark<V> {
-    /// Whether `id` still stands for this file. As long as the file is open, its inode
-    /// number is not used again, but btrfs reuses the device number of a deleted subvolume.
     fn is_current(&self, id: &FileId) -> bool {
-        fstat(&self.file).is_ok_and(|stat| file_id(&stat) == *id)
+        is_current(&self.file, id)
     }
+}
+
+/// Whether `id` still stands for this file. As long as the file is open, its inode number is
+/// not used again, but btrfs reuses the device number of a deleted subvolume.
+pub fn is_current(file: &OwnedFd, id: &FileId) -> bool {
+    fstat(file).is_ok_and(|stat| file_id(&stat) == *id)
 }
 
 impl<V: Pod + PartialEq> Marks<V> {
@@ -90,7 +86,7 @@ impl<V: Pod + PartialEq> Marks<V> {
     /// Makes `wanted` the only marked files. They may have been replaced since
     /// the last call, for example by a package upgrade. If a mark cannot be changed, the
     /// next call tries again.
-    fn set(&mut self, mut wanted: Wanted<V>, ebpf: &mut Ebpf, cookie: u64) -> Result<()> {
+    fn set(&mut self, mut wanted: Wanted<V>, kernel: &mut Kernel) -> Result<()> {
         let map = &mut self.map;
         let mut result = Ok(());
         self.marked.retain(|id, mark| {
@@ -115,15 +111,11 @@ impl<V: Pod + PartialEq> Marks<V> {
             // The same goes for this.
             !is_removed(map.remove(&mark.inode), &mut result)
         });
-        if wanted.is_empty() {
-            return result;
-        }
-        let mut identifier = Identifier::attach(ebpf, cookie)?;
         for (id, (file, value)) in wanted {
             let Some(file) = file else {
                 continue;
             };
-            let inode = identifier.inode(&file)?;
+            let inode = kernel.inode(&file)?;
             self.map
                 .insert(&inode, &value, 0)
                 .context("cannot store an inode")?;
@@ -134,11 +126,11 @@ impl<V: Pod + PartialEq> Marks<V> {
     }
 }
 
-/// Whether the mark is gone. Otherwise, this keeps the error if it is the first one.
-fn is_removed(removed: Result<(), MapError>, result: &mut Result<()>) -> bool {
+/// Whether an entry is gone. Otherwise, this keeps the error if it is the first one.
+pub fn is_removed(removed: Result<(), MapError>, result: &mut Result<()>) -> bool {
     match removed {
         Err(error) if !is_missing(&error) => {
-            keep_first(result, error, "cannot remove a mark");
+            keep_first(result, error, "cannot remove an entry");
             false
         }
         _ => true,
@@ -160,12 +152,12 @@ struct FileMarks {
     located: HashMap<String, Located>,
 }
 
-/// The files of an entry of the `files` list.
+/// The files of an entry of the [`FilePolicy`].
 #[derive(Clone, Default)]
 struct Located {
     /// With their `INODE_*` and `DIR_*` flags.
     inodes: Vec<(FileId, u32)>,
-    /// The directory that contains it, the name in there, and its `NAME_*` value.
+    /// The directory that contains it, the name in there, and its `NAME_*` flags.
     names: Vec<(FileId, String, u32)>,
 }
 
@@ -183,24 +175,23 @@ impl FileMarks {
     }
 
     /// Makes these the only protected files. `inodes` must include the directories of
-    /// `entries`, which come with a name and its `NAME_*` value.
+    /// `entries`, which come with a name and its `NAME_*` flags.
     fn set(
         &mut self,
         inodes: Wanted<u32>,
         entries: &[(FileId, String, u32)],
-        anywhere: &[String],
-        ebpf: &mut Ebpf,
-        cookie: u64,
+        anywhere: &[&str],
+        kernel: &mut Kernel,
     ) -> Result<()> {
         // The other names must not depend on whether this works.
-        let mut result = self.inodes.set(inodes, ebpf, cookie);
+        let mut result = self.inodes.set(inodes, kernel);
         let anywhere = anywhere.iter();
         let mut wanted: HashMap<FileName, u32> = anywhere
             .map(|name| (file_name(0, name), NAME_PROTECTED))
             .collect();
-        for (directory, name, value) in entries {
+        for (directory, name, flags) in entries {
             if let Some(mark) = self.inodes.marked.get(directory) {
-                wanted.insert(file_name(mark.inode, name), *value);
+                *wanted.entry(file_name(mark.inode, name)).or_default() |= flags;
             }
         }
         // Remove first, to make room. Try again later if this fails.
@@ -220,273 +211,166 @@ impl FileMarks {
     }
 }
 
-/// `name` must be shorter than `FILE_NAME_LEN`.
 fn file_name(directory: InodeAddress, name: &str) -> FileName {
-    let mut padded = [0; FILE_NAME_LEN];
-    padded[..name.len()].copy_from_slice(name.as_bytes());
     FileName {
         directory,
-        name: padded,
+        name: padded(name),
     }
 }
 
-/// Finds the kernel address of inodes, with the help of the `file_fcntl`
-/// program. It is only attached for the lifetime of this value.
-pub struct Identifier<'a> {
-    ebpf: &'a mut Ebpf,
-    link: Option<LsmLinkId>,
-    cookie: u64,
+/// `name` must be shorter than `FILE_NAME_LEN`.
+pub fn padded(name: &str) -> [u8; FILE_NAME_LEN] {
+    let mut padded = [0; FILE_NAME_LEN];
+    padded[..name.len()].copy_from_slice(name.as_bytes());
+    padded
 }
 
-impl<'a> Identifier<'a> {
-    pub fn attach(ebpf: &'a mut Ebpf, cookie: u64) -> Result<Self> {
-        let link = program(ebpf)?
-            .attach()
-            .context("cannot attach the program that identifies inodes")?;
-        Ok(Self {
-            ebpf,
-            link: Some(link),
-            cookie,
-        })
-    }
-
-    pub fn inode(&mut self, file: &impl AsRawFd) -> Result<InodeAddress> {
-        let map = self
-            .ebpf
-            .map_mut("IDENTIFIED_INODE")
-            .context("no IDENTIFIED_INODE map")?;
-        let mut identified: Array<_, InodeAddress> = Array::try_from(map)?;
-        identified.set(0, &0, 0)?;
-        // SAFETY: F_GETFD ignores its argument, which only the program reads.
-        let result = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFD, self.cookie) };
-        if result < 0 {
-            return Err(io::Error::last_os_error()).context("cannot identify an inode");
-        }
-        let inode = identified.get(&0, 0)?;
-        ensure!(inode != 0, "the kernel did not identify an inode");
-        Ok(inode)
-    }
-}
-
-impl Drop for Identifier<'_> {
-    fn drop(&mut self) {
-        if let Some(link) = self.link.take()
-            && let Ok(program) = program(self.ebpf)
-        {
-            let _ = program.detach(link);
-        }
-    }
-}
-
-fn program(ebpf: &mut Ebpf) -> Result<&mut Lsm> {
-    Ok(ebpf
-        .program_mut(IDENTIFY_HOOK)
-        .context("no file_fcntl program")?
-        .try_into()?)
-}
-
-/// Marks on the directories and programs named by a rule, on trusted callers, and
-/// on the files that services must not change.
+/// Marks on the writable directories, on tools and shells, on the programs that systemd
+/// uses to start others, and on the files that services must not change.
 pub struct AllMarks {
-    named: Marks<RuleValue>,
-    service_programs: Marks<RuleValue>,
-    callers: Marks<u32>,
+    writable: Marks<u32>,
+    service_programs: Marks<u32>,
+    executors: Marks<u32>,
     files: FileMarks,
-    /// Essential programs with the directories that contain them, which are never
-    /// blocked.
-    essential: HashMap<&'static Path, Vec<FileId>>,
+    /// Directories that contain or lead to protected files: a change there can add or
+    /// replace one.
+    pub directories: BTreeSet<PathBuf>,
     /// Paths already reported, to do it only once.
     reported: HashSet<String>,
-    cookie: u64,
 }
 
 impl AllMarks {
-    /// `cookie` is the value given to the `IDENTIFY_COOKIE` global.
-    pub fn new(ebpf: &mut Ebpf, cookie: u64) -> Result<Self> {
+    pub fn new(ebpf: &mut Ebpf) -> Result<Self> {
         Ok(Self {
-            named: Marks::new(ebpf, "MARKED")?,
+            writable: Marks::new(ebpf, "MARKED")?,
             service_programs: Marks::new(ebpf, "SERVICE_MARKED")?,
-            callers: Marks::new(ebpf, "TRUSTED_CALLERS")?,
+            executors: Marks::new(ebpf, "EXECUTORS")?,
             files: FileMarks::new(ebpf)?,
-            essential: HashMap::new(),
+            directories: BTreeSet::new(),
             reported: HashSet::new(),
-            cookie,
         })
     }
 
-    /// Updates the marks to match the files currently on disk.
+    /// Updates the marks of programs and writable directories to match what is currently on
+    /// disk. The values are `RULE_*`.
     pub fn refresh(
         &mut self,
-        ebpf: &mut Ebpf,
-        config: &Config,
-        policy: &Policy,
-        restrictions: Restrictions,
+        kernel: &mut Kernel,
+        writable: impl IntoIterator<Item = (String, u32)>,
+        programs: impl IntoIterator<Item = (String, u32)>,
         output: &mut Output,
     ) -> Result<()> {
-        self.look_up_essential();
-        let named = self.open_strictest(policy.marked_paths(), output);
-        let named = self.named.set(named, ebpf, self.cookie);
-
-        let service_programs = self.open_first(restrictions.marks, output);
-        let service_programs = self
-            .service_programs
-            .set(service_programs, ebpf, self.cookie);
-
-        let (callers, findings) = {
-            let needed = |id: &FileId| !self.callers.has(id);
-            open_callers(&config.builtin.trusted_runtimes, needed)
-        };
-        for finding in findings {
-            let text = finding.to_string();
-            if !self.reported.contains(&text) && output.log(format_args!("{text}")) {
-                self.reported.insert(text);
-            }
-        }
-        let callers = self.callers.set(callers, ebpf, self.cookie);
-
-        let files = match policy.service_files() {
-            Some((_, files)) => self.refresh_files(ebpf, files, output),
-            None => Ok(()),
-        };
-        // One that fails must not stop the others.
-        named.and(service_programs).and(callers).and(files)
+        let writable = open_first(&self.writable, writable, &mut self.reported, output);
+        let writable = self.writable.set(writable, kernel);
+        let programs = open_first(&self.service_programs, programs, &mut self.reported, output);
+        let programs = self.service_programs.set(programs, kernel);
+        // One that fails must not stop the other.
+        writable.and(programs)
     }
 
-    fn refresh_files(
+    /// Adds the program that systemd uses to start others. After an upgrade, systemd goes on
+    /// with the one it has open, until it is told to use the new one. So none is removed,
+    /// but there is only room for a few.
+    pub fn add_executor(&mut self, kernel: &mut Kernel, path: &str) -> Result<()> {
+        const MAX_EXECUTORS: usize = 15;
+        let (id, file) = match find(path, |id| !self.executors.has(id)) {
+            Ok((id, Some(file))) => (id, file),
+            // On most systems, `/lib` is a link to the other path.
+            Ok((_, None)) | Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
+            Err(error) => return Err(error).with_context(|| format!("cannot open {path}")),
+        };
+        ensure!(
+            self.executors.marked.len() < MAX_EXECUTORS,
+            "systemd was upgraded too often since Torju has started. Start it again"
+        );
+        let inode = kernel.inode(&file)?;
+        self.executors
+            .map
+            .insert(&inode, &LAUNCHES, 0)
+            .context("cannot store an inode")?;
+        let mark = Mark {
+            file,
+            inode,
+            value: LAUNCHES,
+        };
+        self.executors.marked.insert(id, mark);
+        Ok(())
+    }
+
+    /// Updates the marks on what services must not change. `programs` are those that they
+    /// may start, and `writable` is what some of them may change.
+    pub fn refresh_files(
         &mut self,
-        ebpf: &mut Ebpf,
+        kernel: &mut Kernel,
         files: &FilePolicy,
+        programs: &BTreeSet<Place>,
+        writable: &BTreeSet<Writable>,
         output: &mut Output,
     ) -> Result<()> {
         let mut wanted: Wanted<u32> = HashMap::new();
         let mut names = Vec::new();
-        for (path, protected) in files.locate() {
+        let mut current = HashMap::new();
+        self.directories.clear();
+        for (path, protected) in files.locate(programs, writable) {
             for (path, problem) in &protected.problems {
-                self.report(output, path, &format!("is not protected: {problem}"));
+                let text = format!("is not protected: {problem}");
+                report(&mut self.reported, output, path, &text);
             }
-            let previous = self.files.located.get(path);
+            let directories = protected.entries.keys().map(|place| &place.directory);
+            let directories = directories.chain(&protected.leading);
+            self.directories.extend(directories.map(PathBuf::from));
+            let previous = self.files.located.remove(&path);
             let is_marked = |id: &FileId| self.files.inodes.has(id);
-            let (located, failure) = open_protected(protected, previous, is_marked, &mut wanted);
+            let (mut located, failure) =
+                open_protected(protected, previous.as_ref(), is_marked, &mut wanted);
             if let Some(failure) = failure {
                 // A service can cause this, for example with a filesystem that only it
                 // can read. That must not remove a protection.
                 let text = format!("cannot be looked up, its protection stays the same: {failure}");
-                self.report(output, path, &text);
-                let previous = self.files.located.get(path).cloned();
-                self.files
-                    .located
-                    .insert(path.to_owned(), previous.unwrap_or(located));
-            } else {
-                self.files.located.insert(path.to_owned(), located);
+                report(&mut self.reported, output, &path, &text);
+                located = previous.unwrap_or(located);
             }
-            let located = &self.files.located[path];
             for &(id, flags) in &located.inodes {
                 wanted.entry(id).or_insert((None, 0)).1 |= flags;
             }
             names.extend(located.names.iter().cloned());
+            current.insert(path, located);
         }
+        self.files.located = current;
         // Files that were opened, but not used after a failure.
         wanted.retain(|_, (_, flags)| *flags != 0);
-        self.files
-            .set(wanted, &names, files.names(), ebpf, self.cookie)
+        self.files.set(wanted, &names, files.names(), kernel)
     }
+}
 
-    /// An upgrade can replace essential programs too, and a rule that leads to one must not
-    /// block the new one. This does not open them.
-    fn look_up_essential(&mut self) {
-        for program in policy::essential_programs() {
-            match with_parents(program) {
-                Ok(ids) => {
-                    self.essential.insert(program, ids);
-                }
-                Err(error) => {
-                    // Otherwise, it is better to keep what is known.
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ) {
-                        self.essential.remove(program);
-                    }
-                }
-            }
-        }
-    }
-
-    /// Opens the files that have a rule. The same file can have several paths, to
-    /// which the strictest rule applies.
-    fn open_strictest(
-        &mut self,
-        paths: impl Iterator<Item = (String, RuleValue)>,
-        output: &mut Output,
-    ) -> Wanted<RuleValue> {
-        let mut wanted: Wanted<RuleValue> = HashMap::new();
-        for (path, value) in paths {
-            let is_spared = |id: &FileId| {
-                value.action == ACTION_BLOCK && self.essential.values().any(|ids| ids.contains(id))
-            };
-            let found = find(&path, |id| !self.named.has(id) && !is_spared(id));
-            let is_spared = found.as_ref().is_ok_and(|(id, _)| is_spared(id));
-            let Some((id, file)) = self.check(found, &path, output) else {
-                continue;
-            };
-            if is_spared {
-                self.report(
-                    output,
-                    &path,
-                    "is essential or contains essential programs, not blocking it",
-                );
-                continue;
-            }
-            if wanted
-                .get(&id)
-                .is_none_or(|(_, other)| other.action < value.action)
-            {
-                wanted.insert(id, (file, value));
-            }
-        }
-        wanted
-    }
-
-    /// Like `open_strictest`, but the first path of a file decides.
-    fn open_first(
-        &mut self,
-        paths: Vec<(String, RuleValue)>,
-        output: &mut Output,
-    ) -> Wanted<RuleValue> {
-        let mut wanted = HashMap::new();
-        for (path, value) in paths {
-            let found = find(&path, |id| !self.service_programs.has(id));
-            if let Some((id, file)) = self.check(found, &path, output) {
+/// Opens the files that do not have a mark yet. If one has several paths, the first
+/// decides. Reports those that cannot be looked up.
+fn open_first(
+    marks: &Marks<u32>,
+    paths: impl IntoIterator<Item = (String, u32)>,
+    reported: &mut HashSet<String>,
+    output: &mut Output,
+) -> Wanted<u32> {
+    let mut wanted = HashMap::new();
+    for (path, value) in paths {
+        match find(&path, |id| !marks.has(id)) {
+            Ok((id, file)) => {
                 wanted.entry(id).or_insert((file, value));
             }
-        }
-        wanted
-    }
-
-    /// Reports it if the file of a rule could not be looked up.
-    fn check(
-        &mut self,
-        found: rustix::io::Result<Found>,
-        path: &str,
-        output: &mut Output,
-    ) -> Option<Found> {
-        match found {
-            Ok(found) => Some(found),
-            // It was replaced just now. The next refresh will find it. If it does not fit
-            // the rule, the policy reports that.
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => None,
+            // It was replaced just now. The next refresh will find it.
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::ISDIR | Errno::LOOP) => {}
             Err(error) => {
                 let text = format!("{ONLY_BY_PATH}: {error}");
-                self.report(output, path, &text);
-                None
+                report(reported, output, &path, &text);
             }
         }
     }
+    wanted
+}
 
-    fn report(&mut self, output: &mut Output, path: &str, text: &str) {
-        if self.reported.insert(path.to_owned()) {
-            output.log(format_args!("{path} {text}"));
-        }
+fn report(reported: &mut HashSet<String>, output: &mut Output, path: &str, text: &str) {
+    if reported.insert(path.to_owned()) {
+        output.log(format_args!("{path} {text}"));
     }
 }
 
@@ -519,16 +403,16 @@ fn open_protected(
             None
         }
     };
-    for path in &protected.existing {
-        open(path, INODE_PROTECTED);
+    for (path, &flags) in &protected.existing {
+        open(path, flags);
     }
     for path in &protected.leading {
         open(path, DIR_LEADS_TO_PROTECTED);
     }
     let mut names = Vec::new();
-    for ((directory, name), value) in protected.entries {
-        if let Some(id) = open(&directory, DIR_HAS_NAMES) {
-            names.push((id, name, value));
+    for (place, flags) in protected.entries {
+        if let Some(id) = open(&place.directory, DIR_HAS_NAMES) {
+            names.push((id, place.name, flags));
         }
     }
     located.names = names;
@@ -542,7 +426,7 @@ fn open_protected(
 /// The directories above are opened each time, so that none of them can become a link in
 /// between. `openat2` could do this in one call, but systemd's `RestrictSUIDSGID=`
 /// prevents its use. `O_PATH` needs no read permission.
-fn find(path: &str, needed: impl FnOnce(&FileId) -> bool) -> rustix::io::Result<Found> {
+pub fn find(path: &str, needed: impl FnOnce(&FileId) -> bool) -> rustix::io::Result<Found> {
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let directory = flags | OFlags::DIRECTORY;
     let is_directory = path.ends_with('/');
@@ -572,81 +456,6 @@ fn find(path: &str, needed: impl FnOnce(&FileId) -> bool) -> rustix::io::Result<
     Ok((id, Some(file)))
 }
 
-/// What is wrong with the list of trusted runtimes.
-pub fn check_callers(paths: &[PathBuf]) -> Vec<Finding> {
-    open_callers(paths, |_| false).1
-}
-
-/// Looks up the trusted runtimes that are on this machine, and opens those that are
-/// `needed`.
-fn open_callers(
-    paths: &[PathBuf],
-    needed: impl Fn(&FileId) -> bool,
-) -> (Wanted<u32>, Vec<Finding>) {
-    let default = Builtin::default().trusted_runtimes;
-    let mut callers: Wanted<u32> = HashMap::new();
-    let mut findings = Vec::new();
-    // The policy reports the others.
-    for path in paths.iter().filter(|path| path.is_absolute()) {
-        let name = path.display();
-        match open_caller(path, |id| needed(id) && callers.len() < MAX_CALLERS) {
-            Some((_, _, false)) => findings.push(Finding::Problem(format!(
-                "trusted-runtimes: {name} is ignored, because others than root can modify it"
-            ))),
-            Some((id, file, true)) => {
-                if callers.len() < MAX_CALLERS || callers.contains_key(&id) {
-                    callers.entry(id).or_insert((file, 1));
-                } else {
-                    findings.push(Finding::Problem(format!(
-                        "trusted-runtimes: {name} is ignored, because there are more than \
-                         {MAX_CALLERS}"
-                    )));
-                }
-            }
-            None if !default.contains(path) => findings.push(Finding::Note(format!(
-                "trusted-runtimes: {name} is not on this machine"
-            ))),
-            None => {}
-        }
-    }
-    (callers, findings)
-}
-
-/// Looks up a program, and tells whether only root can modify it. Opens it if that is so
-/// and it is `needed`.
-fn open_caller(
-    path: &Path,
-    needed: impl FnOnce(&FileId) -> bool,
-) -> Option<(FileId, Option<OwnedFd>, bool)> {
-    let is_trusted = |stat: &Stat| {
-        FileType::from_raw_mode(stat.st_mode).is_file()
-            && stat.st_uid == 0
-            && stat.st_mode & 0o022 == 0
-    };
-    if !path.is_absolute() {
-        return None;
-    }
-    let found = stat(path).ok()?;
-    let id = file_id(&found);
-    if !is_trusted(&found) || !needed(&id) {
-        return Some((id, None, is_trusted(&found)));
-    }
-    let file = open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).ok()?;
-    // It may have been replaced since.
-    let found = fstat(&file).ok()?;
-    Some((file_id(&found), Some(file), is_trusted(&found)))
-}
-
-/// The file that `program` leads to, and the directories that contain it.
-fn with_parents(program: &Path) -> io::Result<Vec<FileId>> {
-    let program = program.canonicalize()?;
-    program.ancestors().map(|path| Ok(id_of(path)?)).collect()
-}
-
-fn id_of(path: &Path) -> rustix::io::Result<FileId> {
-    stat(path).map(|stat| file_id(&stat))
-}
-
 fn file_id(stat: &Stat) -> FileId {
     (stat.st_dev, stat.st_ino)
 }
@@ -658,29 +467,14 @@ mod tests {
         os::unix::fs::{PermissionsExt as _, symlink},
     };
 
+    use rustix::fs::stat;
+    use torju_common::INODE_PROTECTED;
+
     use super::*;
+    use crate::paths::tests::Machine;
 
-    /// A directory that is removed when dropped.
-    struct Machine(PathBuf);
-
-    impl Machine {
-        fn new(name: &str) -> Self {
-            let name = format!("torju-marks-{name}-{}", std::process::id());
-            let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn path(&self, name: &str) -> String {
-            self.0.join(name).to_str().unwrap().to_owned()
-        }
-    }
-
-    impl Drop for Machine {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn id_of(path: &str) -> rustix::io::Result<FileId> {
+        stat(path).map(|stat| file_id(&stat))
     }
 
     /// Looks up a file that has no mark yet, which opens it.
@@ -696,7 +490,7 @@ mod tests {
 
     #[test]
     fn only_replaced_files_are_opened_again() {
-        let machine = Machine::new("replaced");
+        let machine = Machine::new("marks-replaced");
         let (file, dir) = (machine.path("dir/file"), machine.path("dir/"));
         fs::create_dir(&dir).unwrap();
         fs::write(&file, "old").unwrap();
@@ -729,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_file_that_is_replaced_during_the_lookup_is_noticed() {
-        let machine = Machine::new("race");
+        let machine = Machine::new("marks-race");
         let file = machine.path("file");
         let replace = |make: &dyn Fn()| {
             fs::write(&file, "old").unwrap();
@@ -739,7 +533,7 @@ mod tests {
                 make();
                 true
             });
-            let current = id_of(Path::new(&file)).ok();
+            let current = id_of(&file).ok();
             let _ = fs::remove_file(&file);
             (found.map(|(id, _)| id), current)
         };
@@ -753,7 +547,7 @@ mod tests {
 
     #[test]
     fn a_mark_is_only_current_for_the_id_of_its_file() {
-        let machine = Machine::new("current");
+        let machine = Machine::new("marks-current");
         let path = machine.path("file");
         fs::write(&path, "").unwrap();
         let (id, file) = found(&path);
@@ -771,7 +565,7 @@ mod tests {
 
     #[test]
     fn links_are_refused_even_if_they_lead_to_a_marked_file() {
-        let machine = Machine::new("links");
+        let machine = Machine::new("marks-links");
         fs::create_dir(machine.path("dir")).unwrap();
         fs::write(machine.path("dir/file"), "").unwrap();
         symlink("dir", machine.path("link")).unwrap();
@@ -786,7 +580,7 @@ mod tests {
 
     #[test]
     fn the_end_of_a_path_tells_what_it_stands_for() {
-        let machine = Machine::new("kinds");
+        let machine = Machine::new("marks-kinds");
         fs::create_dir(machine.path("dir")).unwrap();
         fs::write(machine.path("file"), "").unwrap();
         for needed in [true, false] {
@@ -804,7 +598,7 @@ mod tests {
         // They are on different filesystems.
         for path in ["/", "/etc/", "/etc/passwd", "/proc/", "/dev/null"] {
             let (id, file) = found(path);
-            assert_eq!(id, id_of(Path::new(path)).unwrap(), "{path}");
+            assert_eq!(id, id_of(path).unwrap(), "{path}");
             assert_eq!(id, file_id(&fstat(&file).unwrap()), "{path}");
             assert!(!is_opened(path, id), "{path}");
         }
@@ -812,7 +606,7 @@ mod tests {
 
     #[test]
     fn after_a_failure_only_files_that_were_found_before_are_opened() {
-        let machine = Machine::new("failure");
+        let machine = Machine::new("marks-failure");
         fs::write(machine.path("old"), "").unwrap();
         fs::write(machine.path("new"), "").unwrap();
         let (old, _file) = found(&machine.path("old"));
@@ -823,7 +617,9 @@ mod tests {
         };
         let open = |failure: Option<&str>, previous, is_marked: bool| {
             let protected = Protected {
-                existing: ["old", "new"].map(|name| machine.path(name)).into(),
+                existing: ["old", "new"]
+                    .map(|name| (machine.path(name), INODE_PROTECTED))
+                    .into(),
                 failure: failure.map(str::to_owned),
                 ..Protected::default()
             };
@@ -842,27 +638,5 @@ mod tests {
         assert_eq!(open(Some("failed"), None, false), both);
         assert_eq!(open(Some("failed"), Some(&previous), false), [old]);
         assert_eq!(open(None, Some(&previous), true), []);
-    }
-
-    #[test]
-    fn only_trusted_runtimes_are_opened() {
-        // It belongs to root, unlike the files of this test.
-        let program = Path::new("/bin/sh").canonicalize().unwrap();
-        let (id, file, is_trusted) = open_caller(&program, |_| true).unwrap();
-        assert!(is_trusted && file.is_some());
-        let (same, file, is_trusted) = open_caller(&program, |other| *other != id).unwrap();
-        assert!(is_trusted && file.is_none() && same == id);
-
-        let machine = Machine::new("callers");
-        let other = machine.path("runtime");
-        fs::write(&other, "").unwrap();
-        fs::set_permissions(&other, fs::Permissions::from_mode(0o777)).unwrap();
-        let (_, file, is_trusted) = open_caller(Path::new(&other), |_| true).unwrap();
-        assert!(!is_trusted && file.is_none());
-
-        // The same program twice.
-        let (callers, findings) = open_callers(&[program.clone(), program], |_| true);
-        assert_eq!(findings, []);
-        assert!(callers.len() == 1 && callers[&id].0.is_some());
     }
 }

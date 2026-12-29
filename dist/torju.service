@@ -1,6 +1,6 @@
 [Unit]
-Description=Torju endpoint protection
-Documentation=file:///etc/torju/config.toml
+Description=Torju, guards exposed services
+Documentation=https://github.com/clsouto/torju
 After=local-fs.target
 # Never give up on restarting: nothing is blocked while the agent is not running.
 StartLimitIntervalSec=0
@@ -18,10 +18,13 @@ RestartPreventExitStatus=78
 LogRateLimitIntervalSec=0
 OOMScoreAdjust=-900
 
-# CAP_DAC_READ_SEARCH lets the agent look up the paths of rules anywhere.
+# CAP_DAC_READ_SEARCH lets the agent look up programs and files anywhere.
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON CAP_DAC_READ_SEARCH
 NoNewPrivileges=yes
 ProtectSystem=strict
+# For the last valid configuration.
+StateDirectory=torju
+StateDirectoryMode=0700
 ProtectHome=read-only
 ProtectClock=yes
 ProtectControlGroups=yes

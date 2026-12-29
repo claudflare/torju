@@ -1,0 +1,631 @@
+//! Keeps the kernel side in line with the configuration, with systemd, and with the files
+//! on this machine.
+
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, Result};
+use aya::{Ebpf, maps::Array, programs::tp_btf::BtfTracePointLinkId};
+use torju_common::{
+    ACTION_BLOCK, Event, FILE_NAME_LEN, MODE_OFF, NO_SERVICE, RULE_PATH_LEN,
+    RULE_WORLD_WRITABLE_DIRS, UNKNOWN_SERVICE,
+};
+
+use crate::{
+    config::{Config, Mode},
+    event::{self, Record},
+    files::FilePolicy,
+    kernel::Kernel,
+    loader,
+    marks::AllMarks,
+    mounts::Mounts,
+    numbers::Numbers,
+    output::Output,
+    policy::{Policies, Rules},
+    processes::{self, Found, Named, ScanMap},
+    review::{self, Machine, Review},
+    services::{Lists, writable_places},
+    state::{self, Source, Units},
+    tries::Trie,
+    units::{self, short_name},
+    watch::{Changes, Watcher},
+};
+
+/// The user who can be trusted with everything.
+pub const ROOT: u32 = 0;
+
+/// The programs that systemd uses to start others, since version 255.
+const EXECUTORS: &[&str] = &[
+    "/usr/lib/systemd/systemd-executor",
+    "/lib/systemd/systemd-executor",
+];
+
+/// How long to wait before asking systemd again after it did not answer.
+const ASK_AGAIN: Duration = Duration::from_secs(10);
+
+/// By then, every process that a service was creating before [`loader::attach_fork`]
+/// exists.
+const FORKS_FOLLOWED: Duration = Duration::from_secs(2);
+
+/// Different warnings that are written to the log. Their text can contain names that others
+/// choose.
+const MAX_REPORTED: usize = 1000;
+
+/// What has to be done.
+#[derive(Default)]
+pub struct Work {
+    pub changes: Changes,
+    /// Units that the kernel side has reported.
+    pub units: BTreeSet<String>,
+    /// The kernel side could not follow a service.
+    pub scan: bool,
+}
+
+impl Work {
+    pub fn is_empty(&self) -> bool {
+        self.changes == Changes::default() && self.units.is_empty() && !self.scan
+    }
+}
+
+pub struct Guard {
+    kernel: Kernel,
+    scan: ScanMap,
+    /// The program that follows new processes during a scan, and since when.
+    forks: Option<(Instant, BtfTracePointLinkId)>,
+    rules: Trie<RULE_PATH_LEN>,
+    services: Trie<RULE_PATH_LEN>,
+    names: Trie<FILE_NAME_LEN>,
+    service_rules: Trie<RULE_PATH_LEN>,
+    marks: AllMarks,
+    policies: Policies,
+    numbers: Numbers,
+    mounts: Mounts,
+    files: FilePolicy,
+    lists: Lists,
+    config_path: PathBuf,
+    copy_path: PathBuf,
+    /// What the file contained when it was read the last time, or why that failed.
+    text: Result<String, io::ErrorKind>,
+    /// The configuration in use.
+    config: Config,
+    /// Where it comes from.
+    source: Source,
+    /// What systemd says about the services, by their real name.
+    units: Units,
+    /// When to ask systemd again, if it did not answer.
+    ask_again: Option<Instant>,
+    /// The rules in use.
+    applied: BTreeMap<String, Rules>,
+    /// Directories to watch, except for those of the lists and the marks.
+    directories: BTreeSet<PathBuf>,
+    reported: HashSet<String>,
+    /// What was blocked and explained.
+    explained: HashSet<String>,
+}
+
+impl Guard {
+    /// Loads everything that does not depend on the configuration. Nothing is attached yet.
+    pub fn new(cookie: u64, config_path: PathBuf, copy_path: PathBuf) -> Result<Self> {
+        let mut ebpf = loader::load_maps(cookie)?;
+        loader::load_usual_programs(&mut ebpf)?;
+        let scan = ebpf.take_map("TASK_SCAN").context("no TASK_SCAN map")?;
+        Ok(Self {
+            scan: Array::try_from(scan)?,
+            forks: None,
+            rules: Trie::new(&mut ebpf, "RULES")?,
+            services: Trie::new(&mut ebpf, "SERVICES")?,
+            names: Trie::new(&mut ebpf, "NAMES")?,
+            service_rules: Trie::new(&mut ebpf, "SERVICE_RULES")?,
+            marks: AllMarks::new(&mut ebpf)?,
+            policies: Policies::new(&mut ebpf)?,
+            numbers: Numbers::new(&mut ebpf)?,
+            mounts: Mounts::default(),
+            files: FilePolicy::new(ROOT),
+            lists: Lists::default(),
+            config_path,
+            copy_path,
+            text: Ok(String::new()),
+            config: Config::default(),
+            source: Source::Defaults,
+            units: Units::new(),
+            ask_again: None,
+            applied: BTreeMap::new(),
+            directories: BTreeSet::new(),
+            reported: HashSet::new(),
+            explained: HashSet::new(),
+            kernel: Kernel::new(ebpf, cookie),
+        })
+    }
+
+    /// The maps that belong to the caller.
+    pub fn ebpf(&mut self) -> &mut Ebpf {
+        &mut self.kernel.ebpf
+    }
+
+    /// Starts guarding. The rules are complete before the kernel side uses them.
+    pub fn start(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) -> Result<()> {
+        self.look_up(output);
+        self.text = self.current_text();
+        let file = state::read(&self.config_path);
+        let copy = state::read_copy(&self.copy_path);
+        let copied = copy.as_ref().ok().and_then(Option::as_ref);
+        let units = self.ask_all(state::names(file.as_ref().ok(), copied), watcher, output);
+        let decision = state::decide(file, copy, units.as_ref());
+        for warning in decision.warnings {
+            self.warn(output, warning);
+        }
+        self.config = decision.config;
+        self.source = decision.source;
+        if let Err(error) = self.apply(output) {
+            self.warn(output, format!("some rules may not apply: {error:#}"));
+        }
+        self.watch(watcher);
+
+        loader::attach_programs(&mut self.kernel.ebpf, loader::HOOKS)?;
+        if let Err(error) = processes::add_private_namespaces(&mut self.kernel, &mut self.scan) {
+            self.warn(
+                output,
+                format!(
+                    "services with PrivatePIDs=yes that are running may not be guarded: {error:#}"
+                ),
+            );
+        }
+        self.add_running(output);
+        // The kernel takes a moment to verify these programs, so do this after the above.
+        if let Err(error) = loader::protect_files(&mut self.kernel.ebpf) {
+            let text = format!("service-files does not work on this kernel: {error:#}");
+            self.warn(output, text);
+        }
+        self.write_copy(output);
+        Ok(())
+    }
+
+    /// Does what is due.
+    pub fn update(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
+        let before = self.guarded();
+        if work.changes.files {
+            self.look_up(output);
+        }
+        if work.changes.config || work.changes.units {
+            self.reload(watcher, output);
+        } else {
+            let new = work.units.iter();
+            let new: BTreeSet<String> = new.cloned().collect();
+            if !new.is_empty()
+                && let Some(units) = self.ask(&new, output)
+            {
+                self.units.extend(by_real_name(units));
+            }
+            self.apply_or_warn(output);
+        }
+        if self.watch(watcher) {
+            // Something can have changed before the new directories were watched.
+            self.look_up(output);
+            self.apply_or_warn(output);
+            self.watch(watcher);
+        }
+        let is_new = |name: &String| !before.contains(name);
+        if work.scan || self.guarded().iter().any(is_new) {
+            self.add_running(output);
+        }
+    }
+
+    /// Whether the configuration file differs from the one that was read last.
+    pub fn has_new_file(&self) -> bool {
+        self.current_text() != self.text
+    }
+
+    fn current_text(&self) -> Result<String, io::ErrorKind> {
+        fs::read_to_string(&self.config_path).map_err(|error| error.kind())
+    }
+
+    /// Removes what is not needed any more. Returns how long to wait before calling this
+    /// again, if there is a reason to.
+    pub fn clean_up(&mut self, output: &mut Output) -> Option<Duration> {
+        if let Some((since, link)) = self.forks.take() {
+            if since.elapsed() < FORKS_FOLLOWED {
+                self.forks = Some((since, link));
+            } else if let Err(error) = loader::detach_fork(&mut self.kernel.ebpf, link) {
+                self.warn(output, format!("a program stays attached: {error:#}"));
+            }
+        }
+        let named = self.config.services.keys().cloned().collect();
+        match self.numbers.remove_unused(&named) {
+            Ok(gone) => {
+                for number in gone {
+                    // Its entries are removed with the next ones otherwise.
+                    let _ = self.policies.remove(number);
+                }
+            }
+            Err(error) => self.warn(output, format!("cannot forget old services: {error:#}")),
+        }
+        let has_old = self.policies.remove_old();
+        let is_waiting = self.kernel.detach_if_idle()
+            || has_old
+            || self.forks.is_some()
+            || self.numbers.is_removing();
+        let ask_again = self
+            .ask_again
+            .map(|at| at.saturating_duration_since(Instant::now()));
+        let soon = is_waiting.then_some(Duration::from_secs(1));
+        soon.into_iter().chain(ask_again).min()
+    }
+
+    /// Whether systemd did not answer, and it is time to try again.
+    pub fn must_ask_again(&self) -> bool {
+        self.ask_again.is_some_and(|at| at <= Instant::now())
+    }
+
+    /// Takes note of an event that is only for the agent. Returns the record of any other.
+    pub fn receive(
+        &mut self,
+        event: &Event,
+        work: &mut Work,
+        output: &mut Output,
+    ) -> Option<String> {
+        if event::is_internal(event) {
+            let unit = String::from_utf8_lossy(&event::text(event)).into_owned();
+            if event.service == UNKNOWN_SERVICE {
+                if unit.is_empty() {
+                    work.scan = true;
+                } else {
+                    self.warn(
+                        output,
+                        format!(
+                            "there are too many services. {:?} is guarded, but nothing can be \
+                             allowed for it",
+                            short_name(&unit)
+                        ),
+                    );
+                }
+            } else {
+                self.numbers.update();
+                work.units.insert(unit);
+            }
+            return None;
+        }
+        let service = match event.service {
+            NO_SERVICE | UNKNOWN_SERVICE => None,
+            number => self.numbers.name(number).map(str::to_owned),
+        };
+        let record = Record::new(event, service.as_deref(), &mut self.mounts);
+        if event.action == ACTION_BLOCK {
+            let explained = format!("{} {} {}", event.rule, event.service, record.path);
+            if self.is_first(explained) {
+                let programs = service.as_ref().and_then(|name| self.applied.get(name));
+                let programs = programs.map(|rules| rules.programs.clone());
+                let section = service
+                    .as_ref()
+                    .and_then(|name| self.config.services.get(name));
+                let text = review::explain(
+                    event,
+                    &record.path,
+                    service.as_deref().map(|name| (name, section)),
+                    &programs.unwrap_or_default(),
+                    ROOT,
+                    &mut self.mounts,
+                );
+                output.log(format_args!("{text}"));
+            }
+        }
+        record.to_json()
+    }
+
+    /// Reads the configuration again, and asks systemd about everything.
+    fn reload(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) {
+        self.text = self.current_text();
+        let file = state::read(&self.config_path);
+        let mut names = state::names(file.as_ref().ok(), Some(&self.config));
+        self.numbers.update();
+        names.extend(self.numbers.units().into_iter().map(|(name, _)| name));
+        let units = self.ask_all(names, watcher, output);
+        let previous = (self.source != Source::Defaults).then_some(&self.config);
+        let accepted = file.and_then(|file| state::accept(&file, previous, units.as_ref()));
+        let old = self.config.clone();
+        match accepted {
+            Ok((config, notes)) => {
+                self.config = config;
+                match self.apply(output) {
+                    Ok(()) => {
+                        if self.config != old || self.source != Source::File {
+                            output.log(format_args!("the configuration was changed"));
+                        }
+                        self.source = Source::File;
+                        for note in notes {
+                            output.log(format_args!("warning: {note}"));
+                        }
+                        self.write_copy(output);
+                    }
+                    Err(error) => {
+                        self.config = old;
+                        let text = format!("{error:#}. The rules stay as they were");
+                        self.warn(output, text);
+                        self.apply_or_warn(output);
+                    }
+                }
+            }
+            Err(error) => {
+                let used = match self.source {
+                    Source::Defaults => "the built-in defaults",
+                    Source::File | Source::Copy => "the last valid configuration",
+                };
+                self.warn(output, format!("{error:#}. Still using {used}"));
+                self.config = state::keep(&old, units.as_ref());
+                self.apply_or_warn(output);
+            }
+        }
+    }
+
+    /// Keeps the configuration for the case that a later one cannot be used. This needs the
+    /// real names of its services.
+    fn write_copy(&mut self, output: &mut Output) {
+        if self.source != Source::File || self.ask_again.is_some() {
+            return;
+        }
+        if let Err(error) = state::write_copy(&self.copy_path, &self.config) {
+            self.warn(output, format!("{error:#}"));
+        }
+    }
+
+    /// Asks systemd about all services. `None` if it does not answer: then what it said
+    /// before still counts.
+    fn ask_all(
+        &mut self,
+        names: BTreeSet<String>,
+        watcher: &mut Option<Watcher>,
+        output: &mut Output,
+    ) -> Option<Units> {
+        let units = self.ask(&names, output)?;
+        if let Some(watcher) = watcher {
+            watcher.set_asked();
+        }
+        self.units = by_real_name(units.clone());
+        Some(units)
+    }
+
+    fn ask(&mut self, names: &BTreeSet<String>, output: &mut Output) -> Option<Units> {
+        match units::ask(names.iter().map(String::as_str)) {
+            Ok(units) => {
+                self.ask_again = None;
+                Some(units)
+            }
+            Err(error) => {
+                self.ask_again = Some(Instant::now() + ASK_AGAIN);
+                self.warn(
+                    output,
+                    format!("the names and programs of services could not be checked: {error:#}"),
+                );
+                None
+            }
+        }
+    }
+
+    /// Services of the configuration that are guarded.
+    fn guarded(&self) -> BTreeSet<String> {
+        let services = self.config.services.iter();
+        services
+            .filter(|(_, service)| service.mode != Mode::Off)
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Looks up what the built-in lists mean at the moment. If something fails, the rest is
+    /// still updated, and the next call tries again.
+    fn look_up(&mut self, output: &mut Output) {
+        self.lists = Lists::look_up(ROOT);
+        let (writable, existing) = writable_places(ROOT);
+        let names = self.lists.names.iter().map(|name| (name.clone(), 1));
+        let mut results = vec![
+            self.rules.set(writable),
+            self.services.set(self.lists.programs.clone()),
+            self.names.set(names.collect()),
+            self.service_rules.set(self.lists.rules.clone()),
+        ];
+        let existing = existing.into_iter();
+        results.push(self.marks.refresh(
+            &mut self.kernel,
+            existing.map(|path| (path, RULE_WORLD_WRITABLE_DIRS)),
+            self.lists.marks.iter().cloned(),
+            output,
+        ));
+        for path in EXECUTORS {
+            // The second path can be the same one through a link, which is not followed.
+            results.push(self.marks.add_executor(&mut self.kernel, path));
+        }
+        for error in results.into_iter().filter_map(Result::err) {
+            let text = format!("some programs may not be recognised: {error:#}");
+            self.warn(output, text);
+        }
+        for warning in self.lists.warnings.clone() {
+            self.warn(output, warning);
+        }
+    }
+
+    fn apply_or_warn(&mut self, output: &mut Output) {
+        if let Err(error) = self.apply(output) {
+            self.warn(output, format!("some rules stay as they were: {error:#}"));
+        }
+    }
+
+    /// Finds the rules of all services, and gives them to the kernel side.
+    fn apply(&mut self, output: &mut Output) -> Result<()> {
+        let mut wanted = BTreeMap::new();
+        for name in self.config.services.keys() {
+            self.numbers.get(name)?;
+        }
+        let known = self.numbers.units();
+        let mut machine = Machine {
+            lists: &self.lists,
+            files: &self.files,
+            mounts: &mut self.mounts,
+            trusted_uid: ROOT,
+        };
+        let mut applied = BTreeMap::new();
+        let mut warnings = Vec::new();
+        self.directories.clear();
+        for (name, number) in known {
+            let section = self.config.services.get(&name);
+            let unit = self.units.get(&name);
+            let Review {
+                rules,
+                warnings: found,
+                directories,
+            } = review::review(&name, section, unit, &mut machine);
+            warnings.extend(found);
+            self.directories.extend(directories);
+            wanted.insert(number, rules.clone());
+            applied.insert(name, rules);
+        }
+        warnings.extend(review::unknown_services(&self.config, &self.units));
+        for warning in warnings {
+            self.warn(output, warning);
+        }
+
+        // What a service may start must be protected before it may.
+        let all = || applied.values().chain(self.applied.values());
+        let programs = all().flat_map(|rules| rules.programs.iter().cloned());
+        let writable = all().flat_map(|rules| rules.writable.iter().cloned());
+        let (programs, writable) = (programs.collect(), writable.collect());
+        let files =
+            self.marks
+                .refresh_files(&mut self.kernel, &self.files, &programs, &writable, output);
+        if let Err(error) = files {
+            self.warn(
+                output,
+                format!("some files may not be protected: {error:#}"),
+            );
+        }
+        self.policies.set(&mut self.kernel, &wanted)?;
+        self.applied = applied;
+        Ok(())
+    }
+
+    /// Watches everything that the current rules depend on. Returns whether some of it was
+    /// not watched before.
+    fn watch(&mut self, watcher: &mut Option<Watcher>) -> bool {
+        let Some(active) = watcher else {
+            return false;
+        };
+        let mut directories = self.directories.clone();
+        directories.extend(self.lists.directories.iter().map(PathBuf::from));
+        directories.extend(self.marks.directories.iter().cloned());
+        directories.extend(EXECUTORS.iter().filter_map(|path| {
+            let directory = Path::new(path).parent()?;
+            Some(directory.to_owned())
+        }));
+        active.set(&directories)
+    }
+
+    /// Adds the processes of services that are running already.
+    fn add_running(&mut self, output: &mut Output) {
+        if let Err(error) = self.try_add_running(output) {
+            self.warn(
+                output,
+                format!("services that are already running are not guarded: {error:#}"),
+            );
+        }
+    }
+
+    fn try_add_running(&mut self, output: &mut Output) -> Result<()> {
+        // Processes that are created from now on are followed.
+        match &mut self.forks {
+            Some((since, _)) => *since = Instant::now(),
+            None => {
+                let link = loader::attach_fork(&mut self.kernel.ebpf)?;
+                self.forks = Some((Instant::now(), link));
+            }
+        }
+        let mut named = Vec::new();
+        for (unit, rules) in &self.applied {
+            let section = self.config.services.get(unit);
+            // One that is never guarded has `off` in its rules only.
+            if section.is_some() && rules.mode != MODE_OFF {
+                let known = self.units.get(unit);
+                named.push(Named {
+                    number: self.numbers.get(unit)?,
+                    control_group: known.map(|unit| unit.control_group.clone()),
+                    unit: unit.clone(),
+                });
+            }
+        }
+        let found = processes::add_running(
+            &mut self.kernel,
+            &mut self.scan,
+            &self.lists,
+            &named,
+            &mut self.numbers,
+        )?;
+        self.report_running(&found, output);
+        // The scan can have found web servers in units that are not named.
+        let unknown = self.numbers.units().into_iter().map(|(name, _)| name);
+        let unknown: BTreeSet<String> = unknown
+            .filter(|name| !self.units.contains_key(name))
+            .collect();
+        if !unknown.is_empty()
+            && let Some(units) = self.ask(&unknown, output)
+        {
+            self.units.extend(by_real_name(units));
+            self.apply_or_warn(output);
+        }
+        Ok(())
+    }
+
+    fn report_running(&mut self, found: &Found, output: &mut Output) {
+        let count: usize = found.processes.values().sum();
+        output.log(format_args!(
+            "{count} running processes of {} services are guarded",
+            found.processes.len()
+        ));
+        let mut problems = Vec::new();
+        for (&number, count) in &found.failed {
+            let name = self.numbers.name(number).unwrap_or("a web server");
+            problems.push(format!(
+                "{count} processes of {:?} are not guarded, because there are too many threads",
+                short_name(name)
+            ));
+        }
+        if found.is_incomplete {
+            problems.push(
+                "some running processes of services may not be guarded, because new ones kept \
+                 appearing"
+                    .to_owned(),
+            );
+        }
+        // `torju check` shows these too, but cannot find them out itself.
+        let path = self.copy_path.with_file_name(review::PROBLEMS_FILE);
+        if let Err(error) = review::write_problems(&path, &problems) {
+            self.warn(output, format!("cannot write {}: {error}", path.display()));
+        }
+        for problem in problems {
+            self.warn(output, problem);
+        }
+    }
+
+    /// Writes a warning to the log, unless that was done before.
+    pub fn warn(&mut self, output: &mut Output, text: String) {
+        if self.reported.len() < MAX_REPORTED && self.reported.insert(text.clone()) {
+            output.log(format_args!("warning: {text}"));
+        }
+    }
+
+    /// Whether something was not explained yet. Memory is limited, so it can be explained
+    /// again after many others.
+    fn is_first(&mut self, key: String) -> bool {
+        if self.explained.len() >= MAX_REPORTED {
+            self.explained.clear();
+        }
+        self.explained.insert(key)
+    }
+}
+
+/// What systemd said, with the real names as keys instead of those that were asked for.
+fn by_real_name(units: Units) -> Units {
+    units
+        .into_values()
+        .map(|unit| (unit.id.clone(), unit))
+        .collect()
+}

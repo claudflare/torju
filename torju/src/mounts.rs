@@ -1,4 +1,5 @@
-//! Finds the path of a file from its place in a filesystem.
+//! The mounted filesystems, to find the path of a file from its place in one of them, and
+//! who has mounted it.
 
 use std::time::{Duration, Instant};
 
@@ -9,7 +10,7 @@ const MAX_AGE: Duration = Duration::from_secs(2);
 /// namespaces never are.
 const MAX_AGE_IF_MISSING: Duration = Duration::from_millis(100);
 
-/// The mounted filesystems. This is only used for messages.
+/// The mounted filesystems.
 #[derive(Default)]
 pub struct Mounts {
     list: Vec<Mount>,
@@ -22,6 +23,8 @@ struct Mount {
     root: Vec<u8>,
     /// Where it is mounted.
     point: Vec<u8>,
+    /// The user who controls its content, if that is a program of theirs, with FUSE.
+    fuse_user: Option<u32>,
 }
 
 impl Mounts {
@@ -36,6 +39,19 @@ impl Mounts {
         let path = found.unwrap_or_else(|| path.to_vec());
         // The root directory has no name.
         if path.is_empty() { b"/".to_vec() } else { path }
+    }
+
+    /// The first FUSE filesystem on the way to a path that does not belong to root: where it
+    /// is mounted, and the user.
+    pub fn fuse_of_others(&mut self, path: &str) -> Option<(String, u32)> {
+        self.update(MAX_AGE);
+        self.list
+            .iter()
+            .filter(|mount| below(path.as_bytes(), &mount.point).is_some())
+            .find_map(|mount| {
+                let user = mount.fuse_user.filter(|&user| user != 0)?;
+                Some((String::from_utf8_lossy(&mount.point).into_owned(), user))
+            })
     }
 
     fn update(&mut self, max_age: Duration) {
@@ -75,7 +91,12 @@ fn parse(text: &[u8]) -> Vec<Mount> {
             let mut fields = line.split(|&byte| byte == b' ').skip(2);
             let device = std::str::from_utf8(fields.next()?).ok()?;
             let (major, minor) = device.split_once(':')?;
+            // After optional fields, there is the type, the source, and its options.
+            let mut others = line.split(|&byte| byte == b' ').skip_while(|&f| f != b"-");
+            let kind = others.nth(1).unwrap_or_default();
+            let options = others.nth(1).unwrap_or_default();
             Some(Mount {
+                fuse_user: fuse_user(kind, options),
                 // As the kernel stores it internally.
                 device: major.parse::<u32>().ok()? << 20 | minor.parse::<u32>().ok()?,
                 root: unescape(fields.next()?),
@@ -83,6 +104,17 @@ fn parse(text: &[u8]) -> Vec<Mount> {
             })
         })
         .collect()
+}
+
+/// The user in the options of a filesystem, if it is FUSE. Without one, it cannot be root.
+fn fuse_user(kind: &[u8], options: &[u8]) -> Option<u32> {
+    if kind != b"fuseblk" && kind != b"fuse" && !kind.starts_with(b"fuse.") {
+        return None;
+    }
+    let mut options = options.split(|&byte| byte == b',');
+    let user = options.find_map(|option| option.strip_prefix(b"user_id="));
+    let user = user.and_then(|user| std::str::from_utf8(user).ok()?.parse().ok());
+    Some(user.unwrap_or(u32::MAX))
 }
 
 /// Replaces octal codes such as `\040`, which stands for a space.
@@ -147,6 +179,23 @@ mod tests {
             let path = mounts.locate(major << 20 | minor, b"");
             assert_eq!(path, expected.as_bytes());
         }
+    }
+
+    #[test]
+    fn filesystems_that_a_user_controls_are_found() {
+        let text = br"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+40 22 0:50 / /home/u/m rw,nosuid shared:9 - fuse.sshfs u@host:/ rw,user_id=1000,group_id=1000
+41 22 0:51 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw,user_id=0,group_id=0
+";
+        let mut mounts = Mounts {
+            list: parse(text),
+            read_at: Some(Instant::now()),
+        };
+        let user = |mounts: &mut Mounts, path| mounts.fuse_of_others(path).map(|(_, user)| user);
+        assert_eq!(user(&mut mounts, "/home/u/m/bin/x"), Some(1000));
+        assert_eq!(user(&mut mounts, "/home/u/mm/x"), None);
+        assert_eq!(user(&mut mounts, "/mnt/ntfs/x"), None);
+        assert_eq!(user(&mut mounts, "/usr/bin/x"), None);
     }
 
     #[test]

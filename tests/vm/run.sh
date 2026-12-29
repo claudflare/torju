@@ -3,7 +3,7 @@
 # tests in them. The host is never modified and never runs the agent.
 #
 # Usage: tests/vm/run.sh [NAME]...      (all tests, or those that start with a NAME:
-#                                        "scenarios", "files-own", ...)
+#                                        "scenarios", "files-allowed", ...)
 #        tests/vm/run.sh -NAME...      (leaves out those that start with a NAME)
 #        KERNEL=v6.1 tests/vm/run.sh   (downloads that version)
 #        SKIP_PHP=1 tests/vm/run.sh    (on distributions without apt)
@@ -22,22 +22,37 @@ if command -v apt-get >/dev/null; then btrfs=$PWD/target/vm/btrfs; fi
 deb=$PWD/target/release-files/torju_amd64.deb
 old=$PWD/target/vm/torju-0.1.0.deb
 all=(
+    "config-change config.sh change"
     "package-masked package.sh $deb $old masked"
     "scenarios-limits scenarios.sh limits"
-    "package-journal package.sh $deb $old journal"
     "files-default files.sh default"
+    "scenarios-default scenarios.sh default"
+    "package-journal package.sh $deb $old journal"
     "package-ready package.sh $deb $old ready"
     "php-apache php.sh $php/root apache"
     "php-fpm php.sh $php/root fpm"
-    "files-own files.sh own"
-    "files-unchanged files.sh unchanged $btrfs"
-    "scenarios-rules scenarios.sh rules"
+    "config-rejected config.sh rejected"
+    "config-unreadable config.sh unreadable"
+    "config-missing config.sh missing"
+    "config-systemd config.sh systemd"
+    "config-warnings config.sh warnings"
+    "config-kills config.sh kills"
+    "config-kills-again config.sh kills-again"
+    "config-order config.sh order"
+    "services-builtin services.sh builtin"
     "services-running services.sh running"
+    "services-threads services.sh threads"
+    "services-default services.sh default"
+    "files-allowed files.sh allowed"
+    "files-unchanged files.sh unchanged $btrfs"
+    "programs-conditions programs.sh conditions"
+    "programs-places programs.sh places"
+    "programs-updates programs.sh updates"
+    "programs-switches programs.sh switches"
+    "scenarios-modes scenarios.sh modes"
     "package-by-hand package.sh $deb $old by-hand"
     "package-update package.sh $deb $old update"
     "package-old package.sh $deb $old old"
-    "services-config services.sh config"
-    "services-default services.sh default"
 )
 # A misspelled name must not leave out tests, or run others than expected.
 for argument in "$@"; do

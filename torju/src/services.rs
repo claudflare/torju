@@ -1,22 +1,103 @@
-//! Decides what the `service-*` protections apply to on this machine.
+//! The built-in lists of programs, and what they mean on this machine.
 //!
 //! Lists name programs, but the kernel sees the files that links lead to, and
 //! these change: a package upgrade replaces them, an administrator selects
-//! another alternative. So the lists are looked up again regularly.
+//! another alternative. So the lists are looked up again when that happens.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-use anyhow::{Result, ensure};
-use torju_common::{ACTION_ALLOW, CLASS_APP, CLASS_SERVICE, COMM_LEN, RULE_PATH_LEN, RuleValue};
-
-use crate::{
-    config::Services,
-    policy::{Finding, pattern, resolve, validate},
+use torju_common::{
+    COMM_LEN, FILE_NAME_LEN, PROGRAM_IS_EXEMPT, PROGRAM_IS_WEB, RULE_MEMFD, RULE_SERVICE_SHELLS,
+    RULE_SERVICE_TOOLS, RULE_WORLD_WRITABLE_DIRS,
 };
+
+use crate::paths::{pattern, resolve, split};
+
+/// Directories to which anyone can add programs.
+pub const WORLD_WRITABLE_DIRS: &[&str] = &["/tmp/", "/var/tmp/", "/dev/shm/"];
+
+/// The kernel names every memfd `/memfd:<name> (deleted)`.
+const MEMFD_PREFIX: &[u8] = b"/memfd:";
+
+// An entry is a name, which is looked up in `PROGRAM_DIRS`, or an absolute path. Both can
+// end with `*`, and in a path, `/*/` can stand for a directory.
+
+/// Web servers and PHP. They are guarded wherever they start, with everything they start.
+const WEB: &[&str] = &[
+    "nginx",
+    "apache2",
+    "httpd",
+    "lighttpd",
+    "caddy",
+    "frankenphp",
+    "litespeed",
+    "lshttpd",
+    "php-fpm*",
+    "php-cgi*",
+    "lsphp*",
+    "/usr/local/apache2/bin/httpd",
+    "/usr/local/nginx/sbin/nginx",
+    "/usr/local/openresty/nginx/sbin/nginx",
+    "/usr/local/lsws/bin/lshttpd*",
+    "/usr/local/lsws/bin/litespeed*",
+    "/usr/local/lsws/*/bin/lsphp*",
+    "/opt/remi/*/root/usr/sbin/php-fpm",
+    "/opt/cpanel/*/root/usr/sbin/php-fpm",
+    "/opt/cpanel/*/root/usr/bin/lsphp",
+    "/opt/plesk/php/*/sbin/php-fpm",
+];
+
+/// SSH and container runtimes. Guarding does not start with them, because administrators
+/// and containers must be able to do anything.
+const EXEMPT: &[&str] = &[
+    "sshd",
+    "dockerd",
+    "docker-proxy",
+    "containerd",
+    "crio",
+    "podman",
+    "/usr/libexec/docker/docker-proxy",
+];
+
+/// Download and network tools. The last ones are the dynamic loader, which can start any
+/// other program.
+const TOOLS: &[&str] = &[
+    "wget",
+    "wget2",
+    "curl",
+    "aria2c",
+    "axel",
+    "lftp",
+    "ftp",
+    "tftp",
+    "nc",
+    "nc.openbsd",
+    "nc.traditional",
+    "ncat",
+    "netcat",
+    "socat",
+    "telnet",
+    "/lib/ld-*",
+    "/lib64/ld-*",
+    "/usr/lib/ld-*",
+    "/usr/lib64/ld-*",
+    "/usr/lib/x86_64-linux-gnu/ld-*",
+    "/usr/lib/aarch64-linux-gnu/ld-*",
+];
+
+/// These are never the own program of a service, unlike [`INTERPRETERS`].
+const SHELLS: &[&str] = &[
+    "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
+];
+
+/// They count as shells too, but a service can consist of one, such as `node server.js`.
+const INTERPRETERS: &[&str] = &[
+    "python*", "perl*", "ruby*", "lua*", "node", "nodejs", "php", "php5*", "php7*", "php8*",
+];
 
 /// Where to look for the programs that are listed by name.
 const PROGRAM_DIRS: &[&str] = &[
@@ -29,69 +110,39 @@ const PROGRAM_DIRS: &[&str] = &[
 ];
 
 /// Programs that act as another one depending on the name they are called by.
-/// A rule for one of their names must not apply to all of them.
+/// An entry for one of their names must not apply to all of them.
 const MULTI_CALL: &[&str] = &["busybox", "toybox", "coreutils"];
 
-/// Capacities of the kernel's `SERVICES`, `SERVICE_RULES` and `SERVICE_MARKED`
-/// maps.
-const MAX_PROGRAMS: usize = 1024;
-const MAX_RULES: usize = 2048;
-const MAX_MARKS: usize = 1024;
-
-/// Directories that an entry with `/*/` can stand for. More could never have a place
-/// in the maps above.
-const MAX_EXPANDED: usize = 2048;
+/// Directories that an entry with `/*/` can stand for, and files that one with a final `*`
+/// can. With this, everything fits into the maps of the kernel side.
+const MAX_EXPANDED: usize = 64;
 
 /// Length of a process name in `/proc`, which cuts longer ones.
 const COMM_MAX: usize = COMM_LEN - 1;
 
-/// The configured lists.
-#[derive(Debug, Default)]
-pub struct ServicePolicy {
-    programs: Vec<Entry>,
-    /// Applications. Empty if they are left alone.
-    apps: Vec<Entry>,
-    shells: Vec<Entry>,
-    tools: Vec<Entry>,
-    /// What to do with each kind. `None` leaves it alone.
-    shells_value: Option<RuleValue>,
-    tools_value: Option<RuleValue>,
-    /// Programs from which everything on the machine descends.
-    essential: Vec<PathBuf>,
-    /// Symbolic links are only followed if they belong to this user.
-    trusted_uid: u32,
-}
-
 /// What the lists mean on this machine at the moment.
 #[derive(Debug, Default)]
-pub struct Restrictions {
-    /// Class of the services and applications, by pattern.
+pub struct Lists {
+    /// `PROGRAM_*`, by pattern.
     pub programs: BTreeMap<Vec<u8>, u32>,
-    /// Rules for what a service starts, by pattern.
-    pub rules: BTreeMap<Vec<u8>, RuleValue>,
-    /// Existing files with a rule. If one is listed twice, the first counts.
-    pub marks: Vec<(String, RuleValue)>,
-    /// Class of the existing services and applications, by path.
-    pub found: BTreeMap<String, u32>,
-    /// Their names, for processes that are already running.
-    names: Vec<(String, u32)>,
-    pub findings: Vec<Finding>,
-    /// The entries that were looked up so far. The last one is the current one.
-    entries: Vec<String>,
-    /// Which of them added each program, rule and mark.
-    program_entries: HashMap<Vec<u8>, usize>,
-    rule_entries: HashMap<Vec<u8>, usize>,
-    mark_entries: Vec<usize>,
-}
-
-/// One entry of a list.
-#[derive(Debug)]
-struct Entry {
-    text: String,
-    /// Absolute paths, in which `*` can stand for a directory or for the end of
-    /// the name.
-    paths: Vec<String>,
-    is_default: bool,
+    /// Patterns for the last part of the paths of web servers and PHP.
+    pub names: BTreeSet<Vec<u8>>,
+    /// `RULE_*` of tools and shells, by pattern.
+    pub rules: BTreeMap<Vec<u8>, u32>,
+    /// The same for existing files. If one is listed twice, the first counts.
+    pub marks: Vec<(String, u32)>,
+    /// Existing web servers and PHP.
+    pub web: BTreeSet<String>,
+    /// Existing programs that are never guarded.
+    exempt: BTreeSet<String>,
+    /// Existing programs that are never the own program of a service.
+    never_own: BTreeSet<String>,
+    /// The entries for them.
+    never_own_entries: Vec<String>,
+    /// A change in one of these directories can change the above. They end with `/`.
+    pub directories: BTreeSet<String>,
+    /// Entries that cannot be applied completely.
+    pub warnings: BTreeSet<String>,
 }
 
 /// An existing program: the path that was listed, and what it leads to.
@@ -100,393 +151,236 @@ struct Program {
     target: String,
 }
 
-impl ServicePolicy {
-    pub fn new(
-        config: &Services,
-        with_apps: bool,
-        shells_value: Option<RuleValue>,
-        tools_value: Option<RuleValue>,
-        essential: Vec<PathBuf>,
-        trusted_uid: u32,
-        findings: &mut Vec<Finding>,
-    ) -> Self {
-        let default = Services::default();
-        let mut parse = |name: &str, list: &[String], default: &[String]| {
-            let mut entries = Vec::new();
-            for text in list {
-                match Entry::parse(text, default.contains(text)) {
-                    Ok(entry) => entries.push(entry),
-                    Err(error) => {
-                        let text = format!("[services] {name}: {error:#}");
-                        findings.push(Finding::Problem(text));
-                    }
-                }
-            }
-            if entries.is_empty() {
-                let text = format!("[services] {name} is empty");
-                findings.push(Finding::Note(text));
-            }
-            entries
+/// The writable directories and `memfd`, for the kernel's `RULES`. Links are followed,
+/// because the kernel sees the paths they lead to. Also returns those that exist.
+pub fn writable_places(trusted_uid: u32) -> (BTreeMap<Vec<u8>, u32>, BTreeSet<String>) {
+    let mut patterns = BTreeMap::from([(MEMFD_PREFIX.to_vec(), RULE_MEMFD)]);
+    let mut existing = BTreeSet::new();
+    for &path in WORLD_WRITABLE_DIRS {
+        patterns.insert(path.as_bytes().to_vec(), RULE_WORLD_WRITABLE_DIRS);
+        let Ok(target) = resolve(path, trusted_uid) else {
+            continue;
         };
-        Self {
-            programs: parse("programs", &config.programs, &default.programs),
-            apps: if with_apps {
-                parse("apps", &config.apps, &default.apps)
-            } else {
-                Vec::new()
-            },
-            shells: parse("shells", &config.shells, &default.shells),
-            tools: parse("tools", &config.tools, &default.tools),
-            shells_value,
-            tools_value,
-            essential,
-            trusted_uid,
+        if let Ok(pattern) = pattern(&target.path) {
+            patterns.insert(pattern, RULE_WORLD_WRITABLE_DIRS);
+        }
+        if !target.is_missing {
+            existing.insert(target.path);
         }
     }
+    (patterns, existing)
+}
 
-    /// Looks up the lists. `exceptions` are programs that an own rule covers.
-    pub fn resolve(&self, exceptions: impl Iterator<Item = String>) -> Restrictions {
-        let mut result = Restrictions::default();
-        if self.programs.is_empty() && self.apps.is_empty() {
-            return result;
-        }
-        let mut dirs = Dirs::default();
-        let allow = RuleValue {
-            rule_id: 0,
-            action: ACTION_ALLOW,
-            flags: 0,
+impl Lists {
+    pub fn look_up(trusted_uid: u32) -> Self {
+        Self::of([WEB, EXEMPT, TOOLS, SHELLS, INTERPRETERS], trusted_uid)
+    }
+
+    fn of([web, exempt, tools, shells, interpreters]: [&[&str]; 5], trusted_uid: u32) -> Self {
+        let never_own = shells.iter().chain(tools);
+        let mut result = Self {
+            never_own_entries: never_own.map(|&entry| entry.to_owned()).collect(),
+            ..Self::default()
         };
-
-        // The first to claim a pattern or file wins.
-        result.entries.push("rules for programs".to_owned());
-        for path in exceptions {
-            result.add_rule(&path, allow);
-            result.add_mark(path, allow);
-        }
-
-        // A program can be both, as busybox is. Treating it as a tool would stop
-        // every shell command, so shells come first, even if they are allowed.
-        let mut shell_files = HashSet::new();
-        for entry in &self.shells {
-            let value = self.shells_value.unwrap_or(allow);
-            for program in self.look_up(entry, &mut dirs, &mut result, value) {
-                result.add_rule(&program.target, value);
-                result.add_mark(program.target.clone(), value);
-                shell_files.insert(program.target);
-            }
-        }
-        if let Some(value) = self.tools_value {
-            for entry in &self.tools {
-                for program in self.look_up(entry, &mut dirs, &mut result, value) {
-                    if program.is_multi_call_link() {
-                        continue;
+        let mut dirs = Dirs::default();
+        // A program can be both, as busybox is. Treating it as a tool would report every
+        // shell as one, so shells come first.
+        for (entries, rule) in [
+            (shells, RULE_SERVICE_SHELLS),
+            (interpreters, RULE_SERVICE_SHELLS),
+            (tools, RULE_SERVICE_TOOLS),
+        ] {
+            for &entry in entries {
+                let (paths, programs) = result.expand(entry, &mut dirs, trusted_uid);
+                let targets = programs
+                    .into_iter()
+                    .filter(|program| rule != RULE_SERVICE_TOOLS || !program.is_multi_call_link())
+                    .map(|program| program.target);
+                let targets: Vec<String> = targets.collect();
+                for path in paths.iter().chain(&targets) {
+                    // A target that is too long can only be matched by inode.
+                    if let Ok(pattern) = pattern(path) {
+                        result.rules.entry(pattern).or_insert(rule);
                     }
-                    result.add_rule(&program.target, value);
-                    result.add_mark(program.target, value);
+                }
+                for target in targets {
+                    if entries != interpreters {
+                        result.never_own.insert(target.clone());
+                    }
+                    result.marks.push((target, rule));
                 }
             }
         }
+        let shells: BTreeSet<String> = result.marks.iter().map(|(path, _)| path.clone()).collect();
 
-        for (entries, class) in [(&self.programs, CLASS_SERVICE), (&self.apps, CLASS_APP)] {
-            for entry in entries {
-                self.add_service(entry, class, &mut dirs, &shell_files, &mut result);
+        for (entries, value) in [(exempt, PROGRAM_IS_EXEMPT), (web, PROGRAM_IS_WEB)] {
+            for &entry in entries {
+                let (paths, programs) = result.expand(entry, &mut dirs, trusted_uid);
+                let mut targets = Vec::new();
+                for program in programs {
+                    let Program { listed, target } = &program;
+                    // Guarding every start of such a program would affect the whole system.
+                    if program.is_multi_call_link() || shells.contains(target) {
+                        result.warnings.insert(format!(
+                            "{listed} is not recognised, because it leads to {target}, which \
+                             other programs use too"
+                        ));
+                    } else {
+                        targets.push(program.target);
+                    }
+                }
+                for path in paths.iter().chain(&targets) {
+                    match pattern(path) {
+                        Ok(pattern) => {
+                            result.programs.insert(pattern, value);
+                            if value == PROGRAM_IS_WEB {
+                                result.names.insert(name_pattern(split(path).1));
+                            }
+                        }
+                        Err(error) => {
+                            result
+                                .warnings
+                                .insert(format!("{path} is not recognised: {error}"));
+                        }
+                    }
+                }
+                let found = if value == PROGRAM_IS_WEB {
+                    &mut result.web
+                } else {
+                    &mut result.exempt
+                };
+                found.extend(targets);
             }
         }
-        result.limit();
         result
     }
 
-    /// Adds rules for the paths of an entry, and returns the existing programs.
-    fn look_up(
-        &self,
-        entry: &Entry,
+    /// Whether a running process has the name of a web server or PHP.
+    pub fn is_web_name(&self, comm: &[u8]) -> bool {
+        self.names
+            .iter()
+            .any(|name| match name.strip_suffix(b"\0") {
+                Some(exact) => comm == &exact[..exact.len().min(COMM_MAX)],
+                None => comm.starts_with(&name[..name.len().min(COMM_MAX)]),
+            })
+    }
+
+    /// Whether guarding never starts with this program. `path` must not contain links.
+    pub fn is_exempt(&self, path: &str) -> bool {
+        self.exempt.contains(path)
+    }
+
+    /// Whether this can be the own program of a service: `listed` is its path in the root
+    /// directory of the service, `root`, and `target` where that leads to on the host.
+    pub fn can_be_own(&self, root: &str, listed: &str, target: &str) -> bool {
+        // Another root directory has shells of its own.
+        let inside = target.strip_prefix(root).unwrap_or(target);
+        let is_listed = |entry: &String| is_entry_for(entry, listed) || is_entry_for(entry, inside);
+        !self.never_own.contains(target) && !self.never_own_entries.iter().any(is_listed)
+    }
+
+    /// The paths that an entry stands for, and the programs that exist.
+    fn expand(
+        &mut self,
+        entry: &str,
         dirs: &mut Dirs,
-        result: &mut Restrictions,
-        value: RuleValue,
-    ) -> Vec<Program> {
-        result.entries.push(entry.text.clone());
-        let paths = entry.expand(dirs);
+        trusted_uid: u32,
+    ) -> (Vec<String>, Vec<Program>) {
+        let paths: Vec<String> = if entry.contains('/') {
+            vec![entry.to_owned()]
+        } else {
+            let in_dir = |dir| format!("{dir}/{entry}");
+            PROGRAM_DIRS.iter().map(in_dir).collect()
+        };
+        // Every `*` that stands for a directory is replaced by those that exist. The
+        // program itself does not have to: it may be missing for a moment, while it is
+        // upgraded.
+        let mut expanded = Vec::new();
         for path in &paths {
-            result.add_rule(path, value);
-        }
-        let programs = self.existing(&paths, dirs);
-        result.note_if_missing(entry, &programs);
-        programs
-    }
-
-    fn add_service(
-        &self,
-        entry: &Entry,
-        class: u32,
-        dirs: &mut Dirs,
-        shell_files: &HashSet<String>,
-        result: &mut Restrictions,
-    ) {
-        result.entries.push(entry.text.clone());
-        let paths = entry.expand(dirs);
-        let mut programs = self.existing(&paths, dirs);
-        result.note_if_missing(entry, &programs);
-        let count = programs.len();
-        programs.retain(|program| {
-            let Program { listed, target } = program;
-            // For example the Python of a virtual environment, which is a link to
-            // the one that the whole system uses.
-            let is_shared = !entry.is_default && target != listed && shell_files.contains(target);
-            let is_listed = pattern(target).is_ok_and(|p| result.programs.contains_key(&p));
-            let is_usable = !program.is_multi_call_link() && (!is_shared || is_listed);
-            if !is_usable && !entry.is_default {
-                result.problem(format_args!(
-                    "{listed} is ignored, because it leads to {target}, which other programs use \
-                     too. List the script that starts the service instead"
-                ));
-            }
-            is_usable
-        });
-        if programs.is_empty() && count > 0 {
-            return;
-        }
-
-        let targets = programs.into_iter().map(|program| program.target);
-        let targets: Vec<String> = targets.collect();
-        for path in paths.iter().chain(&targets) {
-            let pattern = match service_pattern(path) {
-                Ok(pattern) => pattern,
-                Err(error) => {
-                    result.problem(format_args!("{:?}: {error}", entry.text));
-                    continue;
+            let (dir, name) = path.rsplit_once('/').unwrap_or_default();
+            let mut parts = dir.split("/*");
+            let mut found = vec![parts.next().unwrap_or_default().to_owned()];
+            for part in parts {
+                let mut next = Vec::new();
+                for dir in found {
+                    self.directories.insert(format!("{dir}/"));
+                    next.extend(dirs.starting_with(&format!("{dir}/")));
                 }
-            };
-            let essential = self
-                .essential
-                .iter()
-                .find(|program| matches(&pattern, program.as_os_str().as_encoded_bytes()));
-            if let Some(program) = essential {
-                let program = program.display();
-                result.problem(format_args!("{program} cannot be restricted"));
-                return;
+                next.retain_mut(|dir| {
+                    dir.push_str(part);
+                    Path::new(dir).is_dir()
+                });
+                found = self.limited(entry, next);
             }
-            // The class of the first list applies, which is stricter.
-            result.add_program(pattern, class);
+            expanded.extend(found.into_iter().map(|dir| format!("{dir}/{name}")));
         }
-        for target in targets {
-            result.found.entry(target).or_insert(class);
-        }
-        if let Some((_, name)) = entry.paths[0].rsplit_once('/') {
-            result.names.push((name.to_owned(), class));
-            if name == "node" {
-                // Recent versions rename their first thread.
-                let names = ["node-MainThread", "MainThread"];
-                result
-                    .names
-                    .extend(names.map(|name| (name.to_owned(), class)));
-            }
-        }
-    }
 
-    /// Existing programs that match one of the paths.
-    fn existing(&self, paths: &[String], dirs: &mut Dirs) -> Vec<Program> {
         let mut programs = Vec::new();
-        for path in paths {
+        for path in &expanded {
+            self.directories.insert(split(path).0);
             let candidates = match path.strip_suffix('*') {
                 None => vec![path.clone()],
-                Some(prefix) => dirs.starting_with(prefix),
+                Some(prefix) => self.limited(entry, dirs.starting_with(prefix)),
             };
             for listed in candidates {
-                if let Ok(resolved) = resolve(&listed, self.trusted_uid)
-                    && fs::symlink_metadata(&resolved.path).is_ok_and(|m| m.is_file())
-                {
+                let Ok(resolved) = resolve(&listed, trusted_uid) else {
+                    continue;
+                };
+                let on_the_way = resolved.links.iter().filter_map(|link| link.to_str());
+                for path in on_the_way.chain([resolved.path.as_str()]) {
+                    self.directories.insert(split(path).0);
+                }
+                if fs::symlink_metadata(&resolved.path).is_ok_and(|m| m.is_file()) {
                     let target = resolved.path;
                     programs.push(Program { listed, target });
                 }
             }
         }
-        programs
-    }
-}
-
-impl Restrictions {
-    /// Class of a running process, judging by its name, or zero.
-    pub fn class_of_name(&self, comm: &[u8]) -> u32 {
-        let cut = |name: &[u8]| name[..name.len().min(COMM_MAX)].to_vec();
-        let matching = self
-            .names
-            .iter()
-            .filter(|(name, _)| match name.strip_suffix('*') {
-                Some(prefix) => comm.starts_with(&cut(prefix.as_bytes())),
-                None => comm == cut(name.as_bytes()),
-            });
-        matching.map(|&(_, class)| class).max().unwrap_or(0)
+        (expanded, programs)
     }
 
-    fn current_entry(&self) -> usize {
-        self.entries.len().saturating_sub(1)
-    }
-
-    fn add_program(&mut self, pattern: Vec<u8>, class: u32) {
-        let entry = self.current_entry();
-        self.program_entries.entry(pattern.clone()).or_insert(entry);
-        self.programs.entry(pattern).or_insert(class);
-    }
-
-    fn add_mark(&mut self, path: String, value: RuleValue) {
-        self.mark_entries.push(self.current_entry());
-        self.marks.push((path, value));
-    }
-
-    fn add_rule(&mut self, path: &str, value: RuleValue) {
-        // The length was checked for listed paths. Others can only be matched by
-        // inode if they are too long.
-        if let Ok(pattern) = service_pattern(path) {
-            let entry = self.current_entry();
-            self.rule_entries.entry(pattern.clone()).or_insert(entry);
-            self.rules.entry(pattern).or_insert(value);
-        }
-    }
-
-    fn problem(&mut self, text: impl std::fmt::Display) {
-        let text = format!("[services] {text}");
-        self.findings.push(Finding::Problem(text));
-    }
-
-    /// Reports entries that may be a typo. Few machines have all the defaults.
-    fn note_if_missing(&mut self, entry: &Entry, programs: &[Program]) {
-        if programs.is_empty() && !entry.is_default {
-            let text = format!("[services] {:?} is not on this machine", entry.text);
-            self.findings.push(Finding::Note(text));
-        }
-    }
-
-    /// Makes everything fit into the maps of the kernel side. Others may be able to
-    /// create directories that match an entry, so an entry with many matches must not
-    /// take the place of the others.
-    fn limit(&mut self) {
-        let mut programs = Quota::new(self.program_entries.values(), MAX_PROGRAMS);
-        self.programs
-            .retain(|pattern, _| programs.take(self.program_entries[pattern]));
-        let mut rules = Quota::new(self.rule_entries.values(), MAX_RULES);
-        self.rules
-            .retain(|pattern, _| rules.take(self.rule_entries[pattern]));
-        let mut marks = Quota::new(self.mark_entries.iter(), MAX_MARKS);
-        let mut entries = self.mark_entries.iter();
-        self.marks
-            .retain(|_| entries.next().is_some_and(|&entry| marks.take(entry)));
-
-        let exceeded = [programs, rules, marks].into_iter();
-        let exceeded: BTreeSet<usize> = exceeded.flat_map(|quota| quota.exceeded).collect();
-        for entry in exceeded {
-            let text = &self.entries[entry];
-            self.problem(format!(
-                "{text:?} matches too many programs, some are ignored"
+    fn limited(&mut self, entry: &str, mut found: Vec<String>) -> Vec<String> {
+        if found.len() > MAX_EXPANDED {
+            found.sort_unstable();
+            found.truncate(MAX_EXPANDED);
+            self.warnings.insert(format!(
+                "{entry} matches more than {MAX_EXPANDED} programs or directories, the others \
+                 are not recognised"
             ));
         }
+        found
     }
 }
 
-/// Shares a limited number of places between entries. Those that need few get all of
-/// them, and the others get the same number each.
-struct Quota {
-    /// Places for each entry.
-    share: usize,
-    used: HashMap<usize, usize>,
-    /// Entries that did not get enough.
-    exceeded: BTreeSet<usize>,
-}
-
-impl Quota {
-    /// `wanted` has the entry that needs each place.
-    fn new<'a>(wanted: impl Iterator<Item = &'a usize>, mut places: usize) -> Self {
-        let mut counts: HashMap<usize, usize> = HashMap::new();
-        for &entry in wanted {
-            *counts.entry(entry).or_default() += 1;
-        }
-        let mut counts: Vec<usize> = counts.into_values().collect();
-        counts.sort_unstable();
-        let mut share = usize::MAX;
-        for (done, &count) in counts.iter().enumerate() {
-            let equal = places / (counts.len() - done);
-            if count > equal {
-                share = equal;
-                break;
-            }
-            places -= count;
-        }
-        Self {
-            share,
-            used: HashMap::new(),
-            exceeded: BTreeSet::new(),
-        }
-    }
-
-    fn take(&mut self, entry: usize) -> bool {
-        let used = self.used.entry(entry).or_default();
-        *used += 1;
-        let fits = *used <= self.share;
-        if !fits {
-            self.exceeded.insert(entry);
-        }
-        fits
+/// Whether an entry without `/*/` stands for this path, or for its name in any directory.
+fn is_entry_for(entry: &str, path: &str) -> bool {
+    let path = if entry.contains('/') {
+        path
+    } else {
+        split(path).1
+    };
+    match entry.strip_suffix('*') {
+        Some(prefix) => path.starts_with(prefix),
+        None => path == entry,
     }
 }
 
-impl Entry {
-    fn parse(text: &str, is_default: bool) -> Result<Self> {
-        let paths: Vec<String> = if text.contains('/') {
-            vec![text.to_owned()]
-        } else {
-            let in_dir = |dir| format!("{dir}/{text}");
-            PROGRAM_DIRS.iter().map(in_dir).collect()
-        };
-        for path in &paths {
-            let (dir, name) = path.rsplit_once('/').unwrap_or_default();
-            let name = name.strip_suffix('*').unwrap_or(name);
-            ensure!(!name.is_empty(), "{text:?} does not name a program");
-            let dir: Vec<&str> = dir
-                .split('/')
-                .map(|part| if part == "*" { "any" } else { part })
-                .collect();
-            // Any other `*` is refused here.
-            validate(&format!("{}/{name}", dir.join("/")))?;
-            pattern(path)?;
-        }
-        Ok(Self {
-            text: text.to_owned(),
-            paths,
-            is_default,
-        })
-    }
-
-    /// The paths, with every `*` that stands for a directory replaced by those
-    /// that exist. The program itself does not have to: it may be missing for a
-    /// moment, while it is upgraded.
-    fn expand(&self, dirs: &mut Dirs) -> Vec<String> {
-        let mut expanded = Vec::new();
-        for path in &self.paths {
-            let Some((dir, name)) = path.rsplit_once('/') else {
-                continue;
-            };
-            let mut parts = dir.split("/*");
-            let mut found = vec![parts.next().unwrap_or_default().to_owned()];
-            for part in parts {
-                found = found
-                    .iter()
-                    .flat_map(|dir| dirs.starting_with(&format!("{dir}/")))
-                    .map(|dir| dir + part)
-                    .filter(|dir| Path::new(dir).is_dir())
-                    .take(MAX_EXPANDED)
-                    .collect();
-            }
-            expanded.extend(found.into_iter().map(|dir| format!("{dir}/{name}")));
-        }
-        expanded
-    }
+/// Like [`pattern`], for the name of a file.
+fn name_pattern(name: &str) -> Vec<u8> {
+    let mut pattern = match name.strip_suffix('*') {
+        Some(prefix) => prefix.as_bytes().to_vec(),
+        None => [name.as_bytes(), b"\0"].concat(),
+    };
+    // The kernel side cuts longer names at the same place.
+    pattern.truncate(FILE_NAME_LEN - 1);
+    pattern
 }
 
 impl Program {
     /// Whether this is only one of the names of a program with many functions.
     fn is_multi_call_link(&self) -> bool {
-        let name = |path: &str| path.rsplit('/').next().unwrap_or_default().to_owned();
-        let target = name(&self.target);
-        MULTI_CALL.contains(&target.as_str()) && name(&self.listed) != target
+        let name = split(&self.target).1;
+        MULTI_CALL.contains(&name) && split(&self.listed).1 != name
     }
 }
 
@@ -515,149 +409,56 @@ impl Dirs {
     }
 }
 
-/// Like [`pattern`], with support for a final `*`.
-fn service_pattern(path: &str) -> Result<Vec<u8>> {
-    match path.strip_suffix('*') {
-        Some(prefix) => {
-            ensure!(
-                prefix.len() <= RULE_PATH_LEN,
-                "{path} is too long, at most {RULE_PATH_LEN} bytes are supported"
-            );
-            Ok(prefix.as_bytes().to_vec())
-        }
-        None => pattern(path),
-    }
-}
-
-fn matches(pattern: &[u8], path: &[u8]) -> bool {
-    match pattern.strip_suffix(b"\0") {
-        Some(exact) => path == exact,
-        None => path.starts_with(pattern),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::{MetadataExt as _, symlink};
-
-    use torju_common::{ACTION_ALERT, ACTION_BLOCK, ACTION_NONE};
-
     use super::*;
+    use crate::paths::tests::Machine;
 
-    const fn value(action: u32) -> RuleValue {
-        RuleValue {
-            rule_id: 0,
-            action,
-            flags: 0,
-        }
-    }
-
-    const ALERT: Option<RuleValue> = Some(value(ACTION_ALERT));
-    const BLOCK: Option<RuleValue> = Some(value(ACTION_BLOCK));
-
-    /// Looks up the lists with alerts for shells and blocks for tools.
-    fn restrict(config: &str) -> Restrictions {
-        restrict_with(config, ALERT, BLOCK, &[])
-    }
-
-    fn restrict_with(
-        config: &str,
-        shells: Option<RuleValue>,
-        tools: Option<RuleValue>,
-        exceptions: &[String],
-    ) -> Restrictions {
-        let mut findings = Vec::new();
-        // The tests create their own links.
-        let uid = fs::metadata("/proc/self").unwrap().uid();
-        let config = toml::from_str(config).unwrap();
-        let essential = vec![PathBuf::from("/bin/sh").canonicalize().unwrap()];
-        let policy =
-            ServicePolicy::new(&config, true, shells, tools, essential, uid, &mut findings);
-        let mut result = policy.resolve(exceptions.iter().cloned());
-        result.findings.append(&mut findings);
-        result
-    }
-
-    /// The action for a path, found like the kernel's trie does.
-    fn action(result: &Restrictions, path: &str) -> u32 {
-        let matching = result
-            .rules
+    /// The value for a path or name, found like the kernel's trie does.
+    fn longest<V: Copy>(patterns: &BTreeMap<Vec<u8>, V>, path: &str) -> Option<V> {
+        let path = [path.as_bytes(), b"\0"].concat();
+        let matching = patterns
             .iter()
-            .filter(|(pattern, _)| matches(pattern, path.as_bytes()));
-        let longest = matching.max_by_key(|(pattern, _)| pattern.len());
-        longest.map_or(ACTION_NONE, |(_, value)| value.action)
+            .filter(|(pattern, _)| path.starts_with(pattern));
+        matching.max_by_key(|(p, _)| p.len()).map(|(_, v)| *v)
     }
 
-    fn mark(result: &Restrictions, path: &str) -> u32 {
-        let mark = result.marks.iter().find(|(marked, _)| marked == path);
-        mark.map_or(ACTION_NONE, |(_, value)| value.action)
+    fn rule(lists: &Lists, path: &str) -> Option<u32> {
+        longest(&lists.rules, path)
     }
 
-    fn class(result: &Restrictions, path: &str) -> u32 {
-        let mut programs = result.programs.iter();
-        let found = programs.find(|(p, _)| matches(p, path.as_bytes()));
-        found.map_or(0, |(_, &class)| class)
+    /// Whether the kernel side would guard this program: it looks at the name first.
+    fn is_web(lists: &Lists, path: &str) -> bool {
+        let names = lists.names.iter().map(|name| (name.clone(), ()));
+        let has_name = longest(&names.collect(), split(path).1).is_some();
+        has_name && longest(&lists.programs, path) == Some(PROGRAM_IS_WEB)
     }
 
-    fn is_service(result: &Restrictions, path: &str) -> bool {
-        class(result, path) == CLASS_SERVICE
-    }
-
-    fn problems(result: &Restrictions) -> usize {
-        let is_problem = |f: &&Finding| matches!(f, Finding::Problem(_));
-        result.findings.iter().filter(is_problem).count()
-    }
-
-    /// A directory with programs and links, removed at the end.
-    struct Machine(PathBuf);
-
-    impl Machine {
-        fn new(name: &str, programs: &[&str], links: &[(&str, &str)]) -> Self {
-            let name = format!("torju-services-{name}-{}", std::process::id());
-            let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
-            let _ = fs::remove_dir_all(&dir);
-            for path in programs {
-                fs::create_dir_all(dir.join(path).parent().unwrap()).unwrap();
-                fs::write(dir.join(path), "").unwrap();
-            }
-            for (link, target) in links {
-                symlink(target, dir.join(link)).unwrap();
-            }
-            Self(dir)
-        }
-
-        fn path(&self, name: &str) -> String {
-            self.0.join(name).to_str().unwrap().to_owned()
-        }
-
-        /// A list with the paths of these names.
-        fn list(&self, key: &str, names: &[&str]) -> String {
-            let paths: Vec<String> = names.iter().map(|name| self.path(name)).collect();
-            format!("{key} = {paths:?}\n")
-        }
-    }
-
-    impl Drop for Machine {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    /// Looks up lists whose entries are names in the machine.
+    fn look_up(machine: &Machine, lists: [&[&str]; 5]) -> Lists {
+        let lists = lists.map(|list| list.iter().map(|name| machine.path(name)).collect());
+        let lists: [Vec<String>; 5] = lists;
+        let lists = lists
+            .each_ref()
+            .map(|list| list.iter().map(String::as_str).collect());
+        let lists: [Vec<&str>; 5] = lists;
+        Lists::of(lists.each_ref().map(Vec::as_slice), machine.uid())
     }
 
     #[test]
-    fn default_lists() {
-        let result = restrict("");
-        assert_eq!(problems(&result), 0, "{:?}", result.findings);
+    fn the_built_in_lists_work() {
+        let lists = Lists::look_up(0);
         for (path, expected) in [
-            ("/usr/bin/wget", ACTION_BLOCK),
-            ("/usr/local/bin/curl", ACTION_BLOCK),
-            ("/usr/lib64/ld-linux-x86-64.so.2", ACTION_BLOCK),
-            ("/usr/bin/dash", ACTION_ALERT),
-            ("/usr/bin/python3.13", ACTION_ALERT),
-            ("/bin/busybox", ACTION_ALERT),
-            ("/usr/bin/curlew", ACTION_NONE),
-            ("/usr/bin/convert", ACTION_NONE),
+            ("/usr/bin/wget", Some(RULE_SERVICE_TOOLS)),
+            ("/usr/local/bin/curl", Some(RULE_SERVICE_TOOLS)),
+            ("/usr/lib64/ld-linux-x86-64.so.2", Some(RULE_SERVICE_TOOLS)),
+            ("/usr/bin/dash", Some(RULE_SERVICE_SHELLS)),
+            ("/usr/bin/python3.13", Some(RULE_SERVICE_SHELLS)),
+            ("/bin/busybox", Some(RULE_SERVICE_SHELLS)),
+            ("/usr/bin/curlew", None),
+            ("/usr/bin/convert", None),
         ] {
-            assert_eq!(action(&result, path), expected, "{path}");
+            assert_eq!(rule(&lists, path), expected, "{path}");
         }
         for path in [
             "/usr/sbin/php-fpm8.4",
@@ -665,208 +466,165 @@ mod tests {
             "/usr/local/apache2/bin/httpd",
             "/usr/local/lsws/bin/lshttpd.1.8.2",
         ] {
-            assert!(is_service(&result, path), "{path}");
+            assert!(is_web(&lists, path), "{path}");
         }
         // The command line version is used by administrators and cron jobs.
-        assert!(!is_service(&result, "/usr/bin/php8.4"));
-        assert!(!is_service(&result, "/usr/sbin/nginx-helper"));
+        assert!(!is_web(&lists, "/usr/bin/php8.4"));
+        assert!(!is_web(&lists, "/usr/sbin/nginx-helper"));
+        assert_eq!(
+            longest(&lists.programs, "/usr/sbin/sshd"),
+            Some(PROGRAM_IS_EXEMPT)
+        );
+    }
+
+    /// Without its name, the kernel side would not look at the path of a program, and
+    /// nothing would say so.
+    #[test]
+    fn every_entry_can_be_recognised_by_name() {
+        for &entry in WEB {
+            let machine = Machine::new(&format!("entry-{}", entry.replace(['/', '*'], "-")));
+            // Entries without a directory are looked up in fixed ones.
+            let entry = entry.trim_start_matches('/');
+            machine.file(&entry.replace("/*/", "/any/").replace('*', "8.4-x"));
+            let lists = look_up(&machine, [&[entry], &[], &[], &[], &[]]);
+            assert_eq!(lists.web.len(), 1, "{entry}");
+            for path in &lists.web {
+                assert!(is_web(&lists, path), "{path}");
+            }
+            assert!(lists.warnings.is_empty(), "{:?}", lists.warnings);
+        }
+    }
+
+    #[test]
+    fn a_link_to_a_web_server_is_followed() {
+        let machine = Machine::new("web-link");
+        let target = machine.file("libexec/the-server-2.4");
+        machine.dir("bin");
+        machine.link("bin/httpd", "../libexec/the-server-2.4");
+        let lists = look_up(&machine, [&["bin/httpd"], &[], &[], &[], &[]]);
+        assert!(is_web(&lists, &target));
+        assert!(lists.is_web_name(b"the-server-2.4"));
+        for dir in ["bin/", "libexec/"] {
+            assert!(lists.directories.contains(&machine.path(dir)), "{dir}");
+        }
     }
 
     #[test]
     fn a_star_can_stand_for_a_directory() {
-        let machine = Machine::new("glob", &["php81/sbin/php-fpm", "php82/sbin/php-fpm"], &[]);
-        fs::create_dir_all(machine.0.join("php83/sbin")).unwrap();
-        let result = restrict(&machine.list("programs", &["*/sbin/php-fpm"]));
-        assert_eq!(result.findings, []);
-        assert!(is_service(&result, &machine.path("php81/sbin/php-fpm")));
-        assert!(is_service(&result, &machine.path("php82/sbin/php-fpm")));
+        let machine = Machine::new("glob");
+        let programs = ["php81/sbin/php-fpm", "php82/sbin/php-fpm"].map(|name| machine.file(name));
+        machine.dir("php83/sbin");
+        let lists = look_up(&machine, [&["*/sbin/php-fpm"], &[], &[], &[], &[]]);
+        assert_eq!(lists.web, programs.into());
         // Not installed yet, or being upgraded.
-        assert!(is_service(&result, &machine.path("php83/sbin/php-fpm")));
-        let found = result.found.values().filter(|&&c| c == CLASS_SERVICE);
-        assert_eq!(found.count(), 2);
-        for entry in [
-            "/opt/a*/x",
-            "/opt/*x/y",
-            "/o?t/x",
-            "/opt/*",
-            "opt/x",
-            "/a/../b",
-        ] {
-            let result = restrict(&format!("programs = [{entry:?}]"));
-            assert_eq!(problems(&result), 1, "{entry}");
-        }
+        assert!(is_web(&lists, &machine.path("php83/sbin/php-fpm")));
+        assert!(lists.directories.contains(&machine.path("")));
     }
 
     #[test]
-    fn an_entry_with_many_matches_does_not_replace_others() {
-        let machine = Machine::new("many", &["a/v0/bin/node"], &[]);
-        for i in 0..MAX_PROGRAMS + 100 {
-            fs::create_dir_all(machine.0.join(format!("a/v{i}/bin"))).unwrap();
+    fn an_entry_with_many_matches_is_reported() {
+        let machine = Machine::new("many");
+        for i in 0..MAX_EXPANDED + 10 {
+            machine.dir(&format!("v{i}/bin"));
         }
-        let apps = machine.list("apps", &["a/*/bin/node"]);
-        let result = restrict(&format!("{apps}programs = [\"nginx\", \"/zzz/server\"]"));
-        assert_eq!(result.programs.len(), MAX_PROGRAMS);
-        assert!(is_service(&result, "/usr/sbin/nginx"));
-        assert!(is_service(&result, "/zzz/server"));
-        assert_eq!(problems(&result), 1, "{:?}", result.findings);
-
-        let tools = machine.list("tools", &["a/*/bin/x", "a/*/bin/y", "a/*/bin/z"]);
-        let result = restrict(&format!("{tools}shells = [\"zsh\"]"));
-        assert_eq!(action(&result, "/usr/bin/zsh"), ACTION_ALERT);
-        assert!(result.rules.len() <= MAX_RULES);
-        assert_eq!(problems(&result), 3, "{:?}", result.findings);
+        let lists = look_up(&machine, [&["*/bin/php-fpm"], &[], &[], &[], &[]]);
+        assert_eq!(lists.programs.len(), MAX_EXPANDED);
+        assert_eq!(lists.warnings.len(), 1);
     }
 
     #[test]
-    fn quotas_are_fair() {
-        let wanted = [[1; 5].as_slice(), &[2; 40], &[3; 90]].concat();
-        let kept = |places| {
-            let mut quota = Quota::new(wanted.iter(), places);
-            let kept = wanted.iter().filter(|&&entry| quota.take(entry));
-            let kept: Vec<usize> = kept.copied().collect();
-            let count = |entry| kept.iter().filter(|&&other| other == entry).count();
-            [count(1), count(2), count(3)]
-        };
-        assert_eq!(kept(200), [5, 40, 90]);
-        assert_eq!(kept(135), [5, 40, 90]);
-        assert_eq!(kept(100), [5, 40, 55]);
-        assert_eq!(kept(65), [5, 30, 30]);
-        assert_eq!(kept(6), [2, 2, 2]);
-    }
-
-    #[test]
-    fn long_directories_are_skipped() {
-        let long = "d".repeat(250);
-        let long = format!("{long}/bin/php-cgi");
-        let machine = Machine::new("long", &["v1/bin/php-cgi", &long], &[]);
-        for name in ["*/bin/php-cgi*", "*/bin/php-cgi"] {
-            let result = restrict(&machine.list("programs", &[name]));
-            assert!(is_service(&result, &machine.path("v1/bin/php-cgi")));
-            assert!(problems(&result) > 0);
-            let mut patterns = result.programs.keys().chain(result.rules.keys());
-            assert!(patterns.all(|pattern| pattern.len() <= RULE_PATH_LEN));
+    fn busybox_is_never_a_tool_or_a_web_server() {
+        let machine = Machine::new("busybox");
+        let busybox = machine.file("busybox");
+        for name in ["sh", "wget", "httpd"] {
+            machine.link(name, "busybox");
         }
-    }
-
-    #[test]
-    fn busybox_is_never_a_tool() {
-        let links = [("sh", "busybox"), ("wget", "busybox")];
-        let machine = Machine::new("busybox", &["busybox"], &links);
-        let tools = machine.list("tools", &["wget"]);
-        let shells = machine.list("shells", &["sh"]);
-        let busybox = machine.path("busybox");
-        for (config, mode, expected) in [
-            (format!("{tools}{shells}"), ALERT, ACTION_ALERT),
-            (format!("{tools}{shells}"), None, ACTION_ALLOW),
-            (format!("{tools}shells = []"), ALERT, ACTION_NONE),
-        ] {
-            let result = restrict_with(&config, mode, BLOCK, &[]);
-            assert_eq!(action(&result, &busybox), expected, "{config}");
-            assert_eq!(mark(&result, &busybox), expected, "{config}");
-        }
+        let lists = look_up(&machine, [&["httpd"], &[], &["wget"], &["sh"], &[]]);
+        assert_eq!(rule(&lists, &busybox), Some(RULE_SERVICE_SHELLS));
+        assert_eq!(lists.marks, [(busybox.clone(), RULE_SERVICE_SHELLS)]);
+        assert!(!is_web(&lists, &busybox));
+        assert_eq!(lists.warnings.len(), 1);
+        let lists = look_up(&machine, [&[], &[], &["wget"], &[], &[]]);
+        assert_eq!(rule(&lists, &busybox), None);
+        assert_eq!(lists.marks, []);
     }
 
     #[test]
     fn links_found_through_a_star_are_followed() {
-        let links = [("python3", "libexec/platform-python3.6")];
-        let machine = Machine::new("star-link", &["libexec/platform-python3.6"], &links);
-        let result = restrict(&machine.list("shells", &["python*"]));
-        let target = machine.path("libexec/platform-python3.6");
-        assert_eq!(action(&result, &target), ACTION_ALERT);
-        assert_eq!(mark(&result, &target), ACTION_ALERT);
+        let machine = Machine::new("star-link");
+        let target = machine.file("libexec/platform-python3.6");
+        machine.link("python3", "libexec/platform-python3.6");
+        let lists = look_up(&machine, [&[], &[], &[], &[], &["python*"]]);
+        assert_eq!(rule(&lists, &target), Some(RULE_SERVICE_SHELLS));
+        assert_eq!(lists.marks, [(target, RULE_SERVICE_SHELLS)]);
     }
 
     #[test]
-    fn a_rule_for_a_program_is_an_exception() {
-        let machine = Machine::new("exception", &["curl", "wget"], &[]);
-        let config = machine.list("tools", &["curl", "wget"]);
-        let result = restrict_with(&config, ALERT, BLOCK, &[machine.path("curl")]);
-        assert_eq!(action(&result, &machine.path("curl")), ACTION_ALLOW);
-        assert_eq!(mark(&result, &machine.path("curl")), ACTION_ALLOW);
-        assert_eq!(action(&result, &machine.path("wget")), ACTION_BLOCK);
-    }
-
-    #[test]
-    fn interpreters_of_the_system_do_not_become_services_through_a_link() {
-        let links = [("venv-python", "python3.13"), ("app", "app-1.2")];
-        let machine = Machine::new("venv", &["python3.13", "app-1.2"], &links);
-        let shells = machine.list("shells", &["python*"]);
-        let programs = machine.list("programs", &["venv-python", "app"]);
-        let result = restrict(&format!("{shells}{programs}"));
-        assert_eq!(problems(&result), 1, "{:?}", result.findings);
-        assert!(!is_service(&result, &machine.path("python3.13")));
-        assert_eq!(result.class_of_name(b"venv-python"), 0);
-        assert!(is_service(&result, &machine.path("app-1.2")));
-    }
-
-    #[test]
-    fn applications_are_a_class_of_their_own() {
-        let result = restrict("");
-        assert_eq!(class(&result, "/usr/bin/node"), CLASS_APP);
-        assert_eq!(class(&result, "/opt/java/openjdk/bin/java"), CLASS_APP);
-        // Someone who lists one as a service wants the stricter rules.
-        let result = restrict("programs = [\"node\"]");
-        assert_eq!(class(&result, "/usr/bin/node"), CLASS_SERVICE);
-        assert_eq!(result.class_of_name(b"node"), CLASS_SERVICE);
-    }
-
-    #[test]
-    fn links_to_a_listed_program_are_not_a_problem() {
-        let links = [("nodejs", "node"), ("httpd", "busybox")];
-        let machine = Machine::new("node-link", &["node", "busybox"], &links);
-        let shells = machine.list("shells", &["node", "nodejs"]);
-        let apps = machine.list("apps", &["node", "nodejs"]);
-        let result = restrict(&format!("{shells}{apps}"));
-        assert_eq!(problems(&result), 0, "{:?}", result.findings);
-        assert_eq!(class(&result, &machine.path("node")), CLASS_APP);
-
-        let programs = machine.list("programs", &["httpd"]);
-        let result = restrict(&programs);
-        assert_eq!(problems(&result), 1);
-        assert_eq!(class(&result, &machine.path("busybox")), 0);
+    fn a_shell_or_tool_is_never_the_own_program() {
+        let machine = Machine::new("own");
+        let [bash, wget, node, app] =
+            ["bash", "wget", "node", "app"].map(|name| machine.file(name));
+        let lists = look_up(&machine, [&[], &[], &["wget"], &["bash"], &["node"]]);
+        assert!(!lists.can_be_own("", &bash, &bash));
+        assert!(!lists.can_be_own("", &wget, &wget));
+        assert!(lists.can_be_own("", &node, &node));
+        // Another root directory has its own files.
+        let lists = Lists::look_up(machine.uid());
+        assert!(!lists.can_be_own("/srv/x", "/bin/bash", "/srv/x/usr/lib/other"));
+        assert!(!lists.can_be_own("/srv/x", "/bin/link", "/srv/x/usr/bin/bash"));
+        assert!(lists.can_be_own("", &app, &app));
     }
 
     #[test]
     fn processes_are_recognised_by_name() {
-        let result = restrict("programs = [\"/opt/a-very-long-service\", \"php-fpm*\"]");
-        for (name, class) in [
-            ("a-very-long-ser", CLASS_SERVICE),
-            ("php-fpm8.4", CLASS_SERVICE),
-            ("java", CLASS_APP),
-            ("node-MainThread", CLASS_APP),
-            ("php", 0),
-            ("", 0),
+        let machine = Machine::new("comm");
+        let list: &[&str] = &["a-very-long-service", "php-fpm*"];
+        let lists = look_up(&machine, [list, &[], &[], &[], &[]]);
+        for (name, expected) in [
+            ("a-very-long-ser", true),
+            ("php-fpm8.4", true),
+            ("a-very-long", false),
+            ("php", false),
+            ("", false),
         ] {
-            assert_eq!(result.class_of_name(name.as_bytes()), class, "{name}");
+            assert_eq!(lists.is_web_name(name.as_bytes()), expected, "{name}");
         }
     }
 
     #[test]
-    fn essential_programs_cannot_be_services() {
-        let sh = Path::new("/bin/sh").canonicalize().unwrap();
-        let sh = sh.to_str().unwrap();
-        let prefix = format!("{}*", &sh[..sh.len() - 1]);
-        for entry in [sh, &prefix, "/usr/*", "*"] {
-            let result = restrict(&format!("programs = [{entry:?}, \"nginx\"]"));
-            assert!(!is_service(&result, sh), "{entry}");
-            assert_eq!(problems(&result), 1, "{entry}");
-            assert!(is_service(&result, "/usr/sbin/nginx"), "{entry}");
-        }
+    fn everything_fits_into_the_maps_of_the_kernel_side() {
+        let most = |entries: &[&str]| {
+            let count = |entry: &&str| {
+                let dirs = if entry.contains('/') {
+                    MAX_EXPANDED.pow(entry.matches("/*/").count() as u32)
+                } else {
+                    PROGRAM_DIRS.len()
+                };
+                let files = if entry.ends_with('*') {
+                    MAX_EXPANDED
+                } else {
+                    1
+                };
+                // The path itself, and what each one leads to.
+                (dirs, dirs * files)
+            };
+            entries
+                .iter()
+                .map(count)
+                .fold((0, 0), |sum, count| (sum.0 + count.0, sum.1 + count.1))
+        };
+        // Files that are in one place and in no other, which no machine has.
+        let (paths, _) = most(WEB);
+        assert!(paths + most(EXEMPT).0 <= 1024);
+        assert!(most(TOOLS).0 + most(SHELLS).0 + most(INTERPRETERS).0 <= 2048);
     }
 
     #[test]
-    fn likely_mistakes_are_noted() {
-        let result = restrict("programs = [\"ngnix\"]");
-        assert_eq!(result.findings.len(), 1);
-        let result = restrict("programs = []");
-        assert_eq!(result.findings.len(), 1);
-    }
-
-    #[test]
-    fn services_are_followed_even_if_they_can_start_everything() {
-        let result = restrict_with("", None, None, &[]);
-        assert!(is_service(&result, "/usr/sbin/nginx"));
-        let mut values = result.rules.values();
-        assert!(values.all(|value| value.action == ACTION_ALLOW));
+    fn writable_directories_are_found_through_links() {
+        let (patterns, existing) = writable_places(0);
+        assert_eq!(longest(&patterns, "/tmp/x"), Some(RULE_WORLD_WRITABLE_DIRS));
+        assert_eq!(longest(&patterns, "/memfd:x (deleted)"), Some(RULE_MEMFD));
+        assert_eq!(longest(&patterns, "/tmpfiles/x"), None);
+        assert!(existing.contains("/tmp/"));
     }
 }

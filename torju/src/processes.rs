@@ -1,10 +1,11 @@
-//! Finds the services that were already running when the agent started.
+//! Finds the services that are already running.
 //!
 //! The kernel side follows services from the moment they are executed, so it
-//! only needs help with those that started earlier.
+//! only needs help with those that started before the agent, or before the configuration
+//! named them.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
 };
 
@@ -16,10 +17,11 @@ use aya::{
 };
 use rustix::process::{Pid, getpgid};
 use torju_common::{
-    CLASS_APP, CLASS_SERVICE, InodeAddress, SCAN_ADDED, SCAN_FAILED, SCAN_UNCHANGED, TaskScan,
+    InodeAddress, MARK_DEFAULT, MARK_FIRST, MODE_BASIC, MODE_LEARN, Mark, NO_SERVICE, SCAN_ADDED,
+    SCAN_FAILED, SCAN_UNCHANGED, ServiceNumber, TaskScan, UNKNOWN_SERVICE,
 };
 
-use crate::{marks::Identifier, services::Restrictions};
+use crate::{config::is_in, kernel::Kernel, numbers::Numbers, services::Lists, units};
 
 const HOOK: &str = "task_getpgid";
 
@@ -27,78 +29,239 @@ const HOOK: &str = "task_getpgid";
 /// services that keep creating them very quickly need more than a few attempts.
 const MAX_ATTEMPTS: usize = 100;
 
-/// Number of running processes that were added, by class.
-#[derive(Default)]
-pub struct Found {
-    pub services: usize,
-    pub apps: usize,
-    /// Whether some may be missing, because new ones kept appearing.
-    pub incomplete: bool,
+/// The kernel's `TASK_SCAN`, in which it gets questions and gives answers.
+pub type ScanMap = Array<MapData, TaskScan>;
+
+/// A unit that the configuration names, whose processes are all guarded.
+pub struct Named {
+    pub unit: String,
+    pub number: ServiceNumber,
+    /// Path of its control group. Empty if it does not run, and `None` if systemd could not
+    /// say. Then the name decides, as in the kernel.
+    pub control_group: Option<String>,
 }
 
-/// Restricts the running services and applications, and everything they started.
-pub fn add_running(ebpf: &mut Ebpf, cookie: u64, services: &Restrictions) -> Result<Found> {
-    if services.programs.is_empty() {
-        return Ok(Found::default());
-    }
-    // This also tells the kernel side which thread is the agent.
-    let mut identifier = Identifier::attach(ebpf, cookie)?;
-    identifier.inode(&File::open("/proc/self/stat")?)?;
-    // Open until the end, so that the addresses stay valid.
-    let files: Vec<(File, u32)> = services
-        .found
-        .iter()
-        .filter_map(|(path, &class)| Some((File::open(path).ok()?, class)))
-        .collect();
-    let executables = files
-        .iter()
-        .map(|(file, class)| Ok((identifier.inode(file)?, *class)))
-        .collect::<Result<_>>()?;
-    drop(identifier);
+#[derive(Default)]
+pub struct Found {
+    /// Processes that belong to each service, or to none.
+    pub processes: BTreeMap<ServiceNumber, usize>,
+    /// Processes that cannot be guarded, because there are too many threads.
+    pub failed: BTreeMap<ServiceNumber, usize>,
+    /// Whether some may be missing, because new ones kept appearing.
+    pub is_incomplete: bool,
+}
 
-    let program: &mut Lsm = ebpf
-        .program_mut(HOOK)
-        .context("no task_getpgid program")?
-        .try_into()?;
-    let link = program
-        .attach()
-        .context("cannot attach the program that adds processes")?;
-    let map = ebpf.map_mut("TASK_SCAN").context("no TASK_SCAN map")?;
-    let mut scanner = Scanner {
-        map: Array::try_from(map)?,
-        services,
-        executables,
+/// Lets the kernel side guard the running web servers, PHP and named units, with everything
+/// they started.
+pub fn add_running(
+    kernel: &mut Kernel,
+    map: &mut ScanMap,
+    lists: &Lists,
+    named: &[Named],
+    numbers: &mut Numbers,
+) -> Result<Found> {
+    let files: Vec<File> = lists
+        .web
+        .iter()
+        .filter_map(|path| File::open(path).ok())
+        .collect();
+    let mut scanner = Scanner::attach(kernel, map, &files)?;
+    let named: Vec<&Named> = named
+        .iter()
+        .filter(|named| named.control_group.is_some() || !is_exempt(&named.unit, lists))
+        .collect();
+    let mut search = Search {
+        lists,
+        named: &named,
+        numbers,
         processes: HashMap::new(),
     };
-    let found = scanner.add_all();
-
-    let program: &mut Lsm = ebpf
-        .program_mut(HOOK)
-        .context("no task_getpgid program")?
-        .try_into()?;
-    program.detach(link)?;
+    let found = search.add_all(&mut scanner);
+    scanner.detach()?;
     found
 }
 
+/// Finds the first process of each PID namespace that systemd has made for a unit with
+/// `PrivatePIDs=yes`, and tells the kernel side. It takes all others for containers.
+///
+/// This must come before [`add_running`].
+pub fn add_private_namespaces(kernel: &mut Kernel, map: &mut ScanMap) -> Result<()> {
+    // The unit that each one is in, if PID 1 has started it. In a container, the parent is
+    // another process, or the unit does not have this setting.
+    let mut candidates: Vec<(i32, String)> = Vec::new();
+    for pid in processes()? {
+        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+            continue;
+        };
+        if is_first_of_namespace(&status)
+            && let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            && let (Some(unit), _) = units::of_process(&cgroup)
+        {
+            candidates.push((pid, unit.to_owned()));
+        }
+    }
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let names: BTreeSet<&str> = candidates.iter().map(|(_, unit)| unit.as_str()).collect();
+    let answer = units::ask(names)?;
+    let mut scanner = Scanner::attach(kernel, map, &[])?;
+    let first = Mark {
+        service: NO_SERVICE,
+        state: MARK_FIRST,
+    };
+    let mut result = Ok(());
+    for (pid, unit) in candidates {
+        let is_of_unit = answer.get(&unit).is_some_and(|unit| {
+            // The unit file can have changed since the unit was started.
+            let is_main = || unit.main_pid == Some(pid);
+            unit.has_private_pids
+                .is_some_and(|private| private || is_main())
+        });
+        if is_of_unit && result.is_ok() {
+            result = scanner.add_threads(pid, first).map(drop);
+        }
+    }
+    scanner.detach()?;
+    result
+}
+
+/// Whether a process is the first one in a PID namespace directly below that of the host,
+/// and a child of PID 1, according to its `/proc/PID/status`.
+fn is_first_of_namespace(status: &str) -> bool {
+    let field = |name: &str| {
+        let line = status.lines().find_map(|line| line.strip_prefix(name));
+        line.unwrap_or_default().split_whitespace()
+    };
+    field("NSpid:").skip(1).eq(["1"]) && field("PPid:").eq(["1"])
+}
+
+/// Whether `sshd` or a container runtime runs in a unit, which is never guarded then. This
+/// is for the case that systemd cannot say what the unit starts.
+fn is_exempt(unit: &str, lists: &Lists) -> bool {
+    let processes = processes().unwrap_or_default();
+    processes.into_iter().any(|pid| {
+        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        units::of_process(&cgroup).0 == Some(unit)
+            && fs::read_link(format!("/proc/{pid}/exe"))
+                .is_ok_and(|path| path.to_str().is_some_and(|path| lists.is_exempt(path)))
+    })
+}
+
+fn processes() -> Result<Vec<i32>> {
+    let entries = fs::read_dir("/proc").context("cannot list processes")?;
+    let names = entries.flatten().map(|entry| entry.file_name());
+    Ok(names
+        .filter_map(|name| name.to_str()?.parse().ok())
+        .collect())
+}
+
+/// Asks the kernel side about threads, and to add marks to them.
 struct Scanner<'a> {
-    map: Array<&'a mut MapData, TaskScan>,
-    services: &'a Restrictions,
-    /// Class of the services on this machine, by inode.
-    executables: HashMap<InodeAddress, u32>,
-    /// The processes seen so far, by id.
+    kernel: &'a mut Kernel,
+    map: &'a mut ScanMap,
+    link: aya::programs::lsm::LsmLinkId,
+    /// The running web servers and PHP on this machine.
+    executables: Vec<InodeAddress>,
+}
+
+impl<'a> Scanner<'a> {
+    /// `files` must stay open, so that the addresses stay valid.
+    fn attach(kernel: &'a mut Kernel, map: &'a mut ScanMap, files: &[File]) -> Result<Self> {
+        // This also tells the kernel side which thread is the agent.
+        kernel.inode(&File::open("/proc/self/stat")?)?;
+        let executables = files.iter().map(|file| kernel.inode(file));
+        let executables = executables.collect::<Result<_>>()?;
+        let link = program(&mut kernel.ebpf)?
+            .attach()
+            .context("cannot attach the program that adds processes")?;
+        Ok(Self {
+            kernel,
+            map,
+            link,
+            executables,
+        })
+    }
+
+    fn detach(self) -> Result<()> {
+        program(&mut self.kernel.ebpf)?.detach(self.link)?;
+        Ok(())
+    }
+
+    /// Returns whether any thread of the process did not have this mark before.
+    fn add_threads(&mut self, pid: i32, mark: Mark) -> Result<Added> {
+        let mut any = Added::Nothing;
+        // A thread that is not guarded yet can create others too.
+        for _ in 0..MAX_ATTEMPTS {
+            // Errors only mean that the process or thread has ended.
+            let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
+                break;
+            };
+            let mut added = false;
+            for thread in threads.flatten() {
+                let id = thread.file_name().to_str().and_then(|id| id.parse().ok());
+                if let Some(id) = id {
+                    match self.scan(id, mark)?.outcome {
+                        SCAN_FAILED => return Ok(Added::Failed),
+                        outcome => added |= outcome == SCAN_ADDED,
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+            any = Added::Some;
+        }
+        Ok(any)
+    }
+
+    /// Asks about a thread, and adds `wanted` to its mark.
+    fn scan(&mut self, thread: i32, wanted: Mark) -> Result<TaskScan> {
+        let request = TaskScan {
+            wanted,
+            outcome: SCAN_UNCHANGED,
+            ..TaskScan::default()
+        };
+        self.map.set(0, &request, 0)?;
+        // The call itself is the message to the kernel side. It fails if the
+        // thread has ended.
+        let _ = Pid::from_raw(thread).map(|id| getpgid(Some(id)));
+        Ok(self.map.get(&0, 0)?)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Added {
+    Nothing,
+    Some,
+    Failed,
+}
+
+fn program(ebpf: &mut Ebpf) -> Result<&mut Lsm> {
+    Ok(ebpf
+        .program_mut(HOOK)
+        .context("no task_getpgid program")?
+        .try_into()?)
+}
+
+struct Search<'a> {
+    lists: &'a Lists,
+    named: &'a [&'a Named],
+    numbers: &'a mut Numbers,
+    /// The processes seen so far, by ID.
     processes: HashMap<i32, Process>,
 }
 
 struct Process {
     parent: i32,
-    /// Class of the program itself or of an ancestor, or zero.
-    class: u32,
+    /// What the process should have. The state is zero if it is not guarded.
+    mark: Mark,
     /// The last time it was listed.
     pass: usize,
 }
 
-impl Scanner<'_> {
-    fn add_all(&mut self) -> Result<Found> {
+impl Search<'_> {
+    fn add_all(&mut self, scanner: &mut Scanner) -> Result<Found> {
         ensure!(
             fs::read("/proc/1/stat").is_ok(),
             "/proc hides the processes of others, probably because of hidepid="
@@ -106,20 +269,27 @@ impl Scanner<'_> {
         // Children of a process that was added are followed. Those that were created
         // between listing and adding their parent are not, so look again until there
         // are none.
-        let mut found = HashMap::new();
-        let mut incomplete = true;
+        let mut outcomes = HashMap::new();
+        let mut is_incomplete = true;
         for pass in 0..MAX_ATTEMPTS {
-            if !self.add_new(pass, &mut found)? {
-                incomplete = false;
+            if !self.add_new(pass, scanner, &mut outcomes)? {
+                is_incomplete = false;
                 break;
             }
         }
-        let count = |class| found.values().filter(|&&found| found == class).count();
-        Ok(Found {
-            services: count(CLASS_SERVICE),
-            apps: count(CLASS_APP),
-            incomplete,
-        })
+        let mut found = Found {
+            is_incomplete,
+            ..Found::default()
+        };
+        for (service, outcome) in outcomes.into_values() {
+            let counts = if outcome == Added::Failed {
+                &mut found.failed
+            } else {
+                &mut found.processes
+            };
+            *counts.entry(service).or_default() += 1;
+        }
+        Ok(found)
     }
 
     /// Adds the processes that were not seen before and are a service or descend from
@@ -127,14 +297,21 @@ impl Scanner<'_> {
     ///
     /// This has to be faster than new ones appear. So each is added as soon as it is
     /// read, and only once: programs that are executed from now on are followed.
-    fn add_new(&mut self, pass: usize, found: &mut HashMap<i32, u32>) -> Result<bool> {
-        let mut added = false;
-        let mut others = Vec::new();
-        for entry in fs::read_dir("/proc").context("cannot list processes")? {
-            let name = entry?.file_name();
-            let Some(pid) = name.to_str().and_then(|name| name.parse::<i32>().ok()) else {
-                continue;
-            };
+    fn add_new(
+        &mut self,
+        pass: usize,
+        scanner: &mut Scanner,
+        outcomes: &mut HashMap<i32, (ServiceNumber, Added)>,
+    ) -> Result<bool> {
+        let mut any_added = false;
+        let mut add = |pid, mark: Mark, scanner: &mut Scanner| -> Result<()> {
+            let outcome = scanner.add_threads(pid, mark)?;
+            any_added |= outcome == Added::Some;
+            outcomes.insert(pid, (mark.service, outcome));
+            Ok(())
+        };
+        let mut new = Vec::new();
+        for pid in processes()? {
             if let Some(process) = self.processes.get_mut(&pid) {
                 process.pass = pass;
                 continue;
@@ -145,103 +322,99 @@ impl Scanner<'_> {
             let Some((comm, parent)) = parse_stat(&stat) else {
                 continue;
             };
-            let executable = self.scan(pid, 0)?.executable;
-            // A process can change its name, and a file can be replaced by an
-            // upgrade or be in a container. So check both.
-            let by_file = self.executables.get(&executable).copied().unwrap_or(0);
-            // Everything descends from PID 1, so its name is not enough.
-            let by_name = if pid == 1 {
-                0
-            } else {
-                self.services.class_of_name(comm)
-            };
+            let own = self.mark_for(pid, comm, scanner)?;
             // Parents are usually listed first.
-            let inherited = self.processes.get(&parent).map_or(0, |parent| parent.class);
-            let class = by_file.max(by_name).max(inherited);
-            let process = Process {
-                parent,
-                class,
-                pass,
-            };
+            let inherited = self.processes.get(&parent).map(|parent| parent.mark);
+            let mark = stricter(own, inherited.unwrap_or_default());
+            let process = Process { parent, mark, pass };
             self.processes.insert(pid, process);
-            if class != 0 {
-                added |= self.add_threads(pid, class)?;
-                found.insert(pid, class);
+            if mark.state != 0 {
+                add(pid, mark, scanner)?;
             }
-            if class != CLASS_SERVICE {
-                others.push(pid);
-            }
+            new.push(pid);
         }
         // The IDs of the others can be used again.
         self.processes.retain(|_, process| process.pass == pass);
 
-        for pid in others {
-            let class = self.class_with_ancestors(pid);
-            if let Some(process) = self.processes.get_mut(&pid)
-                && process.class < class
-            {
-                process.class = class;
-                added |= self.add_threads(pid, class)?;
-                found.insert(pid, class);
+        for pid in new {
+            let inherited = self.mark_of_ancestors(pid);
+            if let Some(process) = self.processes.get_mut(&pid) {
+                let mark = stricter(process.mark, inherited);
+                if mark != process.mark {
+                    process.mark = mark;
+                    add(pid, mark, scanner)?;
+                }
             }
         }
-        Ok(added)
+        Ok(any_added)
     }
 
-    /// The strictest class of a process and its ancestors.
-    fn class_with_ancestors(&self, pid: i32) -> u32 {
-        let mut class = 0;
+    /// The mark that a process needs because of what it is itself.
+    fn mark_for(&mut self, pid: i32, comm: &[u8], scanner: &mut Scanner) -> Result<Mark> {
+        // Everything descends from PID 1, so its name is not enough.
+        if pid == 1 {
+            return Ok(Mark::default());
+        }
+        let scan = scanner.scan(pid, Mark::default())?;
+        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let (unit, path) = units::of_process(&cgroup);
+        let is_contained = scan.is_contained != 0;
+        let named = self.named.iter().find(|named| match &named.control_group {
+            Some(group) => !group.is_empty() && is_in(path, group),
+            None => !is_contained && unit == Some(&named.unit),
+        });
+        // A process can change its name, and a file can be replaced by an
+        // upgrade. So check both.
+        let is_web = !is_contained
+            && (scanner.executables.contains(&scan.executable) || self.lists.is_web_name(comm));
+        Ok(match (is_web, named) {
+            (false, None) => Mark::default(),
+            (false, Some(named)) => Mark {
+                service: named.number,
+                state: MODE_LEARN,
+            },
+            (true, Some(named)) => Mark {
+                service: named.number,
+                state: MODE_BASIC,
+            },
+            (true, None) => {
+                // Without a number, the process is guarded nevertheless.
+                let number = unit.map(|unit| self.numbers.get(unit).unwrap_or(UNKNOWN_SERVICE));
+                Mark {
+                    service: number.unwrap_or(NO_SERVICE),
+                    state: MODE_BASIC,
+                }
+            }
+        })
+    }
+
+    /// The mark that the ancestors of a process lead to.
+    fn mark_of_ancestors(&self, pid: i32) -> Mark {
+        let mut mark = Mark::default();
         let mut current = pid;
         // Bounded, in case processes changed while they were listed.
         for _ in 0..self.processes.len() {
             let Some(process) = self.processes.get(&current) else {
                 break;
             };
-            class = class.max(process.class);
+            mark = stricter(mark, process.mark);
             current = process.parent;
         }
-        class
+        mark
     }
+}
 
-    /// Returns whether any thread of the process was not restricted before.
-    fn add_threads(&mut self, pid: i32, class: u32) -> Result<bool> {
-        let mut any_added = false;
-        // A thread that is not restricted yet can create others too.
-        for _ in 0..MAX_ATTEMPTS {
-            // Errors only mean that the process or thread has ended.
-            let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
-                break;
-            };
-            let mut added = false;
-            for thread in threads.flatten() {
-                let id = thread.file_name().to_str().and_then(|id| id.parse().ok());
-                if let Some(id) = id {
-                    let outcome = self.scan(id, class)?.outcome;
-                    ensure!(outcome != SCAN_FAILED, "there are too many threads");
-                    added |= outcome == SCAN_ADDED;
-                }
-            }
-            if !added {
-                break;
-            }
-            any_added = true;
-        }
-        Ok(any_added)
-    }
-
-    /// Asks the kernel side about a thread, and to restrict it unless `class` is
-    /// zero.
-    fn scan(&mut self, thread: i32, class: u32) -> Result<TaskScan> {
-        let request = TaskScan {
-            executable: 0,
-            restrict: class,
-            outcome: SCAN_UNCHANGED,
-        };
-        self.map.set(0, &request, 0)?;
-        // The call itself is the message to the kernel side. It fails if the
-        // thread has ended.
-        let _ = Pid::from_raw(thread).map(|id| getpgid(Some(id)));
-        Ok(self.map.get(&0, 0)?)
+/// The mark of a process with this one, whose parent has the other one. As in the kernel, a
+/// guarded process keeps its service, and its default only becomes stricter.
+fn stricter(own: Mark, inherited: Mark) -> Mark {
+    let service = if own.state & MARK_DEFAULT != 0 {
+        own.service
+    } else {
+        inherited.service
+    };
+    Mark {
+        service,
+        state: own.state.max(inherited.state),
     }
 }
 
@@ -266,5 +439,29 @@ mod tests {
         assert_eq!(parse_stat(stat), Some((&b"a) S 1 (b"[..], 7)));
         assert_eq!(parse_stat(b"42 (nginx"), None);
         assert_eq!(parse_stat(b")("), None);
+    }
+
+    #[test]
+    fn the_first_process_of_a_namespace_is_recognised() {
+        let status = |parent, ids| format!("Name:\tx\nPPid:\t{parent}\nNSpid:\t{ids}\n");
+        assert!(is_first_of_namespace(&status(1, "812\t1")));
+        assert!(!is_first_of_namespace(&status(7, "812\t1")));
+        assert!(!is_first_of_namespace(&status(1, "812")));
+        assert!(!is_first_of_namespace(&status(1, "812\t2")));
+        assert!(!is_first_of_namespace(&status(1, "812\t9\t1")));
+        assert!(!is_first_of_namespace(""));
+    }
+
+    #[test]
+    fn a_guarded_process_keeps_its_service() {
+        let mark = |service, state| Mark { service, state };
+        let none = Mark::default();
+        assert_eq!(stricter(none, mark(3, MODE_BASIC)), mark(3, MODE_BASIC));
+        assert_eq!(stricter(mark(2, MODE_LEARN), none), mark(2, MODE_LEARN));
+        assert_eq!(
+            stricter(mark(2, MODE_LEARN), mark(3, MODE_BASIC)),
+            mark(2, MODE_BASIC)
+        );
+        assert_eq!(stricter(none, none), none);
     }
 }

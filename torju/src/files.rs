@@ -1,35 +1,79 @@
 //! Decides which files services must not change on this machine.
 //!
-//! These are the files that let an attacker come back, or become root later.
+//! These are the files that let an attacker come back, or become root later, those of Torju,
+//! and the programs that services may start.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
-    path::Path,
 };
 
 use anyhow::{Error, Result, ensure};
-use torju_common::{FILE_NAME_LEN, NAME_OF_LINK, NAME_PROTECTED};
-
-use crate::{
-    config::Services,
-    policy::{Finding, resolve, validate},
+use torju_common::{
+    INODE_HAS_ALLOWED, INODE_IS_LOCKED, INODE_IS_PROGRAM, INODE_PROTECTED, NAME_OF_LINK,
+    NAME_OF_PROGRAM, NAME_PROTECTED,
 };
 
-const MAX_ENTRIES: usize = 256;
+use crate::{
+    allow::{MAX_NAME, Place},
+    config::is_in,
+    paths::{is_not_found, resolve, split},
+};
+
+/// Files with one of these names are protected in any directory.
+const NAMES: &[&str] = &["authorized_keys", "authorized_keys2"];
+
+/// Files, and directories with everything in them.
+const PATHS: &[&str] = &[
+    "/etc/ssh",
+    "/etc/crontab",
+    "/etc/anacrontab",
+    "/etc/cron.d",
+    "/etc/cron.hourly",
+    "/etc/cron.daily",
+    "/etc/cron.weekly",
+    "/etc/cron.monthly",
+    "/var/spool/cron",
+    "/var/spool/at",
+    "/etc/systemd",
+    "/run/systemd/system",
+    "/usr/lib/systemd",
+    "/usr/local/lib/systemd",
+    "/lib/systemd",
+    "/etc/init.d",
+    "/etc/rc.d",
+    "/etc/rc.local",
+    "/etc/passwd",
+    "/etc/shadow",
+    "/etc/group",
+    "/etc/gshadow",
+    "/etc/sudoers",
+    "/etc/sudoers.d",
+    "/etc/pam.d",
+    "/etc/ld.so.preload",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/environment",
+    "/etc/profile",
+    "/etc/profile.d",
+    "/etc/bash.bashrc",
+    "/etc/bashrc",
+];
+
+/// Where services cannot delete or empty anything either: this could lift their
+/// restrictions.
+const LOCKED: &[&str] = &[crate::config::DIRECTORY, crate::config::STATE_DIRECTORY];
 
 /// Half of what the kernel's `PROTECTED_INODES` and `PROTECTED_NAMES` maps have room
 /// for, because replaced files can still be there.
-const MAX_INODES: usize = 2048;
-const MAX_NAMES: usize = 1024;
+const MAX_INODES: usize = 4096;
+const MAX_NAMES: usize = 4096;
 
-/// The configured list.
-#[derive(Debug, Default)]
+/// What to protect on this machine.
+#[derive(Debug)]
 pub struct FilePolicy {
-    /// Names of files that are protected in any directory.
-    names: Vec<String>,
-    /// Absolute paths, without a final `/`.
-    paths: Vec<String>,
+    /// Absolute paths, without a final `/`, and the `INODE_*` flags of what they lead to.
+    paths: Vec<(String, u32)>,
     /// Symbolic links are only followed if they belong to this user.
     trusted_uid: u32,
 }
@@ -37,12 +81,12 @@ pub struct FilePolicy {
 /// Where the file or directory of one entry is at the moment.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Protected {
-    /// Files or directories, which may not exist, as the directory that contains
-    /// them and their name. The value is `NAME_*`. Paths of directories end with `/`.
-    pub entries: BTreeMap<(String, String), u32>,
-    /// The files and directories that exist. An entry is not enough if something is
-    /// mounted there, because that has another name or none.
-    pub existing: BTreeSet<String>,
+    /// Files or directories, which may not exist, and their `NAME_*` flags.
+    pub entries: BTreeMap<Place, u32>,
+    /// The files and directories that exist, and their `INODE_*` flags. An entry is not
+    /// enough if something is mounted there, because that has another name or none. Paths of
+    /// directories end with `/`.
+    pub existing: BTreeMap<String, u32>,
     /// The directories above the entries, which must stay in place.
     pub leading: BTreeSet<String>,
     /// Paths that are not protected, and why.
@@ -52,84 +96,79 @@ pub struct Protected {
     pub failure: Option<String>,
 }
 
+/// Something that a service may change.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Writable {
+    /// This file, or this directory with everything in it. Directories end with `/`.
+    Whole(String),
+    /// What has this name now or later.
+    Named(Place),
+}
+
 impl FilePolicy {
-    pub fn new(list: &[String], trusted_uid: u32, findings: &mut Vec<Finding>) -> Self {
-        let mut policy = Self {
-            trusted_uid,
-            ..Self::default()
-        };
-        let mut problem = |text| {
-            let text = format!("[services] files: {text}");
-            findings.push(Finding::Problem(text));
-        };
-        for text in list.iter().take(MAX_ENTRIES) {
-            if let Err(error) = policy.add(text) {
-                problem(format!("{error:#}"));
-            }
-        }
-        if list.len() > MAX_ENTRIES {
-            problem(format!("only the first {MAX_ENTRIES} entries are used"));
-        }
-        if list.is_empty() {
-            let text = "[services] files is empty".to_owned();
-            findings.push(Finding::Note(text));
-        }
-        policy
+    pub fn new(trusted_uid: u32) -> Self {
+        Self::of(PATHS, LOCKED, trusted_uid)
     }
 
-    fn add(&mut self, text: &str) -> Result<()> {
-        if !text.contains('/') {
-            check_name(text)?;
-            // Applies the same rules to a name as to a path.
-            validate(&format!("/{text}"))?;
-            self.names.push(text.to_owned());
-            return Ok(());
+    fn of(paths: &[&str], locked: &[&str], trusted_uid: u32) -> Self {
+        let with = |paths: &[&str], flags| {
+            let paths = paths.iter().map(|&path| (path.to_owned(), flags));
+            paths.collect::<Vec<_>>()
+        };
+        let mut all = with(locked, INODE_PROTECTED | INODE_IS_LOCKED);
+        all.extend(with(paths, INODE_PROTECTED));
+        Self {
+            paths: all,
+            trusted_uid,
         }
-        validate(text)?;
-        let path = text.strip_suffix('/').unwrap_or(text);
-        let (_, name) = split(path);
-        check_name(name)?;
-        self.paths.push(path.to_owned());
-        Ok(())
     }
 
     /// Names of files that are protected in any directory.
-    pub fn names(&self) -> &[String] {
-        &self.names
+    pub fn names(&self) -> &'static [&'static str] {
+        NAMES
     }
 
-    /// Looks up the paths. Links are followed each time, because they may have
-    /// changed.
-    pub fn locate(&self) -> Vec<(&str, Protected)> {
-        let mut inodes = HashSet::new();
-        let mut names = 0;
+    /// Looks up the paths, by which the results are named. Links are followed each time,
+    /// because they may have changed. `programs` are those that services may start, and
+    /// `writable` is what they may change.
+    pub fn locate(
+        &self,
+        programs: &BTreeSet<Place>,
+        writable: &BTreeSet<Writable>,
+    ) -> Vec<(String, Protected)> {
+        let mut limit = Limit::default();
         let mut located = Vec::new();
-        for path in &self.paths {
-            let mut protected = self.locate_path(path);
-            let parents = protected.entries.keys().map(|(parent, _)| parent);
-            let paths = protected.existing.iter().chain(&protected.leading);
-            let new: Vec<String> = paths.chain(parents).cloned().collect();
-            let count = new.iter().filter(|path| !inodes.contains(*path)).count();
-            // Without this, one entry could take the place of all the others.
-            if inodes.len() + count > MAX_INODES || names + protected.entries.len() > MAX_NAMES {
-                let text = "there are too many entries and directories above them";
-                protected = Protected::default();
-                protected.problems.insert(path.clone(), text.to_owned());
-            } else {
-                inodes.extend(new);
-                names += protected.entries.len();
-            }
-            located.push((path.as_str(), protected));
+        for (path, flags) in &self.paths {
+            located.push((
+                path.clone(),
+                limit.apply(path, self.locate_path(path, *flags)),
+            ));
+        }
+        for program in programs {
+            let name = program.to_string();
+            let mut protected = Protected::default();
+            protected.add_entry(program.clone(), NAME_PROTECTED | NAME_OF_PROGRAM);
+            protected.add_existing(&name, INODE_PROTECTED | INODE_IS_PROGRAM);
+            located.push((name.clone(), limit.apply(&name, protected)));
+        }
+        for writable in writable {
+            let mut protected = Protected::default();
+            let (label, path) = match writable {
+                Writable::Whole(path) => (format!("allow-write {path}"), path),
+                Writable::Named(place) => (format!("allow-write in {place}"), &place.directory),
+            };
+            protected.existing.insert(path.clone(), INODE_HAS_ALLOWED);
+            located.push((label, limit.apply(path, protected)));
         }
         located
     }
 
-    fn locate_path(&self, path: &str) -> Protected {
+    fn locate_path(&self, path: &str, flags: u32) -> Protected {
         let mut result = Protected::default();
         // The name itself, which could be a link that a service replaces.
         let (parent, name) = split(path);
         if let Ok(parent) = resolve(&parent, self.trusted_uid) {
-            result.add_entry(parent.path, name, NAME_PROTECTED);
+            result.add_entry(place(parent.path, name), NAME_PROTECTED);
         }
         // What it leads to.
         let target = match resolve(path, self.trusted_uid) {
@@ -140,90 +179,124 @@ impl FilePolicy {
             }
         };
         let (parent, name) = split(&target.path);
-        result.add_entry(parent, name, NAME_PROTECTED);
-        match kind(&target.path) {
-            Ok(Kind::Directory) => {
-                result.existing.insert(target.path + "/");
-            }
-            Ok(Kind::Other) => {
-                result.existing.insert(target.path);
-            }
-            Ok(Kind::Missing) => {}
-            Err(error) => result.add_error(path, &error.into()),
-        }
+        result.add_entry(place(parent, name), NAME_PROTECTED);
+        result.add_existing(&target.path, flags);
         // A service could make a link on the way lead elsewhere.
         for link in target.links.iter().filter_map(|link| link.to_str()) {
             let (parent, name) = split(link);
-            result.add_entry(parent, name, NAME_OF_LINK);
+            result.add_entry(place(parent, name), NAME_PROTECTED | NAME_OF_LINK);
         }
         result
     }
 
-    /// Reports entries that have no effect, or that may be a typo. Few machines have
-    /// all the defaults.
-    pub fn check(&self) -> Vec<Finding> {
-        let problems = self.locate().into_iter().flat_map(|(path, protected)| {
-            let failure = protected.failure.map(|error| (path.to_owned(), error));
-            protected.problems.into_iter().chain(failure)
-        });
-        let problems = problems.map(|(path, error)| {
-            let text = format!("[services] files: {path} is not protected: {error}");
-            Finding::Problem(text)
-        });
-        let default = Services::default().files;
-        let is_default = |path: &&String| {
-            let mut default = default.iter();
-            default.any(|entry| entry.strip_suffix('/').unwrap_or(entry) == path.as_str())
+    /// What an entry of `allow-write` stands for at the moment.
+    pub fn writable(&self, path: &str) -> Result<BTreeSet<Writable>> {
+        let target = resolve(path.trim_end_matches('/'), self.trusted_uid)?;
+        let (directory, name) = split(&target.path);
+        ensure!(
+            name.len() <= MAX_NAME,
+            "its name is longer than {MAX_NAME} bytes"
+        );
+        // Something that is mounted there has another name or none.
+        let whole = match kind(&target.path)? {
+            Kind::Directory => Some(target.path.clone() + "/"),
+            Kind::Other => Some(target.path.clone()),
+            Kind::Missing => None,
         };
-        let notes = self.paths.iter().filter(|path| !is_default(path));
-        let notes = notes.filter_map(|path| {
-            let parent = Path::new(path).parent()?;
-            let text = if !parent.exists() {
-                "is not protected as long as its directory does not exist"
-            } else if fs::symlink_metadata(path).is_err() {
-                "does not exist yet"
-            } else {
-                return None;
-            };
-            let text = format!("[services] files: {path} {text}");
-            Some(Finding::Note(text))
-        });
-        problems.chain(notes).collect()
+        let mut result: BTreeSet<_> = whole.into_iter().map(Writable::Whole).collect();
+        result.insert(Writable::Named(place(directory, name)));
+        Ok(result)
     }
 
-    /// The list, for display.
-    pub fn describe(&self) -> impl Iterator<Item = String> {
-        let names = self.names.iter().map(|name| format!("*/{name}"));
-        names.chain(self.paths.iter().cloned())
+    /// Whether anything at this path is protected, so that allowing it has an effect.
+    pub fn covers(&self, path: &str) -> bool {
+        let real = |path: &str| {
+            let path = path.trim_end_matches('/');
+            resolve(path, self.trusted_uid).map_or_else(|_| path.to_owned(), |found| found.path)
+        };
+        let path = real(path);
+        NAMES.contains(&split(&path).1)
+            || self.paths.iter().any(|(protected, _)| {
+                let protected = real(protected);
+                is_in(&path, &protected) || is_in(&protected, &path)
+            })
+    }
+}
+
+fn place(directory: String, name: &str) -> Place {
+    Place {
+        directory,
+        name: name.to_owned(),
+    }
+}
+
+/// Counts what goes into the maps of the kernel side.
+#[derive(Default)]
+struct Limit {
+    inodes: HashSet<String>,
+    names: usize,
+}
+
+impl Limit {
+    /// Without this, one entry could take the place of all the others.
+    fn apply(&mut self, path: &str, protected: Protected) -> Protected {
+        let parents = protected.entries.keys().map(|place| &place.directory);
+        let paths = protected.existing.keys().chain(&protected.leading);
+        let new: Vec<String> = paths.chain(parents).cloned().collect();
+        let count = new.iter().filter(|path| !self.inodes.contains(*path));
+        if self.inodes.len() + count.count() > MAX_INODES
+            || self.names + protected.entries.len() > MAX_NAMES
+        {
+            let text = "there are too many files and directories above them";
+            let problems = BTreeMap::from([(path.to_owned(), text.to_owned())]);
+            return Protected {
+                problems,
+                ..Protected::default()
+            };
+        }
+        self.inodes.extend(new);
+        self.names += protected.entries.len();
+        protected
     }
 }
 
 impl Protected {
     /// Without the directory, there is nothing to protect yet. Protecting its own
     /// name instead could stop a service from creating something harmless.
-    fn add_entry(&mut self, parent: String, name: &str, value: u32) {
-        match kind(&parent) {
+    fn add_entry(&mut self, place: Place, flags: u32) {
+        let Place { directory, name } = &place;
+        match kind(directory) {
             Ok(Kind::Directory) if !name.is_empty() => {}
             Ok(_) => return,
             Err(error) => {
-                self.add_error(&parent, &error.into());
+                self.add_error(directory, &error.into());
                 return;
             }
         }
-        // The names in the configuration were checked, but links can lead to others.
-        if let Err(error) = check_name(name) {
-            self.problems
-                .insert(format!("{parent}{name}"), error.to_string());
+        if name.len() > MAX_NAME {
+            let text = format!("its name is longer than {MAX_NAME} bytes");
+            self.problems.insert(place.to_string(), text);
             return;
         }
-        let mut leading = parent.as_str();
+        let mut leading = directory.as_str();
         while let Some((above, _)) = leading.trim_end_matches('/').rsplit_once('/') {
             self.leading.insert(leading.to_owned());
             leading = &leading[..=above.len()];
         }
-        let entry = self.entries.entry((parent, name.to_owned()));
-        let strictest = entry.or_insert(value);
-        *strictest = value.max(*strictest);
+        *self.entries.entry(place).or_default() |= flags;
+    }
+
+    fn add_existing(&mut self, path: &str, flags: u32) {
+        match kind(path) {
+            Ok(Kind::Directory) => {
+                self.existing.insert(format!("{path}/"), flags);
+            }
+            Ok(Kind::Other) => {
+                self.existing.insert(path.to_owned(), flags);
+            }
+            Ok(Kind::Missing) => {}
+            Err(error) => self.add_error(path, &error.into()),
+        }
     }
 
     fn add_error(&mut self, path: &str, error: &Error) {
@@ -246,88 +319,30 @@ fn kind(path: &str) -> io::Result<Kind> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(Kind::Directory),
         Ok(_) => Ok(Kind::Other),
-        Err(error) => match error.kind() {
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Ok(Kind::Missing),
-            _ => Err(error),
-        },
+        Err(error) if is_not_found(&error) => Ok(Kind::Missing),
+        Err(error) => Err(error),
     }
-}
-
-/// The directory, with a final `/`, and the name of an absolute path.
-fn split(path: &str) -> (String, &str) {
-    let (parent, name) = path.rsplit_once('/').unwrap_or_default();
-    (format!("{parent}/"), name)
-}
-
-fn check_name(name: &str) -> Result<()> {
-    ensure!(!name.is_empty(), "an entry does not name a file");
-    // The kernel side cuts longer names, so one of this length would be ambiguous.
-    ensure!(
-        name.len() < FILE_NAME_LEN - 1,
-        "{name} is too long, names can have {} bytes",
-        FILE_NAME_LEN - 2
-    );
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        os::unix::fs::{MetadataExt as _, symlink},
-        path::PathBuf,
-    };
-
     use super::*;
+    use crate::paths::tests::Machine;
 
-    struct Machine(PathBuf);
-
-    impl Machine {
-        fn new(name: &str) -> Self {
-            let name = format!("torju-files-{name}-{}", std::process::id());
-            let dir = std::env::temp_dir().canonicalize().unwrap().join(name);
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-
-        fn path(&self, name: &str) -> String {
-            self.0.join(name).to_str().unwrap().to_owned()
-        }
-
-        fn policy(&self, names: &[&str]) -> FilePolicy {
-            let list: Vec<String> = names.iter().map(|name| self.path(name)).collect();
-            let mut findings = Vec::new();
-            let uid = fs::metadata(&self.0).unwrap().uid();
-            let policy = FilePolicy::new(&list, uid, &mut findings);
-            assert_eq!(findings, []);
-            policy
-        }
-
-        /// Looks up these names. Entries and directories are relative to the
-        /// machine again.
-        fn locate(&self, names: &[&str]) -> (Vec<(String, String)>, Vec<String>) {
-            let found = merged(&self.policy(names));
-            assert!(found.problems.is_empty(), "{:?}", found.problems);
-            let relative = |path: &String| path.strip_prefix(&self.path("")).unwrap().to_owned();
-            let entries = found.entries.iter();
-            (
-                entries
-                    .map(|((dir, name), _)| (relative(dir), name.clone()))
-                    .collect(),
-                found.existing.iter().map(relative).collect(),
-            )
-        }
+    /// A policy for these names in the machine.
+    fn policy(machine: &Machine, names: &[&str]) -> FilePolicy {
+        let paths: Vec<String> = names.iter().map(|name| machine.path(name)).collect();
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+        FilePolicy::of(&paths, &[], machine.uid())
     }
 
-    impl Drop for Machine {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
+    fn locate(policy: &FilePolicy) -> Vec<(String, Protected)> {
+        policy.locate(&BTreeSet::new(), &BTreeSet::new())
     }
 
     fn merged(policy: &FilePolicy) -> Protected {
         let mut result = Protected::default();
-        for (_, mut protected) in policy.locate() {
+        for (_, mut protected) in locate(policy) {
             assert_eq!(protected.failure, None);
             result.entries.append(&mut protected.entries);
             result.existing.append(&mut protected.existing);
@@ -337,61 +352,77 @@ mod tests {
         result
     }
 
-    fn entry(directory: &str, name: &str) -> (String, String) {
-        (directory.to_owned(), name.to_owned())
+    /// Looks up these names. The results are relative to the machine again.
+    fn found(machine: &Machine, names: &[&str]) -> (Vec<String>, Vec<String>) {
+        let found = merged(&policy(machine, names));
+        assert!(found.problems.is_empty(), "{:?}", found.problems);
+        let relative = |path: String| path.strip_prefix(&machine.path("")).unwrap().to_owned();
+        let entries = found
+            .entries
+            .keys()
+            .map(|place| relative(place.to_string()));
+        let existing = found.existing.into_keys().map(relative);
+        (entries.collect(), existing.collect())
     }
 
     #[test]
     fn files_do_not_have_to_exist() {
-        let machine = Machine::new("missing");
-        fs::create_dir_all(machine.path("etc/cron.d")).unwrap();
-        let found = machine.locate(&["etc/cron.d/", "etc/ld.so.preload", "none/systemd/"]);
-        let entries = vec![entry("etc/", "cron.d"), entry("etc/", "ld.so.preload")];
-        assert_eq!(found, (entries, vec!["etc/cron.d/".to_owned()]));
+        let machine = Machine::new("files-missing");
+        machine.dir("etc/cron.d");
+        let (entries, existing) = found(
+            &machine,
+            &["etc/cron.d", "etc/ld.so.preload", "none/systemd"],
+        );
+        assert_eq!(entries, ["etc/cron.d", "etc/ld.so.preload"]);
+        assert_eq!(existing, ["etc/cron.d/"]);
     }
 
     #[test]
     fn links_and_their_targets_are_protected() {
-        let machine = Machine::new("links");
-        fs::create_dir_all(machine.path("usr/lib/systemd")).unwrap();
-        fs::create_dir_all(machine.path("etc")).unwrap();
-        fs::write(machine.path("usr/passwd"), "").unwrap();
-        symlink("usr/lib", machine.path("lib")).unwrap();
-        symlink("../usr/passwd", machine.path("etc/passwd")).unwrap();
-        let found = machine.locate(&["lib/systemd/", "usr/lib/systemd/", "etc/passwd"]);
-        let entries = vec![
-            // The link to `usr/lib`.
-            entry("", "lib"),
-            entry("etc/", "passwd"),
-            entry("usr/", "passwd"),
-            entry("usr/lib/", "systemd"),
-        ];
-        let existing = ["usr/lib/systemd/", "usr/passwd"].map(str::to_owned);
-        assert_eq!(found, (entries, existing.to_vec()));
+        let machine = Machine::new("files-links");
+        machine.dir("usr/lib/systemd");
+        machine.dir("etc");
+        machine.file("usr/passwd");
+        machine.link("lib", "usr/lib");
+        machine.link("etc/passwd", "../usr/passwd");
+        let (entries, existing) =
+            found(&machine, &["lib/systemd", "usr/lib/systemd", "etc/passwd"]);
+        // The first one is the link to `usr/lib`.
+        assert_eq!(
+            entries,
+            ["lib", "etc/passwd", "usr/passwd", "usr/lib/systemd"]
+        );
+        assert_eq!(existing, ["usr/lib/systemd/", "usr/passwd"]);
 
-        let entries = merged(&machine.policy(&["lib/systemd/"])).entries;
-        let value = |dir, name: &str| entries[&(machine.path(dir), name.to_owned())];
-        assert_eq!(value("", "lib"), NAME_OF_LINK);
-        assert_eq!(value("usr/lib/", "systemd"), NAME_PROTECTED);
+        let entries = merged(&policy(&machine, &["lib/systemd"])).entries;
+        let flags = |dir: &str, name| {
+            let dir = if dir.is_empty() {
+                machine.path("")
+            } else {
+                machine.path(dir)
+            };
+            entries[&place(dir, name)]
+        };
+        assert_eq!(flags("", "lib"), NAME_PROTECTED | NAME_OF_LINK);
+        assert_eq!(flags("usr/lib/", "systemd"), NAME_PROTECTED);
     }
 
     #[test]
     fn links_to_long_names_are_a_problem() {
-        let machine = Machine::new("long");
-        let long = "a".repeat(FILE_NAME_LEN + 6);
-        fs::write(machine.path(&long), "").unwrap();
-        symlink(&long, machine.path("link")).unwrap();
-        let policy = machine.policy(&["link"]);
-        let names = merged(&policy).entries.into_keys().map(|(_, name)| name);
-        assert_eq!(names.collect::<Vec<_>>(), ["link"]);
-        assert!(matches!(policy.check()[..], [Finding::Problem(_)]));
+        let machine = Machine::new("files-long");
+        let long = "a".repeat(MAX_NAME + 1);
+        machine.file(&long);
+        machine.link("link", &long);
+        let found = merged(&policy(&machine, &["link"]));
+        assert_eq!(found.entries.len(), 1);
+        assert_eq!(found.problems.len(), 1);
     }
 
     #[test]
     fn directories_above_an_entry_stay_in_place() {
-        let machine = Machine::new("leading");
-        fs::create_dir_all(machine.path("a/b")).unwrap();
-        let leading = merged(&machine.policy(&["a/b/c"])).leading;
+        let machine = Machine::new("files-leading");
+        machine.dir("a/b");
+        let leading = merged(&policy(&machine, &["a/b/c"])).leading;
         for (name, expected) in [("a/b/", true), ("a/", true), ("", true), ("a/b/c/", false)] {
             assert_eq!(leading.contains(&machine.path(name)), expected, "{name}");
         }
@@ -400,83 +431,107 @@ mod tests {
 
     #[test]
     fn an_entry_that_does_not_fit_leaves_the_others_alone() {
-        let machine = Machine::new("many");
-        let deep = |i| format!("{i}/{}", "d/".repeat(20));
+        let machine = Machine::new("files-many");
+        let deep = |i| format!("{i}/{}", "d/".repeat(40));
         let mut names: Vec<String> = (0..120).map(|i| deep(i) + "x").collect();
         for i in 0..120 {
-            fs::create_dir_all(machine.path(&deep(i))).unwrap();
+            machine.dir(&deep(i));
         }
         names.push("last".to_owned());
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
-        let policy = machine.policy(&names);
-        let located = policy.locate();
+        let located = locate(&policy(&machine, &names));
         let fits = |i: usize| located[i].1.problems.is_empty() && !located[i].1.entries.is_empty();
         assert!(fits(0) && fits(90) && !fits(110) && fits(120));
         let inodes = located.iter().flat_map(|(_, found)| &found.leading);
         assert!(inodes.collect::<HashSet<_>>().len() <= MAX_INODES);
-        assert!(
-            policy
-                .check()
-                .iter()
-                .any(|f| matches!(f, Finding::Problem(_)))
-        );
     }
 
     #[test]
     fn a_failed_lookup_is_not_a_missing_file() {
         use std::os::unix::fs::PermissionsExt as _;
-        let machine = Machine::new("failure");
-        fs::create_dir_all(machine.path("a/b")).unwrap();
-        let policy = machine.policy(&["a/b/c"]);
-        assert_eq!(policy.locate()[0].1.failure, None);
+        let machine = Machine::new("files-failure");
+        machine.dir("a/b");
+        let policy = policy(&machine, &["a/b/c"]);
+        assert_eq!(locate(&policy)[0].1.failure, None);
         let set_mode = |mode| {
             let mode = fs::Permissions::from_mode(mode);
             fs::set_permissions(machine.path("a"), mode).unwrap();
         };
         set_mode(0);
-        let failure = policy.locate()[0].1.failure.clone();
+        let failure = locate(&policy)[0].1.failure.clone();
         let is_root = fs::read_dir(machine.path("a")).is_ok();
         set_mode(0o755);
         assert!(failure.is_some() || is_root);
     }
 
     #[test]
-    fn entries_without_effect_are_reported() {
-        let machine = Machine::new("findings");
-        fs::write(machine.path("file"), "").unwrap();
-        symlink("file", machine.path("link")).unwrap();
-        assert_eq!(machine.policy(&["file", "link"]).check(), []);
-        let findings = machine.policy(&["typo", "none/file"]).check();
-        assert!(matches!(findings[..], [Finding::Note(_), Finding::Note(_)]));
-        // Someone else's link.
-        let mut policy = machine.policy(&["link"]);
+    fn links_of_others_are_a_problem() {
+        let machine = Machine::new("files-others");
+        machine.file("file");
+        machine.link("link", "file");
+        let mut policy = policy(&machine, &["link"]);
+        assert!(merged(&policy).problems.is_empty());
         policy.trusted_uid += 1;
-        assert!(matches!(policy.check()[..], [Finding::Problem(_)]));
+        let found = merged(&policy);
+        assert_eq!(found.problems.len(), 1);
         // The link itself is still protected.
-        assert_eq!(merged(&policy).entries.len(), 1);
-
-        let mut findings = Vec::new();
-        let policy = FilePolicy::new(&Services::default().files, 0, &mut findings);
-        let is_note = |finding: &Finding| matches!(finding, Finding::Note(_));
-        assert!(!policy.check().iter().any(is_note));
-        assert_eq!(findings, []);
+        assert_eq!(found.entries.len(), 1);
     }
 
     #[test]
-    fn invalid_entries_are_skipped_and_reported() {
-        let long = "a".repeat(FILE_NAME_LEN - 1);
-        for bad in [
-            "", "/", ".", "..", "a*", "/etc/*/x", "etc/x", "/a/../b", &long,
-        ] {
-            let mut findings = Vec::new();
-            let list = [bad.to_owned(), "authorized_keys".to_owned()];
-            let policy = FilePolicy::new(&list, 0, &mut findings);
-            assert_eq!(findings.len(), 1, "{bad:?}");
-            assert_eq!(policy.names(), ["authorized_keys"]);
-            assert!(policy.paths.is_empty(), "{bad:?}");
+    fn the_built_in_list_has_no_problems() {
+        for name in NAMES.iter().chain(PATHS).chain(LOCKED) {
+            assert!(split(&format!("/{name}")).1.len() <= MAX_NAME);
+            assert!(!name.ends_with('/'));
         }
-        let mut findings = Vec::new();
-        FilePolicy::new(&["a".repeat(FILE_NAME_LEN - 2)], 0, &mut findings);
-        assert_eq!(findings, []);
+        let found = merged(&FilePolicy::new(0));
+        assert_eq!(found.problems, BTreeMap::new());
+        assert!(found.existing.contains_key("/etc/passwd"));
+    }
+
+    #[test]
+    fn allowed_programs_are_protected() {
+        let machine = Machine::new("files-programs");
+        let program = machine.file("bin/app");
+        let place = place(machine.path("bin/"), "app");
+        let policy = policy(&machine, &[]);
+        let located = policy.locate(&[place.clone()].into(), &BTreeSet::new());
+        let [(name, found)] = &located[..] else {
+            panic!("one entry");
+        };
+        assert_eq!(*name, program);
+        assert_eq!(found.entries[&place], NAME_PROTECTED | NAME_OF_PROGRAM);
+        assert_eq!(found.existing[&program], INODE_PROTECTED | INODE_IS_PROGRAM);
+        assert!(found.leading.contains(&machine.path("bin/")));
+    }
+
+    #[test]
+    fn what_can_be_written_is_found_through_links() {
+        let machine = Machine::new("files-writable");
+        machine.dir("etc/cron.d");
+        machine.link("cron", "etc/cron.d");
+        let policy = policy(&machine, &["etc/cron.d"]);
+        let directory = Writable::Whole(machine.path("etc/cron.d/"));
+        let named = |name: &str| {
+            let (directory, name) = split(name);
+            Writable::Named(place(machine.path(&directory[1..]), name))
+        };
+        assert_eq!(
+            policy.writable(&machine.path("cron/")).unwrap(),
+            [directory, named("/etc/cron.d")].into()
+        );
+        assert_eq!(
+            policy.writable(&machine.path("etc/cron.d/new")).unwrap(),
+            [named("/etc/cron.d/new")].into()
+        );
+        for (path, expected) in [
+            ("cron", true),
+            ("etc", true),
+            ("etc/cron.d/x", true),
+            ("etc/cron", false),
+            ("home/.ssh/authorized_keys", true),
+        ] {
+            assert_eq!(policy.covers(&machine.path(path)), expected, "{path}");
+        }
     }
 }

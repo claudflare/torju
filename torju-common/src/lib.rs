@@ -19,33 +19,42 @@ pub const COMM_LEN: usize = 16;
 /// Offset of a field that this kernel does not have.
 pub const NO_OFFSET: u64 = u64::MAX;
 
-// Ordered by strictness.
+// What happens to an action, ordered by strictness.
 
-/// No rule matches: let the execution through silently.
+/// It is allowed, and nothing says so.
 pub const ACTION_NONE: u32 = 0;
-/// Let the execution through silently.
-pub const ACTION_ALLOW: u32 = 1;
-/// Let the execution through and report it.
-pub const ACTION_ALERT: u32 = 2;
-/// Deny the execution with `EACCES` and report it.
-pub const ACTION_BLOCK: u32 = 3;
+/// It is allowed, but reported.
+pub const ACTION_ALERT: u32 = 1;
+/// It fails with `EACCES`, and is reported.
+pub const ACTION_BLOCK: u32 = 2;
 
-/// The rule does not apply to callers marked in the `TRUSTED_CALLERS` map.
-pub const FLAG_EXEMPT_TRUSTED_CALLERS: u32 = 1;
+// How a service is guarded. The first three are ordered by strictness.
 
-/// Directory levels checked above a file. Programs that are deeper are always
-/// blocked, and files that services change count as not protected.
+/// The configuration does not name the service, so the default of each process applies.
+pub const MODE_NONE: u32 = 0;
+pub const MODE_LEARN: u32 = 1;
+pub const MODE_BASIC: u32 = 2;
+pub const MODE_ENFORCE: u32 = 3;
+pub const MODE_OFF: u32 = 4;
+
+/// Directory levels checked above a file. The place of a program that is deeper counts as
+/// unknown, and files that services change as not protected.
 pub const MAX_DIRECTORY_DEPTH: usize = 128;
 
-/// Rule id reported when the kernel could not resolve the program's path.
-pub const RULE_UNRESOLVABLE_PATH: u32 = u32::MAX;
+// Why something is blocked or reported.
 
-/// Rule id reported when a service cannot be followed, because there are too many
-/// threads.
-pub const RULE_TOO_MANY_THREADS: u32 = u32::MAX - 1;
-
-/// Rule id reported when a service changes a protected file.
-pub const RULE_SERVICE_FILES: u32 = u32::MAX - 2;
+pub const RULE_WORLD_WRITABLE_DIRS: u32 = 1;
+pub const RULE_MEMFD: u32 = 2;
+/// The place of the program could not be determined.
+pub const RULE_UNRESOLVABLE_PATH: u32 = 3;
+/// A service cannot be followed, because there are too many threads.
+pub const RULE_TOO_MANY_THREADS: u32 = 4;
+pub const RULE_SERVICE_TOOLS: u32 = 5;
+pub const RULE_SERVICE_SHELLS: u32 = 6;
+/// Any other program that is not on the allowlist.
+pub const RULE_NOT_ALLOWED: u32 = 7;
+/// A service changes a protected file, or mounts something.
+pub const RULE_SERVICE_FILES: u32 = 8;
 
 /// Address of a `struct inode`, which identifies a file regardless of its path.
 ///
@@ -57,11 +66,85 @@ pub type InodeAddress = u64;
 /// Address of a `struct task_struct`, which identifies a thread while it exists.
 pub type TaskAddress = u64;
 
-/// An application, such as one that runs on Node.js. The value of a program in
-/// `SERVICES`, and of what it starts. Stricter classes have higher values.
-pub const CLASS_APP: u32 = 1;
-/// A web server or PHP.
-pub const CLASS_SERVICE: u32 = 2;
+/// A web server or PHP. The value of a program in `SERVICES`.
+pub const PROGRAM_IS_WEB: u32 = 1;
+/// `sshd` or a container runtime, which are not guarded even if their unit is named.
+pub const PROGRAM_IS_EXEMPT: u32 = 2;
+
+/// Number of a service: a unit that is guarded, or in which something is.
+pub type ServiceNumber = u32;
+
+/// For processes that do not belong to a unit.
+pub const NO_SERVICE: ServiceNumber = 0;
+/// For a unit that has no number, because `UNITS` is full.
+pub const UNKNOWN_SERVICE: ServiceNumber = u32::MAX;
+/// The kernel side counts from here, and the agent from 1. So a number is never used
+/// twice while the agent runs.
+pub const KERNEL_NUMBERS: ServiceNumber = 1 << 31;
+
+/// Name of a unit, padded with NULs. No name can be longer than 255 bytes.
+pub type UnitName = [u8; 256];
+
+/// What is known about a thread, the value in `SERVICE_TASKS`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Mark {
+    pub service: ServiceNumber,
+    /// `MARK_*`.
+    pub state: u32,
+}
+
+/// The mode that applies if the configuration does not name the service, from
+/// `MODE_LEARN` to `MODE_ENFORCE`. The thread is guarded if this is not zero.
+pub const MARK_DEFAULT: u32 = 0xf;
+/// The default that the thread gets once the program that it is executing has started,
+/// which can still fail.
+pub const MARK_STARTING: u32 = 0xf << MARK_STARTING_SHIFT;
+pub const MARK_STARTING_SHIFT: u32 = 4;
+/// The first process of a PID namespace that systemd made for a unit, with
+/// `PrivatePIDs=yes`. Without it, the namespace belongs to a container.
+pub const MARK_FIRST: u32 = 1 << 8;
+
+/// How to treat a service, the value in `STATES`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ServiceState {
+    /// `MODE_*`.
+    pub mode: u32,
+    /// Selects the entries of `ALLOWED_PROGRAMS` and `ALLOWED_FILES` that count.
+    pub policy: u32,
+}
+
+/// Something that a service may start or change.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Allowed {
+    pub service: ServiceNumber,
+    pub policy: u32,
+    pub directory: InodeAddress,
+    /// Padded with NULs. In `ALLOWED_FILES`, it can be empty: then `directory` itself is
+    /// meant, which can also be a file, with everything in it.
+    pub name: [u8; FILE_NAME_LEN],
+}
+
+/// Something that was reported, and is not reported again.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Seen {
+    pub service: ServiceNumber,
+    /// `EVENT_*`.
+    pub kind: u32,
+    pub directory: InodeAddress,
+    /// Inode number and generation of the directory. They tell a new one from an old one
+    /// that had the same address.
+    pub inode: u64,
+    pub generation: u32,
+    pub reserved: u32,
+    pub name: [u8; FILE_NAME_LEN],
+}
+
+/// Value of the programs in `EXECUTORS`.
+pub const LAUNCHES: u32 = 1;
 
 /// This file, or everything in this directory, is protected from services. Values
 /// in `PROTECTED_INODES` combine these flags.
@@ -72,12 +155,22 @@ pub const DIR_HAS_NAMES: u32 = 2;
 /// remove it. Otherwise, they could put another one in its place.
 pub const DIR_LEADS_TO_PROTECTED: u32 = 4;
 
-/// The value of most entries in `PROTECTED_NAMES`: services must not change what
-/// has this name, but can delete it.
+/// This is an allowed program: services must not change its owner, mode or size either.
+pub const INODE_IS_PROGRAM: u32 = 8;
+/// Services must not even delete, empty or change the mode of anything in this directory.
+pub const INODE_IS_LOCKED: u32 = 16;
+/// `ALLOWED_FILES` has entries for this file or directory.
+pub const INODE_HAS_ALLOWED: u32 = 32;
+
+// Values in `PROTECTED_NAMES` combine these flags.
+
+/// Services must not change what has this name, but can delete it.
 pub const NAME_PROTECTED: u32 = 1;
-/// The name of a symbolic link that leads to a protected file. Services must not
-/// delete it either, or they could put a directory of their own in its place.
+/// A symbolic link that leads to a protected file. Services must not delete it either, or
+/// they could put a directory of their own in its place.
 pub const NAME_OF_LINK: u32 = 2;
+/// Like `INODE_IS_PROGRAM`.
+pub const NAME_OF_PROGRAM: u32 = 4;
 
 /// Size of a name in `PROTECTED_NAMES`, with at least one NUL at the end.
 pub const FILE_NAME_LEN: usize = 64;
@@ -94,64 +187,73 @@ pub struct FileName {
 
 /// What the agent and the `task_getpgid` program tell each other.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TaskScan {
     /// Inode of the program that the thread runs, or zero.
     pub executable: InodeAddress,
-    /// Set by the agent: `CLASS_*` to restrict the thread, or zero.
-    pub restrict: u32,
-    /// Set by the program: what a request to restrict the thread did, `SCAN_*`.
+    /// Set by the agent: what to add to the mark of the thread. Nothing if the state is
+    /// zero. A thread that is guarded keeps its service, and its default can only become
+    /// stricter.
+    pub wanted: Mark,
+    /// Set by the program: the mark before that.
+    pub previous: Mark,
+    /// Set by the program: what the request did, `SCAN_*`.
     pub outcome: u32,
+    /// Set by the program: 1 if the thread is in a container.
+    pub is_contained: u32,
 }
 
-/// Nothing, or the thread was restricted before.
+/// Nothing, or the thread had this mark before.
 pub const SCAN_UNCHANGED: u32 = 0;
 pub const SCAN_ADDED: u32 = 1;
 /// There are too many threads.
 pub const SCAN_FAILED: u32 = 2;
 
-/// Value stored for each rule path, and for the directory or program there.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RuleValue {
-    /// Index of the rule in the userspace rule table.
-    pub rule_id: u32,
-    /// One of the `ACTION_*` constants.
-    pub action: u32,
-    /// Bitmask of the `FLAG_*` constants.
-    pub flags: u32,
-}
-
-/// A program was executed. [`Event::path`] is its path, NUL-terminated.
+/// A program was executed. [`Event::path`] holds the names of the file and of the
+/// directories above it, up to the root of the filesystem. Each one ends with a NUL, and so
+/// does the list.
 pub const EVENT_EXEC: u32 = 0;
-/// A service changed a protected file. [`Event::path`] holds the names of the file
-/// and of the directories above it, up to the root of the filesystem. Each one ends
-/// with a NUL, and so does the list.
+/// A service changed a protected file.
 pub const EVENT_WRITE: u32 = 1;
-
-/// A service mounted a filesystem on [`Event::path`], which is like that of
-/// `EVENT_WRITE`.
+/// A service mounted a filesystem on [`Event::path`].
 pub const EVENT_MOUNT: u32 = 2;
+/// A web server or PHP starts in a unit that had no number yet, or systemd starts something
+/// for a named one. [`Event::path`] is the name of the unit. This is only for the agent.
+pub const EVENT_UNIT: u32 = 3;
 
 /// [`Event::path_len`] if the names did not fit.
 pub const PATH_LEN_UNKNOWN: u32 = u32::MAX;
 
-/// Reported to userspace for each action matching an alert or block rule.
+/// [`Event::device`] if [`Event::path`] is not a list of names, but a path that ends with a
+/// NUL.
+pub const NO_DEVICE: u32 = u32::MAX;
+
+/// The program is on the allowlist, but others than root can change it.
+pub const EVENT_IS_UNSAFE: u32 = 1;
+
+/// Reported to userspace for each action that is blocked or reported.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
-    /// One of the `EVENT_*` constants.
+    /// `EVENT_*`, without `EVENT_IS_UNSAFE`.
     pub kind: u32,
     pub pid: u32,
     pub ppid: u32,
     pub uid: u32,
     pub gid: u32,
-    pub rule_id: u32,
+    pub service: ServiceNumber,
+    /// `MODE_*`: the one that applied.
+    pub mode: u32,
+    /// `RULE_*`.
+    pub rule: u32,
+    /// `ACTION_*`.
     pub action: u32,
+    /// `EVENT_IS_UNSAFE` or zero.
+    pub flags: u32,
     /// Length of the full path, without the terminating NUL. It can be more than
     /// what `path` holds.
     pub path_len: u32,
-    /// Device of the filesystem that contains the file, except for `EVENT_EXEC`.
+    /// Device of the filesystem that contains the file, or `NO_DEVICE`.
     pub device: u32,
     pub comm: [u8; COMM_LEN],
     pub parent_comm: [u8; COMM_LEN],
@@ -162,7 +264,11 @@ pub struct Event {
 #[cfg(feature = "user")]
 mod pod {
     // SAFETY: a repr(C) struct made only of integers, without padding.
-    unsafe impl aya::Pod for super::RuleValue {}
+    unsafe impl aya::Pod for super::Mark {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for super::ServiceState {}
+    // SAFETY: as above.
+    unsafe impl aya::Pod for super::Allowed {}
     // SAFETY: as above.
     unsafe impl aya::Pod for super::TaskScan {}
     // SAFETY: as above.
@@ -175,8 +281,12 @@ mod tests {
 
     #[test]
     fn shared_structs_have_no_padding() {
-        assert_eq!(size_of::<RuleValue>(), 3 * 4);
+        assert_eq!(size_of::<Mark>(), 2 * 4);
+        assert_eq!(size_of::<ServiceState>(), 2 * 4);
+        assert_eq!(size_of::<Allowed>(), 2 * 4 + 8 + FILE_NAME_LEN);
+        assert_eq!(size_of::<Seen>(), 2 * 4 + 2 * 8 + 2 * 4 + FILE_NAME_LEN);
+        assert_eq!(size_of::<TaskScan>(), 8 + 2 * 8 + 2 * 4);
         assert_eq!(size_of::<FileName>(), 8 + FILE_NAME_LEN);
-        assert_eq!(size_of::<Event>(), 9 * 4 + 2 * COMM_LEN + EVENT_PATH_LEN);
+        assert_eq!(size_of::<Event>(), 12 * 4 + 2 * COMM_LEN + EVENT_PATH_LEN);
     }
 }

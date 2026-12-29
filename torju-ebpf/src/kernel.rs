@@ -6,12 +6,16 @@
 //! verifier sees read-only globals as constants, so it can still type-check
 //! direct accesses made through them.
 
+use core::mem::MaybeUninit;
+
 use aya_ebpf::{
     Global,
     bindings::path,
     helpers::{
         bpf_d_path, bpf_get_current_task, bpf_probe_read_kernel,
-        generated::bpf_probe_read_kernel_str,
+        generated::{
+            bpf_probe_read_kernel as bpf_probe_read_kernel_raw, bpf_probe_read_kernel_str,
+        },
     },
 };
 use torju_common::{
@@ -37,6 +41,16 @@ const MAX_PEERS: usize = 128;
 /// Names written by [`names`] at most.
 const MAX_NAMES: usize = 32;
 
+/// Control groups above a process that are looked at.
+const MAX_CGROUPS: usize = 64;
+
+/// PID namespaces that the kernel allows inside of each other.
+const MAX_PID_LEVEL: u32 = 32;
+
+/// Size of the buffer that [`unit_name`] needs. A read of 8 bytes that starts anywhere in
+/// the name must stay in it.
+pub const UNIT_BUFFER_LEN: usize = NAME_CAPACITY + 16;
+
 macro_rules! offsets {
     ($($name:ident),* $(,)?) => {
         $(
@@ -55,6 +69,7 @@ offsets!(
     OFF_FILE_MODE,
     OFF_PATH_DENTRY,
     OFF_PATH_MNT,
+    OFF_VFSMOUNT_ROOT,
     OFF_MOUNT_MNT,
     OFF_MOUNT_PARENT,
     OFF_MOUNT_POINT,
@@ -67,7 +82,14 @@ offsets!(
     OFF_DENTRY_ALIAS,
     OFF_QSTR_NAME,
     OFF_SB_DEV,
+    OFF_SB_TYPE,
+    OFF_FSTYPE_NAME,
     OFF_INODE_DENTRY,
+    OFF_INODE_UID,
+    OFF_INODE_MODE,
+    OFF_INODE_NUMBER,
+    OFF_INODE_GENERATION,
+    OFF_IATTR_VALID,
     OFF_TASK_MM,
     OFF_MM_EXE_FILE,
     OFF_TASK_PARENT,
@@ -75,6 +97,17 @@ offsets!(
     OFF_NSPROXY_MNT_NS,
     OFF_TASK_TGID,
     OFF_TASK_COMM,
+    OFF_TASK_CGROUPS,
+    OFF_CSS_SET_CGROUP,
+    OFF_CGROUP_CSS,
+    OFF_CSS_PARENT,
+    OFF_CGROUP_NODE,
+    OFF_NODE_NAME,
+    OFF_TASK_PID,
+    OFF_PID_LEVEL,
+    OFF_PID_NUMBERS,
+    OFF_UPID_NS,
+    OFF_PID_NS_FIRST,
 );
 
 /// The `struct file` of the program being executed.
@@ -134,50 +167,119 @@ pub unsafe fn file_path(file: *const u8, buf: *mut [u8; PATH_CAPACITY]) -> i64 {
     }
 }
 
-/// Calls `visit` with the inode of `file` and of each directory above it, until
-/// it returns `true`. Returns `false` if the walk could not be completed.
+/// Calls `visit` with the inode of `file` and of each directory above it. Returns `false`
+/// if the walk could not be completed.
+///
+/// Meanwhile, `is_covered` is 1 for a directory that something is mounted on which hides
+/// it, so that its owner and mode do not matter, and otherwise zero.
 ///
 /// At the root of a filesystem, the walk continues with the directory it is
 /// mounted on. Unlike a path, this does not depend on the caller's root
 /// directory, and it finds all the parents of a directory that is bind mounted.
+///
+/// # Safety
+///
+/// `is_covered` must be in a map, so that the verifier does not follow its value, and
+/// writable.
 #[inline(always)]
-pub fn visit_ancestors(file: *const u8, mut visit: impl FnMut(InodeAddress) -> bool) -> bool {
+pub unsafe fn visit_ancestors(
+    file: *const u8,
+    is_covered: *mut u32,
+    mut visit: impl FnMut(InodeAddress),
+) -> bool {
     // The hook runs in an RCU read-side critical section, so dentries and
     // mounts are not freed during the walk.
     let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
-    let Some(mut dentry) = field::<*const u8>(path, &OFF_PATH_DENTRY) else {
-        return false;
-    };
+    let mut dentry = pointer(path, &OFF_PATH_DENTRY);
     let Some(mut mount) = file_mount(file) else {
         return false;
     };
+    // SAFETY: the caller vouches for the pointer.
+    unsafe { *is_covered = 0 };
     for _ in 0..MAX_DIRECTORY_DEPTH {
-        let Some(inode) = field(dentry, &OFF_DENTRY_INODE) else {
+        let inode = pointer(dentry, &OFF_DENTRY_INODE);
+        if inode.is_null() {
             return false;
-        };
-        if visit(inode) {
-            return true;
         }
-        let Some(parent) = field(dentry, &OFF_DENTRY_PARENT) else {
-            return false;
-        };
+        visit(inode as InodeAddress);
+        let parent = pointer(dentry, &OFF_DENTRY_PARENT);
         if parent != dentry {
             dentry = parent;
+            // SAFETY: as above.
+            unsafe { *is_covered = 0 };
             continue;
         }
-        let Some(parent_mount) = field(mount, &OFF_MOUNT_PARENT) else {
-            return false;
-        };
+        let parent_mount = pointer(mount, &OFF_MOUNT_PARENT);
         if parent_mount == mount {
             return true;
         }
-        let Some(mount_point) = field(mount, &OFF_MOUNT_POINT) else {
+        if parent_mount.is_null() {
             return false;
-        };
-        dentry = mount_point;
+        }
+        // A user can mount FUSE on a directory of their own, and decides what it shows.
+        // SAFETY: as above.
+        unsafe { *is_covered = u32::from(!is_on_fuse(dentry)) };
+        dentry = pointer(mount, &OFF_MOUNT_POINT);
         mount = parent_mount;
     }
     false
+}
+
+/// Whether the filesystem of a dentry has the type `fuse` or `fuseblk`. Also `true` if this
+/// cannot be found out.
+#[inline(always)]
+fn is_on_fuse(dentry: *const u8) -> bool {
+    let superblock = pointer(dentry, &OFF_DENTRY_SB);
+    let kind = pointer(superblock, &OFF_SB_TYPE);
+    let name = pointer(kind, &OFF_FSTYPE_NAME);
+    // SAFETY: the helper fails cleanly on invalid addresses.
+    let Ok(name) = (unsafe { bpf_probe_read_kernel(name.cast::<[u8; 8]>()) }) else {
+        return true;
+    };
+    let name = u64::from_le_bytes(name);
+    let fuse = u64::from_le_bytes(*b"fuse\0\0\0\0");
+    name & 0xff_ffff_ffff == fuse || name == u64::from_le_bytes(*b"fuseblk\0")
+}
+
+/// Not zero if anyone but root can write to a file or directory, or change who can. Also
+/// if this cannot be found out.
+#[inline(always)]
+pub fn writable_by_others(inode: InodeAddress) -> u32 {
+    const GROUP_AND_OTHERS_WRITE: u16 = 0o022;
+    let inode = inode as *const u8;
+    let (mut owner, mut mode) = (u32::MAX, u16::MAX);
+    // SAFETY: both are writable, and the helper fails cleanly on invalid addresses.
+    let failed = unsafe {
+        bpf_probe_read_kernel_raw(
+            (&raw mut owner).cast(),
+            size_of::<u32>() as u32,
+            inode.wrapping_add(OFF_INODE_UID.load() as usize).cast(),
+        ) | bpf_probe_read_kernel_raw(
+            (&raw mut mode).cast(),
+            size_of::<u16>() as u32,
+            inode.wrapping_add(OFF_INODE_MODE.load() as usize).cast(),
+        )
+    };
+    owner | u32::from(mode & GROUP_AND_OTHERS_WRITE) | failed as u32
+}
+
+/// The number and generation of an inode, which tell it from an earlier one that had the
+/// same address.
+#[inline(always)]
+pub fn inode_number(inode: InodeAddress) -> (u64, u32) {
+    let inode = inode as *const u8;
+    (
+        field(inode, &OFF_INODE_NUMBER).unwrap_or(0),
+        field(inode, &OFF_INODE_GENERATION).unwrap_or(0),
+    )
+}
+
+/// Whether a `struct iattr` changes the owner, mode or size of a file.
+#[inline(always)]
+pub fn changes_owner_mode_or_size(attributes: *const u8) -> bool {
+    // ATTR_MODE, ATTR_UID, ATTR_GID and ATTR_SIZE.
+    const CHANGES: u32 = 0b1111;
+    field(attributes, &OFF_IATTR_VALID).unwrap_or(CHANGES) & CHANGES != 0
 }
 
 /// The `struct mount` that `file` was opened through.
@@ -226,6 +328,13 @@ pub fn file_dentry(file: *const u8) -> Option<*const u8> {
     path_dentry(file.wrapping_add(OFF_FILE_PATH.load() as usize))
 }
 
+/// The same for a program that is being executed, or null.
+#[inline(always)]
+pub fn program_dentry(file: *const u8) -> *const u8 {
+    let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
+    pointer(path, &OFF_PATH_DENTRY)
+}
+
 /// The `struct dentry` of a `struct path`.
 #[inline(always)]
 pub fn path_dentry(path: *const u8) -> Option<*const u8> {
@@ -242,6 +351,16 @@ pub fn mount_point(file: *const u8) -> Option<*const u8> {
         return None;
     }
     field(mount, &OFF_MOUNT_POINT)
+}
+
+/// Whether `file` itself was mounted on another one, and so can have another name than its
+/// path.
+#[inline(always)]
+pub fn is_mounted_file(file: *const u8, dentry: *const u8) -> bool {
+    let path = file.wrapping_add(OFF_FILE_PATH.load() as usize);
+    let root = field(path, &OFF_PATH_MNT)
+        .and_then(|mount: *const u8| field::<*const u8>(mount, &OFF_VFSMOUNT_ROOT));
+    root.is_none_or(|root| root == dentry)
 }
 
 /// Where the current process can mount something.
@@ -348,27 +467,40 @@ pub fn dentry_inode(dentry: *const u8) -> Option<InodeAddress> {
     field(dentry, &OFF_DENTRY_INODE).filter(|&inode| inode != 0)
 }
 
-/// The directory that contains a dentry, or `None` at the root of the filesystem.
+/// Inode of the directory that contains a dentry, or zero at the root of the filesystem.
 #[inline(always)]
-pub fn dentry_parent(dentry: *const u8) -> Option<*const u8> {
-    field(dentry, &OFF_DENTRY_PARENT).filter(|&parent| parent != dentry)
+pub fn directory_of(dentry: *const u8) -> InodeAddress {
+    let parent = pointer(dentry, &OFF_DENTRY_PARENT);
+    if parent == dentry {
+        return 0;
+    }
+    pointer(parent, &OFF_DENTRY_INODE) as InodeAddress
 }
 
+/// Where the name of a dentry is, or null.
 #[inline(always)]
-fn dentry_name(dentry: *const u8) -> Option<*const u8> {
-    field(
+pub fn name_of(dentry: *const u8) -> *const u8 {
+    pointer(
         dentry.wrapping_add(OFF_DENTRY_NAME.load() as usize),
         &OFF_QSTR_NAME,
     )
 }
 
+/// The inode of a dentry, or zero, and the directory that contains it. At the root of the
+/// filesystem, this is the dentry itself.
+#[inline(always)]
+pub fn inode_and_parent(dentry: *const u8) -> (InodeAddress, *const u8) {
+    (
+        pointer(dentry, &OFF_DENTRY_INODE) as InodeAddress,
+        pointer(dentry, &OFF_DENTRY_PARENT),
+    )
+}
+
 /// Writes the name of a dentry to `name`, cut to its size and with a final NUL.
-/// The rest of `name` does not change.
+/// The rest of `name` does not change. If `dentry` is null, all of it is cleared.
 #[inline(always)]
 pub fn read_name(dentry: *const u8, name: &mut [u8; FILE_NAME_LEN]) -> bool {
-    let Some(source) = dentry_name(dentry) else {
-        return false;
-    };
+    let source = name_of(dentry);
     // SAFETY: `name` has this size, and the helper fails cleanly on a bad source.
     unsafe {
         bpf_probe_read_kernel_str(
@@ -399,17 +531,16 @@ pub unsafe fn names(mut dentry: *const u8, buf: *mut [u8; EVENT_PATH_LEN]) -> Op
     let mut len = 0_usize;
     let mut complete = false;
     for _ in 0..MAX_NAMES {
-        let Some(parent) = dentry_parent(dentry) else {
+        let parent = pointer(dentry, &OFF_DENTRY_PARENT);
+        if parent == dentry {
             complete = true;
             break;
-        };
+        }
         // One more name and the last NUL must fit.
         if len >= EVENT_PATH_LEN - NAME_CAPACITY {
             break;
         }
-        let Some(name) = dentry_name(dentry) else {
-            break;
-        };
+        let name = name_of(dentry);
         // SAFETY: the length was checked above.
         let written = unsafe {
             bpf_probe_read_kernel_str(
@@ -431,18 +562,121 @@ pub unsafe fn names(mut dentry: *const u8, buf: *mut [u8; EVENT_PATH_LEN]) -> Op
     complete.then_some(len as u32)
 }
 
-/// Inode of the file the current process was started from.
-#[inline(always)]
-pub fn current_executable() -> Option<InodeAddress> {
-    executable(current_task())
-}
-
 /// Inode of the file that the process of a `struct task_struct` was started from.
 #[inline(always)]
 pub fn executable(task: *const u8) -> Option<InodeAddress> {
     let mm = field(task, &OFF_TASK_MM)?;
     let exe = field(mm, &OFF_MM_EXE_FILE)?;
     file_inode(exe)
+}
+
+/// The process that created the process of `task`, or adopted it.
+#[inline(always)]
+pub fn parent_of(task: *const u8) -> Option<*const u8> {
+    field(task, &OFF_TASK_PARENT)
+}
+
+/// The ID of a process, as the host sees it.
+#[inline(always)]
+pub fn process_id(task: *const u8) -> u32 {
+    field(task, &OFF_TASK_TGID).unwrap_or(0)
+}
+
+/// The first process of the PID namespace of `task`, or `None` if that is the namespace of
+/// the host. The address is zero if this process has ended.
+#[inline(always)]
+pub fn first_of_pid_namespace(task: *const u8) -> Option<TaskAddress> {
+    let pid: *const u8 = field(task, &OFF_TASK_PID)?;
+    let level: u32 = field(pid, &OFF_PID_LEVEL)?;
+    if level == 0 {
+        return None;
+    }
+    if level > MAX_PID_LEVEL {
+        return Some(0);
+    }
+    // One `struct upid` for each namespace, starting with that of the host.
+    const UPID_LEN: usize = 16;
+    let numbers = pid.wrapping_add(OFF_PID_NUMBERS.load() as usize);
+    let upid = numbers.wrapping_add(level as usize * UPID_LEN);
+    let namespace: Option<*const u8> = field(upid, &OFF_UPID_NS);
+    let first = namespace.and_then(|namespace| field(namespace, &OFF_PID_NS_FIRST));
+    Some(first.unwrap_or(0))
+}
+
+/// Finds the unit of `task`: the outermost control group above it whose name ends with
+/// `.service`. Users can create others below their own `user@UID.service`, but not above.
+///
+/// Returns the address of the name, zero if the process is in no unit, or `None` if this
+/// cannot be found out.
+///
+/// # Safety
+///
+/// `buffer` must be writable.
+#[inline(always)]
+pub unsafe fn unit_name(task: *const u8, buffer: *mut [u8; UNIT_BUFFER_LEN]) -> Option<u64> {
+    const SUFFIX: &[u8; 8] = b".service";
+    let groups: *const u8 = field(task, &OFF_TASK_CGROUPS)?;
+    let group: *const u8 = field(groups, &OFF_CSS_SET_CGROUP)?;
+    // `struct cgroup` starts with the structure that links to its parent.
+    let mut state = group.wrapping_add(OFF_CGROUP_CSS.load() as usize);
+    let mut found = 0;
+    for _ in 0..MAX_CGROUPS {
+        let group = state.wrapping_sub(OFF_CGROUP_CSS.load() as usize);
+        let node: *const u8 = field(group, &OFF_CGROUP_NODE)?;
+        let name: u64 = field(node, &OFF_NODE_NAME)?;
+        // SAFETY: `buffer` is large enough.
+        let len = unsafe { read_string(buffer.cast(), NAME_CAPACITY as u32, name) };
+        // With the NUL, and at least one more character.
+        if len > SUFFIX.len() as i64 + 1 && len <= NAME_CAPACITY as i64 {
+            // Without this, the compiler drops the mask, which the verifier needs.
+            let start = core::hint::black_box(len as usize - SUFFIX.len() - 1);
+            // SAFETY: with the mask, the last byte is still in the buffer.
+            let end = unsafe {
+                let end = buffer.cast::<u8>().add(start & (NAME_CAPACITY - 1));
+                end.cast::<[u8; 8]>().read_volatile()
+            };
+            if u64::from_ne_bytes(end) == u64::from_ne_bytes(*SUFFIX) {
+                found = name;
+            }
+        }
+        let parent: *const u8 = field(state, &OFF_CSS_PARENT)?;
+        if parent.is_null() {
+            return Some(found);
+        }
+        state = parent;
+    }
+    None
+}
+
+/// Clears a key of a map, which must consist of whole words, and where zero is valid.
+///
+/// The compiler would call a function that does this byte by byte, and the verifier would
+/// have to follow that each time.
+///
+/// # Safety
+///
+/// `T` must be one of the types in `torju_common` that are keys.
+#[inline(always)]
+pub unsafe fn clear<T>(key: &mut MaybeUninit<T>) -> &mut T {
+    let words = key.as_mut_ptr().cast::<u64>();
+    for i in 0..size_of::<T>() / 8 {
+        // SAFETY: in bounds. Volatile, so that this does not become a call.
+        unsafe { words.add(i).write_volatile(0) };
+    }
+    // SAFETY: every word was written, and the caller vouches for the type.
+    unsafe { key.assume_init_mut() }
+}
+
+/// Copies a string of the kernel, cut to `size` with its final NUL. Returns the length with
+/// the NUL, or an error, which is negative.
+///
+/// # Safety
+///
+/// `to` must be writable for `size` bytes.
+#[inline(always)]
+pub unsafe fn read_string(to: *mut u8, size: u32, from: u64) -> i64 {
+    // SAFETY: the caller vouches for `to`, and the helper fails cleanly on a bad source.
+    unsafe { bpf_probe_read_kernel_str(to.cast(), size, from as *const _) }
 }
 
 /// Pid and command name of the current process's parent, or zeros.
@@ -463,9 +697,29 @@ pub fn current_task_address() -> TaskAddress {
 }
 
 #[inline(always)]
-fn current_task() -> *const u8 {
+pub fn current_task() -> *const u8 {
     // SAFETY: no preconditions.
     unsafe { bpf_get_current_task() as *const u8 }
+}
+
+/// Reads a pointer at `offset` from `base`, or null if `base` is not valid.
+///
+/// In loops, this is much better than [`field`]: the verifier has to follow what happens
+/// after a failure as well, for each round.
+#[inline(always)]
+pub fn pointer(base: *const u8, offset: &Global<u64>) -> *const u8 {
+    let mut value: *const u8 = core::ptr::null();
+    let source = base.wrapping_add(offset.load() as usize);
+    // SAFETY: `value` is writable. The helper fails cleanly on invalid addresses, and then
+    // writes zeros.
+    unsafe {
+        bpf_probe_read_kernel_raw(
+            (&raw mut value).cast(),
+            size_of::<*const u8>() as u32,
+            source.cast(),
+        )
+    };
+    value
 }
 
 /// Reads the field at `offset` from `base`.

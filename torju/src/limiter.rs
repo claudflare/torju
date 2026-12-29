@@ -44,6 +44,11 @@ impl Limiter {
         *count <= MAX_EVENTS
     }
 
+    /// Whether nothing was counted in this window.
+    pub fn is_empty(&self) -> bool {
+        self.counts.is_empty()
+    }
+
     /// Starts a new window if it is time to, or if `force` is set. Returns how many
     /// events of each source were not written in the last one.
     pub fn next_window(&mut self, force: bool) -> Vec<(Source, u32)> {

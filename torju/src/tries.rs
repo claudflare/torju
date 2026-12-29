@@ -4,18 +4,17 @@ use std::{collections::BTreeMap, io};
 
 use anyhow::{Context as _, Result, ensure};
 use aya::{
-    Ebpf, Pod,
+    Ebpf,
     maps::{LpmTrie, MapData, MapError, lpm_trie::Key},
 };
-use torju_common::RULE_PATH_LEN;
 
-/// A map of path patterns, in which the longest match wins.
-pub struct Trie<V: Pod> {
-    map: LpmTrie<MapData, [u8; RULE_PATH_LEN], V>,
-    current: BTreeMap<Vec<u8>, V>,
+/// A map of patterns with at most `LEN` bytes, in which the longest match wins.
+pub struct Trie<const LEN: usize> {
+    map: LpmTrie<MapData, [u8; LEN], u32>,
+    current: BTreeMap<Vec<u8>, u32>,
 }
 
-impl<V: Pod + PartialEq> Trie<V> {
+impl<const LEN: usize> Trie<LEN> {
     pub fn new(ebpf: &mut Ebpf, name: &str) -> Result<Self> {
         let map = ebpf
             .take_map(name)
@@ -28,7 +27,7 @@ impl<V: Pod + PartialEq> Trie<V> {
 
     /// Makes `wanted` the only patterns. If one fails, the others are still updated, and
     /// the next call tries again. Returns the first error.
-    pub fn set(&mut self, wanted: BTreeMap<Vec<u8>, V>) -> Result<()> {
+    pub fn set(&mut self, wanted: BTreeMap<Vec<u8>, u32>) -> Result<()> {
         let map = &mut self.map;
         let mut result = Ok(());
         // Remove first, to make room.
@@ -75,9 +74,9 @@ pub fn is_missing(error: &MapError) -> bool {
     }
 }
 
-fn key(pattern: &[u8]) -> Result<Key<[u8; RULE_PATH_LEN]>> {
-    ensure!(pattern.len() <= RULE_PATH_LEN, "a path pattern is too long");
-    let mut data = [0; RULE_PATH_LEN];
+fn key<const LEN: usize>(pattern: &[u8]) -> Result<Key<[u8; LEN]>> {
+    ensure!(pattern.len() <= LEN, "a path pattern is too long");
+    let mut data = [0; LEN];
     data[..pattern.len()].copy_from_slice(pattern);
     Ok(Key::new(pattern.len() as u32 * 8, data))
 }
