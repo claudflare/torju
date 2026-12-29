@@ -77,7 +77,7 @@ directories that are not separate filesystems, and a record of the attempts.
 For Debian 12, Ubuntu 22.04 and newer, on x86-64:
 
 ```sh
-curl -fLO https://github.com/claudflare/torju/releases/latest/download/torju_amd64.deb
+curl -fLO https://github.com/clsouto/torju/releases/latest/download/torju_amd64.deb
 sudo apt install ./torju_amd64.deb
 ```
 
@@ -104,7 +104,7 @@ For RHEL, AlmaLinux and Rocky Linux 9 and 10, and others with glibc 2.34 or
 newer, on x86-64. SELinux can stay on. RHEL 8 is too old.
 
 ```sh
-curl -fLO https://github.com/claudflare/torju/releases/latest/download/torju-x86_64-linux.tar.gz
+curl -fLO https://github.com/clsouto/torju/releases/latest/download/torju-x86_64-linux.tar.gz
 tar -xzf torju-x86_64-linux.tar.gz
 cd torju-x86_64-linux
 
