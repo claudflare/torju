@@ -183,6 +183,7 @@ pub fn run(config: &Config, mut policy: Policy) -> Result<()> {
             "problem: service-files does not work on this kernel: {error:#}"
         ));
     }
+    return_memory();
     output.log(format_args!("protection active"));
     if let Err(error) = notify_systemd() {
         output.log(format_args!("cannot notify systemd: {error}"));
@@ -429,6 +430,13 @@ fn protect_files(ebpf: &mut Ebpf) -> Result<()> {
         }
     }
     result
+}
+
+/// Gives the memory back that was only needed to load the programs. Reading the types of
+/// the kernel takes about 20 MB, which the allocator would keep.
+fn return_memory() {
+    // SAFETY: no preconditions.
+    unsafe { libc::malloc_trim(0) };
 }
 
 /// Tells systemd that the machine is now protected, see `sd_notify(3)`. Until

@@ -11,6 +11,7 @@ project follows [Semantic Versioning](https://semver.org).
 - What Torju blocks now fails with "Permission denied" (`EACCES`) instead of "Operation not
   permitted" (`EPERM`). Node.js throws the latter as an exception where applications do not
   expect one, when they start a program.
+- Torju uses less than half the memory. It kept what it had only needed for its start.
 
 ## [0.3.1] - 2026-12-28
 
