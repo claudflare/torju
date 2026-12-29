@@ -26,7 +26,7 @@ use torju_common::{
 
 use crate::kernel::MountScope;
 
-const EPERM: i32 = 1;
+const EACCES: i32 = 13;
 const EAGAIN: i32 = 11;
 
 /// Position of the class that a thread is about to get in a `SERVICE_TASKS` value.
@@ -172,7 +172,7 @@ pub fn bprm_check_security(ctx: LsmContext) -> i32 {
     };
 
     if rule.action == ACTION_BLOCK {
-        -EPERM
+        -EACCES
     } else {
         0
     }
@@ -613,7 +613,7 @@ fn deny_or_report(dentry: *const u8, kind: u32) -> i32 {
                 kernel::names(dentry, &raw mut (*event).path).unwrap_or(PATH_LEN_UNKNOWN);
         }
     });
-    if action == ACTION_BLOCK { -EPERM } else { 0 }
+    if action == ACTION_BLOCK { -EACCES } else { 0 }
 }
 
 /// Whether services must not change `dentry`, or something that contains it.

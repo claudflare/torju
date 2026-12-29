@@ -9,8 +9,8 @@
                  └► protected files ───────┼─► PROTECTED_* (hash maps)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
-                                           │   bprm_check_security ─► allow / EPERM
-                                           │   file_open, inode_*  ─► allow / EPERM
+                                           │   bprm_check_security ─► allow / EACCES
+                                           │   file_open, inode_*  ─► allow / EACCES
                                            │        │
  JSON lines ◄── event loop ◄───────────────┼── EVENTS (ring buffer)
 ```

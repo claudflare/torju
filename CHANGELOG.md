@@ -6,6 +6,12 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+### Changed
+
+- What Torju blocks now fails with "Permission denied" (`EACCES`) instead of "Operation not
+  permitted" (`EPERM`). Node.js throws the latter as an exception where applications do not
+  expect one, when they start a program.
+
 ## [0.3.1] - 2026-12-28
 
 **If you use Linux 7.4, update soon:** `service-files` does not work there with older

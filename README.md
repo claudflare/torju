@@ -131,7 +131,7 @@ sudo systemctl restart torju
 
 ```console
 $ cp /usr/bin/true /tmp/dropped && /tmp/dropped
-bash: /tmp/dropped: Operation not permitted
+bash: /tmp/dropped: Permission denied
 $ sudo journalctl -u torju -o cat -n 1
 {"time":"2026-12-25T09:30:00.000Z","event":"exec","action":"block","rule":"world-writable-dirs","path":"/tmp/dropped","path_truncated":false,"pid":4242,"comm":"bash","ppid":4200,"parent_comm":"bash","uid":1000,"gid":1000}
 ```

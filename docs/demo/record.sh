@@ -45,7 +45,7 @@ for line in lines[lines.index("@begin") + 1 : lines.index("@end")]:
             show(character, 0.014)
         show("\r\n", 0.5)
     else:
-        colour = "\x1b[33m" if "not permitted" in line or line.startswith(("block", "alert")) else ""
+        colour = "\x1b[33m" if "Permission denied" in line or line.startswith(("block", "alert")) else ""
         show(f"{colour}{line}\x1b[0m\r\n", 0.5)
 show("", 4)
 show("", 0)

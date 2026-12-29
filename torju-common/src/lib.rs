@@ -27,7 +27,7 @@ pub const ACTION_NONE: u32 = 0;
 pub const ACTION_ALLOW: u32 = 1;
 /// Let the execution through and report it.
 pub const ACTION_ALERT: u32 = 2;
-/// Deny the execution with `EPERM` and report it.
+/// Deny the execution with `EACCES` and report it.
 pub const ACTION_BLOCK: u32 = 3;
 
 /// The rule does not apply to callers marked in the `TRUSTED_CALLERS` map.
