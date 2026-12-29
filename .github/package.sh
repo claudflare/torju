@@ -58,12 +58,12 @@ cat >"$root/DEBIAN/control" <<EOF
 Package: torju
 Version: ${version/-/\~}
 Architecture: amd64
-Maintainer: claudflare <42270395+claudflare@users.noreply.github.com>
+Maintainer: clsouto <42270395+clsouto@users.noreply.github.com>
 Installed-Size: $(du -sk --exclude=DEBIAN "$root" | cut -f1)
 Depends: libc6 (>= 2.34), libgcc-s1
 Section: admin
 Priority: optional
-Homepage: https://github.com/claudflare/torju
+Homepage: https://github.com/clsouto/torju
 Description: light eBPF-based EDR for servers that blocks by default
  Refuses to run programs from temporary directories and from memory, and
  restricts what web servers, PHP and applications can start. The decision is

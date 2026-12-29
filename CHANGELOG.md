@@ -163,7 +163,7 @@ that use an IMA policy may not boot.
 ## [0.1.0] - 2026-12-25
 
 The first release. It is at an early stage: try it on a test machine first, and
-read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threat-model.md#known-gaps).
+read the [known gaps](https://github.com/clsouto/torju/blob/v0.1.0/docs/threat-model.md#known-gaps).
 
 ### Added
 
@@ -178,10 +178,10 @@ read the [known gaps](https://github.com/claudflare/torju/blob/v0.1.0/docs/threa
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/claudflare/torju/compare/v0.3.1...HEAD
-[0.3.1]: https://github.com/claudflare/torju/compare/v0.3.0...v0.3.1
-[0.3.0]: https://github.com/claudflare/torju/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/claudflare/torju/compare/v0.1.2...v0.2.0
-[0.1.2]: https://github.com/claudflare/torju/compare/v0.1.1...v0.1.2
-[0.1.1]: https://github.com/claudflare/torju/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/claudflare/torju/releases/tag/v0.1.0
+[Unreleased]: https://github.com/clsouto/torju/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/clsouto/torju/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/clsouto/torju/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/clsouto/torju/compare/v0.1.2...v0.2.0
+[0.1.2]: https://github.com/clsouto/torju/compare/v0.1.1...v0.1.2
+[0.1.1]: https://github.com/clsouto/torju/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/clsouto/torju/releases/tag/v0.1.0
