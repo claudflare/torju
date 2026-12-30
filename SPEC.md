@@ -1,6 +1,6 @@
 # Spec: Torju guards exposed services
 
-Status: agreed scope, not implemented. Based on version 0.3.1 (`origin/main`).
+Status: 0.4 is implemented, 0.5 is not. Based on version 0.3.1.
 Delivered as 0.4 and 0.5, see [Releases](#releases). [Step 0](#step-0-what-was-confirmed) has
 confirmed the design in prototypes.
 

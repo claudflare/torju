@@ -6,12 +6,62 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
+Torju now guards **services that are exposed to the network**, with everything they start, and
+leaves the rest of the machine alone. It can limit any systemd service to the programs that it needs.
+
+**The configuration of 0.3 is not used any more.** If you have not changed it, the package replaces
+it. If you keep a file that you have changed, only the defaults apply, and Torju says so.
+[The new one](README.md#configuration) has three keys. If you had `service-shells = "block"`, use
+`mode = "enforce"` for your web server and PHP.
+
+### No longer protected
+
+- **Programs in `/tmp`, `/var/tmp`, `/dev/shm` and in memory that no guarded service has started.**
+  Administrators, installers, builds and cron jobs can start them again. The same goes for programs whose place
+  cannot be determined.
+- **Web servers and PHP in containers.**
+- **Applications on Node.js and Java**, until you name their systemd service in the configuration.
+- Your own rules for paths (`[[rule]]`), and your own lists of tools, shells, services and files.
+
+### Added
+
+- Name a systemd service in the configuration to guard it from its start, in one of the
+  modes `learn`, `basic`, `enforce` and `off`. With `enforce`, it can only start its own program
+  and what `allow` lists. What systemd itself starts for it always runs. SSH, user sessions and
+  container runtimes are never guarded.
+- `allow` and `allow-write` for exceptions, for each service. The kernel checks at every start that
+  only root can change an allowed program.
+- The log says what to add to the configuration to allow something that was blocked.
+- Torju notices changes of the configuration by itself, without a restart. A file with a mistake
+  is rejected, and the last valid one stays in use, also after a restart.
+- `torju check FILE` checks a file before it is installed. It warns about names of services that do not
+  exist, and about programs that others than root can change.
+- Events have the new fields `service` and `mode`, and there is a new rule, `not-allowed`.
+- Guarded services cannot change the files of Torju, or the programs that they may start.
+- Linux 5.14 (AlmaLinux 9), 5.15 and 6.8 are tested for each change, and systemd 249, 252, 255 and 257.
+
 ### Changed
 
 - What Torju blocks now fails with "Permission denied" (`EACCES`) instead of "Operation not
   permitted" (`EPERM`). Node.js throws the latter as an exception where applications do not
   expect one, when they start a program.
-- Torju uses less than half the memory. It kept what it had only needed for its start.
+- What is only reported is reported once for each service and program, until Torju starts again.
+- Torju uses about a third of the memory. It kept what it had only needed for its start.
+- Changed programs, links and directories are noticed at once instead of every two seconds.
+- `purge` also deletes `/var/lib/torju`, which holds a copy of the last valid configuration.
+
+### Removed
+
+- `[builtin]`, `[services]` and `[[rule]]`, with `trusted-runtimes` and `service-apps`. Container
+  runtimes are not restricted any more, so they need no exception.
+
+### Fixed
+
+- Events about files on a filesystem that was just mounted could show an incomplete path.
+- A version of PHP that was just installed in a new directory, as from Remi's repository, was only
+  guarded after its next restart.
 
 ## [0.3.1] - 2026-12-28
 
@@ -185,7 +235,8 @@ read the [known gaps](https://github.com/clsouto/torju/blob/v0.1.0/docs/threat-m
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/clsouto/torju/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/clsouto/torju/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/clsouto/torju/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/clsouto/torju/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/clsouto/torju/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/clsouto/torju/compare/v0.1.2...v0.2.0
