@@ -20,6 +20,7 @@ use crate::{
     mounts::Mounts,
     output::printable,
     policy::Rules,
+    processes::MAX_LAUNCH_AGE,
     services::Lists,
     state::{self, Units, suggestion},
     units::{self, Unit, is_template, short_name},
@@ -319,6 +320,20 @@ pub fn explain(
     format!("{what}. If this is legitimate, {}", entry("allow-write"))
 }
 
+/// The same for a command that systemd took too long to start, see [`Found::slow`].
+///
+/// [`Found::slow`]: crate::processes::Found::slow
+pub fn explain_slow_start(event: &Event, path: &str, name: &str) -> String {
+    let (short, rule) = (short_name(name), rule_name(event.rule));
+    format!(
+        "{short} was not allowed to start {path} ({rule}). systemd was already starting this \
+         command when Torju began to guard {short}, and took more than {} seconds. After that, \
+         Torju cannot tell it apart from an attack, and checks it like any other program. Start \
+         {short} again in a few seconds: then it does not matter how long systemd takes",
+        MAX_LAUNCH_AGE.as_secs()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use torju_common::{
@@ -496,5 +511,8 @@ mod tests {
             &mut Mounts::default(),
         );
         assert!(text.ends_with("PHP in ssh: it runs sshd"), "{text}");
+        let text = explain_slow_start(&event, &env, "php8.4-fpm.service");
+        assert!(text.contains("took more than 90 seconds"), "{text}");
+        assert!(text.contains("Start php8.4-fpm again"), "{text}");
     }
 }

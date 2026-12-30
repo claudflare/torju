@@ -24,8 +24,16 @@ if [ $version -ge 257 ]; then
 else
     echo "skip  PrivatePIDs=yes: systemd $version does not have it"
 fi
+# These take longer than the agent waits.
+sed 's/4\.5625/95/' /etc/pam.d/slow >/etc/pam.d/late
+late=(late)
+unit late PAMName=late TimeoutStartSec=infinity
+if [ $version -ge 257 ]; then
+    unit late-private PAMName=late TimeoutStartSec=infinity PrivatePIDs=yes KillSignal=SIGKILL
+    late+=(late-private)
+fi
 systemctl daemon-reload
-for name in "${names[@]}"; do section $name enforce; done >$config
+for name in "${names[@]}" "${late[@]}"; do section $name enforce; done >$config
 
 # Usage: launch [COMMAND]...     (runs the command while systemd is about to start the units)
 launch() {
@@ -47,11 +55,29 @@ for name in "${names[@]}"; do allowed "$name: it starts, and starts a program" h
 systemctl stop "${names[@]}"
 
 echo "== the agent starts in between"
+systemctl start --no-block "${late[@]}"
+late_since=$SECONDS
 launch start
 for name in "${names[@]}"; do
     allowed "$name: what systemd starts runs" has $name.command ran
     allowed "$name: it is guarded" has $name.id 126
 done
 allowed "prepared: ExecStartPre= too" has prepared.pre ran
+
+echo "== more than 90 seconds"
+for name in "${late[@]}"; do allowed "$name: nothing has started yet" [ ! -e $work/$name.command ]; done
+sleep $((100 - (SECONDS - late_since)))
+for name in "${late[@]}"; do
+    denied "$name: its command is checked" test -e $work/$name.command
+    reported "$name: the log says why" "$name was not allowed to start .*/bash \\(service-shells\\)\\. systemd was already starting this command .* took more than 90 seconds"
+done
+sed -i 's/ 95$/ 4.5625/' /etc/pam.d/late
+sleep 7
+systemctl start --no-block "${late[@]}"
+sleep 7
+for name in "${late[@]}"; do
+    allowed "$name: it can start again, although this is slow" has $name.command ran
+    allowed "$name: it is guarded" has $name.id 126
+done
 
 finish

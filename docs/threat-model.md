@@ -75,9 +75,13 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   90 seconds after Torju has started or the service was named, or a little later if systemd does not
   answer. The other way
   round, if systemd really takes that long to start a service, its command is checked like any
-  other.
+  other. The log says so if it is blocked.
+- A service that was running before Torju can hide from it with a chain of processes that only start the
+  next one, or in a control group with a path of more than 4096 bytes. Torju warns about the second, and if new
+  threads keep appearing, but not always about the first. Restarting the service after Torju has started closes this.
 - Whoever can create processes very quickly can keep systemd so busy that it starts Torju late, or not
-  at all until that ends. Without Torju, nothing is guarded.
+  at all until that ends. With many threads that come and go, they can also delay the start of Torju itself by some
+  seconds. Without Torju, nothing is guarded.
 - A web server that was just installed is guarded once the agent has noticed it, usually within
   milliseconds. One that starts before that is found afterwards.
 - A web server in a container that shares the PID namespace of the host (`--pid=host`) cannot be

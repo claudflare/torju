@@ -106,13 +106,18 @@ asks again.
 
 ### Services that are already running
 
-They are found in `/proc`, by their program, their name or their control group, with their descendants. The
-agent calls `getpgid` on each of their threads while a program is attached to the `task_getpgid` hook,
-which receives the thread and marks it. The agent has no direct way to learn the
-address of a thread in the kernel. A process can create another one before it is marked
-itself, so the agent repeats this until it finds no more. If it marks a process that is
-just creating another one, `sched_process_fork` passes the mark on. That program is
-removed again after the start.
+They are found in `/proc`, by their program, their name or their control group, with their
+descendants. The agent calls `getpgid` on each of their threads while a program is attached to
+the `task_getpgid` hook, which receives the thread and marks it. The agent has no direct way to
+learn the address of a thread in the kernel. If it marks a process that is just creating another
+one, `sched_process_fork` passes the mark on. That program is removed again after the start.
+
+A process can create another one before it is marked itself, so the agent repeats this until it
+finds no more several times in a row. Before it is done with a process, it asks about all threads
+again, because one that calls `execve` takes over the ID of the first one. Whoever creates new
+ones all the time could keep the agent busy, so the number of repetitions is limited, and so is
+the time for the threads of all processes together, to about five seconds. If a limit for threads
+is reached, the log says that some may not be guarded.
 
 Systemd may be about to start a command at that moment. Marking that process would check the
 command, which must always run. So the agent leaves it to the kernel side, and looks again for up to a

@@ -11,8 +11,8 @@ use std::{
 use anyhow::{Context as _, Result};
 use aya::{Ebpf, maps::Array, programs::tp_btf::BtfTracePointLinkId};
 use torju_common::{
-    ACTION_BLOCK, Event, FILE_NAME_LEN, MODE_NONE, MODE_OFF, NO_DEVICE, NO_SERVICE, RULE_PATH_LEN,
-    RULE_WORLD_WRITABLE_DIRS, UNKNOWN_SERVICE,
+    ACTION_BLOCK, EVENT_EXEC, Event, FILE_NAME_LEN, MODE_NONE, MODE_OFF, NO_DEVICE, NO_SERVICE,
+    RULE_PATH_LEN, RULE_WORLD_WRITABLE_DIRS, ServiceNumber, UNKNOWN_SERVICE,
 };
 
 use crate::{
@@ -120,6 +120,10 @@ pub struct Guard {
     /// Their units, with the first time that each had any, and how many scans in a row have found
     /// none since.
     launching: BTreeMap<String, (Instant, u32)>,
+    /// Services of which systemd took too long to start a command, see [`Found::slow`].
+    ///
+    /// [`Found::slow`]: processes::Found::slow
+    slow: BTreeSet<ServiceNumber>,
     /// Whether running processes may be missing, because systemd did not answer.
     is_incomplete: bool,
     /// The rules in use.
@@ -167,6 +171,7 @@ impl Guard {
             ask_again: None,
             scan_again: None,
             launching: BTreeMap::new(),
+            slow: BTreeSet::new(),
             is_incomplete: false,
             applied: BTreeMap::new(),
             directories: BTreeSet::new(),
@@ -369,8 +374,18 @@ impl Guard {
         };
         let record = Record::new(event, service.as_deref(), &mut self.mounts);
         if event.action == ACTION_BLOCK {
-            let explained = format!("{} {} {}", event.rule, event.service, record.path);
-            if self.is_first(explained) {
+            let is_slow = self.is_slow_start(event);
+            let mut explained = format!("{} {} {}", event.rule, event.service, record.path);
+            if is_slow {
+                // Whoever looks for the reason of a failed start finds it at that start.
+                explained += &format!(" {}", event.pid);
+            }
+            if !self.is_first(explained) {
+                // It was explained before.
+            } else if let Some(name) = service.as_deref().filter(|_| is_slow) {
+                let text = review::explain_slow_start(event, &record.path, name);
+                output.log(format_args!("{text}"));
+            } else {
                 let is_visible = event.device == NO_DEVICE || self.mounts.is_visible(event.device);
                 let rules = service.as_ref().and_then(|name| self.applied.get(name));
                 let rules = rules.cloned().unwrap_or_default();
@@ -390,6 +405,13 @@ impl Guard {
             }
         }
         record.to_json()
+    }
+
+    /// Whether this is the command of a unit that systemd took too long to start.
+    fn is_slow_start(&self, event: &Event) -> bool {
+        // Until the command starts, systemd names the process after it, in parentheses. Usually, it
+        // is not guarded yet.
+        event.kind == EVENT_EXEC && event.comm[0] == b'(' && self.slow.contains(&event.service)
     }
 
     /// Reads the configuration again, and asks systemd about everything.
@@ -692,6 +714,7 @@ impl Guard {
         for unit in found.launching.iter().cloned() {
             self.launching.entry(unit).or_insert((start, 0)).1 = 0;
         }
+        self.slow.extend(&found.slow);
         if is_first || found.has_new || found.is_incomplete || !found.failed.is_empty() {
             self.report_running(&found, output);
         }
@@ -719,7 +742,8 @@ impl Guard {
         for (&number, count) in &found.failed {
             let name = self.numbers.name(number).unwrap_or("a web server");
             problems.push(format!(
-                "{count} processes of {:?} are not guarded, because there are too many threads",
+                "{count} processes of {:?} are not guarded, because there are too many threads \
+                 or another security module refused access to them",
                 short_name(name)
             ));
         }

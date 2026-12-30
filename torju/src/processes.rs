@@ -39,6 +39,10 @@ const MAX_ATTEMPTS: usize = 100;
 /// seen now and then.
 const MAX_THREAD_ATTEMPTS: usize = 2000;
 
+/// How long that may take for all processes together. After that, each gets [`MAX_ATTEMPTS`]. A
+/// service could otherwise keep the agent from guarding the others.
+const MAX_THREAD_TIME: Duration = Duration::from_secs(5);
+
 /// How often in a row there must be nothing new. The kernel leaves out a thread that is just ending,
 /// although the one that it has created follows it in the list.
 const COMPLETE_ATTEMPTS: usize = 6;
@@ -101,6 +105,9 @@ pub struct Found {
     /// Units of which systemd is still starting some, so that these are not guarded yet. A service
     /// can imitate this for a while, so they have to be looked at again.
     pub launching: BTreeSet<String>,
+    /// Services with a process that is guarded although systemd may still be starting a command
+    /// with it, because this has taken too long.
+    pub slow: BTreeSet<ServiceNumber>,
 }
 
 /// Lets the kernel side guard the running web servers, PHP and named units, with everything
@@ -139,6 +146,7 @@ pub fn add_running(
         launches: None,
         has_missed: false,
         has_unknown: false,
+        slow: BTreeSet::new(),
     };
     let found = search.add_all(&mut scanner, waits);
     scanner.detach()?;
@@ -206,6 +214,12 @@ fn read(path: String) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
+/// Whether an error of a file in `/proc/PID` means that the process has ended.
+fn has_ended(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || error.raw_os_error() == Some(Errno::SRCH.raw_os_error())
+}
+
 fn processes() -> Result<Vec<i32>> {
     let entries = fs::read_dir("/proc").context("cannot list processes")?;
     let names = entries.flatten().map(|entry| entry.file_name());
@@ -219,6 +233,8 @@ struct Scanner<'a> {
     kernel: &'a mut Kernel,
     map: &'a mut ScanMap,
     link: aya::programs::lsm::LsmLinkId,
+    /// How long it took to follow the threads of all processes so far.
+    thread_time: Duration,
     /// The running web servers and PHP on this machine.
     executables: Vec<InodeAddress>,
 }
@@ -237,6 +253,7 @@ impl<'a> Scanner<'a> {
             kernel,
             map,
             link,
+            thread_time: Duration::ZERO,
             executables,
         })
     }
@@ -267,37 +284,63 @@ impl<'a> Scanner<'a> {
 
     /// Returns whether any thread of the process did not have this mark before.
     fn add_threads(&mut self, pid: i32, mark: Mark) -> Result<Added> {
+        let start = Instant::now();
+        let added = self.follow_threads(pid, mark, start);
+        self.thread_time += start.elapsed();
+        added
+    }
+
+    fn follow_threads(&mut self, pid: i32, mark: Mark, start: Instant) -> Result<Added> {
         let mut any = Added::Nothing;
         let mut seen = HashSet::new();
         let mut without_new = 0;
         // A thread that is not guarded yet can create others too.
         for attempt in 1.. {
-            // Errors only mean that the process or thread has ended.
-            let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
-                break;
+            let threads = match fs::read_dir(format!("/proc/{pid}/task")) {
+                Ok(threads) => threads,
+                Err(error) if has_ended(&error) => break,
+                Err(error) => return Err(error).context("cannot list threads"),
             };
             let threads = threads.flatten().map(|thread| thread.file_name());
             let threads: Vec<i32> = threads.filter_map(|id| id.to_str()?.parse().ok()).collect();
-            let mut added = false;
-            // The last ones are the newest. They may only exist for a moment.
-            for &thread in threads.iter().rev().filter(|id| !seen.contains(*id)) {
-                match self.scan_living(thread, mark)?.map(|scan| scan.outcome) {
-                    Some(SCAN_FAILED) => return Ok(Added::Failed),
-                    Some(outcome) => added |= outcome == SCAN_ADDED,
-                    // It can have created another one that was not listed yet.
-                    None => added = true,
+            let mut is_complete = true;
+            // Usually, only new ones have no mark. But an ID that was seen can belong to another
+            // thread by now: one that calls `execve` takes over that of the first thread. So
+            // before this ends, it asks about all of them.
+            for is_seen in [false, true] {
+                if !is_complete {
+                    break;
+                }
+                // The last ones are the newest. They may only exist for a moment.
+                let threads = threads.iter().rev();
+                for &thread in threads.filter(|id| seen.contains(*id) == is_seen) {
+                    match self.scan_living(thread, mark)?.map(|scan| scan.outcome) {
+                        Some(SCAN_FAILED) => return Ok(Added::Failed),
+                        Some(SCAN_ADDED) => {
+                            any = Added::Some;
+                            is_complete = false;
+                        }
+                        Some(_) => {}
+                        // It can have created another one that was not listed yet.
+                        None => {
+                            if any == Added::Nothing {
+                                any = Added::Unknown;
+                            }
+                            is_complete = false;
+                        }
+                    }
                 }
             }
-            if added {
-                any = Added::Some;
-                without_new = 0;
-            } else {
+            if is_complete {
                 without_new += 1;
                 if without_new == COMPLETE_ATTEMPTS {
                     break;
                 }
+            } else {
+                without_new = 0;
             }
-            if attempt == MAX_THREAD_ATTEMPTS {
+            let has_time = self.thread_time + start.elapsed() < MAX_THREAD_TIME;
+            if attempt >= MAX_THREAD_ATTEMPTS || attempt >= MAX_ATTEMPTS && !has_time {
                 return Ok(Added::Incomplete);
             }
             // The IDs of the others can be used again.
@@ -320,17 +363,23 @@ impl<'a> Scanner<'a> {
         };
         self.map.set(0, &request, 0)?;
         // The call itself is the message to the kernel side.
-        let answer = Pid::from_raw(thread).map(|id| getpgid(Some(id)));
-        if matches!(answer, None | Some(Err(Errno::SRCH))) {
-            return Ok(None);
+        match Pid::from_raw(thread).map(|id| getpgid(Some(id))) {
+            None | Some(Err(Errno::SRCH)) => Ok(None),
+            Some(Ok(_)) => Ok(Some(self.map.get(&0, 0)?)),
+            // Another security module has refused it, so the kernel side was not asked.
+            Some(Err(_)) => Ok(Some(TaskScan {
+                outcome: SCAN_FAILED,
+                ..TaskScan::default()
+            })),
         }
-        Ok(Some(self.map.get(&0, 0)?))
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Added {
     Nothing,
+    /// A thread has ended before it was asked. What it has started may have no mark.
+    Unknown,
     Some,
     /// The same, but there may be more threads.
     Incomplete,
@@ -358,6 +407,8 @@ struct Search<'a> {
     has_missed: bool,
     /// Whether nothing shows to which unit some process belongs.
     has_unknown: bool,
+    /// See [`Found::slow`].
+    slow: BTreeSet<ServiceNumber>,
 }
 
 struct Launch {
@@ -418,6 +469,7 @@ impl Search<'_> {
             is_incomplete: is_incomplete || self.has_unknown || any(Added::Incomplete),
             has_new: any(Added::Some),
             launching: self.launching.drain(..).map(|launch| launch.unit).collect(),
+            slow: std::mem::take(&mut self.slow),
             ..Found::default()
         };
         for (service, outcome) in outcomes.into_values() {
@@ -448,12 +500,17 @@ impl Search<'_> {
             // If it has ended before it got the mark, what it started has none either.
             let is_gone =
                 outcome == Added::Nothing && fs::read(format!("/proc/{pid}/cgroup")).is_err();
-            any_added |= matches!(outcome, Added::Some | Added::Incomplete) || is_gone;
+            any_added |= !matches!(outcome, Added::Nothing | Added::Failed) || is_gone;
             outcomes.insert(pid, (mark.service, outcome));
             Ok(())
         };
         let mut new = Vec::new();
-        for pid in processes()? {
+        let mut pids = processes()?;
+        if pass > 0 {
+            // The newest ones are usually the last, and may only exist for a moment.
+            pids.reverse();
+        }
+        for pid in pids {
             if let Some(process) = self.processes.get_mut(&pid) {
                 process.pass = pass;
                 continue;
@@ -469,7 +526,7 @@ impl Search<'_> {
             let Some(own) = self.mark_for(pid, stat, scanner)? else {
                 continue;
             };
-            // Parents are usually listed first.
+            // In the first pass, parents are usually listed first. The rest follows below.
             let inherited = self.processes.get(&parent).map(|parent| parent.mark);
             let mark = stricter(own, inherited.unwrap_or_default());
             let process = Process { parent, mark, pass };
@@ -529,18 +586,19 @@ impl Search<'_> {
         if let Some(named) = named
             && scan.is_launching != 0
             && !is_guarded
-            && named.can_launch
-            && age < MAX_LAUNCH_AGE
             // With `PrivatePIDs=yes`, the parent is also about to start it.
             && !self.processes.get(&parent).is_some_and(|parent| parent.mark.state != 0)
             && !self.is_imitation(pid)
         {
-            self.launching.push(Launch {
-                pid,
-                parent,
-                unit: named.unit.clone(),
-            });
-            return Ok(None);
+            if named.can_launch && age < MAX_LAUNCH_AGE {
+                self.launching.push(Launch {
+                    pid,
+                    parent,
+                    unit: named.unit.clone(),
+                });
+                return Ok(None);
+            }
+            self.slow.insert(named.number);
         }
         // A process can change its name, and a file can be replaced by an
         // upgrade. So check both.
