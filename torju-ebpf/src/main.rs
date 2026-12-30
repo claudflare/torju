@@ -88,7 +88,7 @@ struct Found {
     is_known: u32,
     /// Used by [`kernel::visit_ancestors`].
     is_covered: u32,
-    /// `EVENT_IS_UNSAFE` or zero.
+    /// `EVENT_IS_*` flags.
     flags: u32,
 }
 
@@ -656,6 +656,7 @@ unsafe fn judge(file: *const u8, dentry: *const u8, scratch: *mut Scratch) {
             return;
         }
         (*found).report = REPORT_ONCE;
+        (*found).flags |= EVENT_IS_ONCE;
         let seen = &raw mut (*scratch).seen;
         (*seen).service = service;
         (*seen).kind = EVENT_EXEC;

@@ -276,6 +276,14 @@ as_other "for i in {1..5200}; do echo job >$long-a; [ \$((i % 100)) != 0 ] || re
 as_other "echo job >/etc/cron.d/short"
 logged "event for a short name after many long ones" '"action":"alert","rule":"service-files".*/etc/cron.d/short"'
 rm $long-* /etc/cron.d/short
+# The same for programs: more of them in 30 seconds than are written for one rule and user.
+program=/srv/$(printf 'p%.0s' $(seq 70))
+cp /usr/bin/true $program; cp /usr/bin/true /srv/short
+as_other "for i in {1..1500}; do $program; [ \$((i % 100)) != 0 ] || read -rt 0.1 <> <(:); done"
+as_other /srv/short
+logged "event for a program with a long name" '"event":"exec","action":"alert","rule":"not-allowed","service":"other".*"path":"/srv/pp'
+logged "event for a short name after many programs with a long one" '"event":"exec","action":"alert","rule":"not-allowed","service":"other".*"path":"/srv/short"'
+rm $program /srv/short
 denied "cron job without a named service" as_service "echo job >/etc/cron.d/evil"
 
 echo "== the files of Torju"

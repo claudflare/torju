@@ -155,27 +155,29 @@ impl FilePolicy {
         }
         // In several groups, the first counts.
         let mut seen = HashSet::new();
-        for program in groups.iter().flat_map(|places| &places.programs) {
-            let name = program.to_string();
-            if !seen.insert(name.clone()) {
-                continue;
+        for places in groups {
+            for program in &places.programs {
+                let name = program.to_string();
+                if !seen.insert(name.clone()) {
+                    continue;
+                }
+                let mut protected = Protected::default();
+                protected.add_entry(program.clone(), NAME_PROTECTED | NAME_OF_PROGRAM);
+                protected.add_existing(&name, INODE_PROTECTED | INODE_IS_PROGRAM);
+                located.push((name.clone(), limit.apply(&name, protected)));
             }
-            let mut protected = Protected::default();
-            protected.add_entry(program.clone(), NAME_PROTECTED | NAME_OF_PROGRAM);
-            protected.add_existing(&name, INODE_PROTECTED | INODE_IS_PROGRAM);
-            located.push((name.clone(), limit.apply(&name, protected)));
-        }
-        for writable in groups.iter().flat_map(|places| &places.writable) {
-            let mut protected = Protected::default();
-            let (label, path) = match writable {
-                Writable::Whole(path) => (format!("allow-write {path}"), path),
-                Writable::Named(place) => (format!("allow-write in {place}"), &place.directory),
-            };
-            if !seen.insert(label.clone()) {
-                continue;
+            for writable in &places.writable {
+                let mut protected = Protected::default();
+                let (label, path) = match writable {
+                    Writable::Whole(path) => (format!("allow-write {path}"), path),
+                    Writable::Named(place) => (format!("allow-write in {place}"), &place.directory),
+                };
+                if !seen.insert(label.clone()) {
+                    continue;
+                }
+                protected.existing.insert(path.clone(), INODE_HAS_ALLOWED);
+                located.push((label, limit.apply(path, protected)));
             }
-            protected.existing.insert(path.clone(), INODE_HAS_ALLOWED);
-            located.push((label, limit.apply(path, protected)));
         }
         located
     }
@@ -500,19 +502,22 @@ mod tests {
     #[test]
     fn what_is_in_use_comes_first() {
         let machine = Machine::new("files-in-use");
-        let places = |first: usize, last: &str| {
+        let places = |first: usize, last_name: &str| {
             let deep = |i| machine.path(&format!("{i:03}/{}", "d/".repeat(40)));
             let programs = (first..first + 60).map(|i| place(deep(i), "x"));
-            let last = place(machine.path(""), last);
+            let last = place(machine.path(""), last_name);
             let programs: BTreeSet<Place> = programs.chain([last]).collect();
             for program in &programs {
                 fs::create_dir_all(&program.directory).unwrap();
             }
-            let writable = [Writable::Named(place(deep(first), "x"))].into();
+            // More than there is room for after the last program that fits.
+            let own = |i| machine.path(&format!("writable-{last_name}/{i}/"));
+            let writable = (0..60).map(|i| Writable::Named(place(own(i), "x")));
+            let writable = writable.collect();
             Places { programs, writable }
         };
         let policy = policy(&machine, &[]);
-        let (old, new) = (places(100, "z"), places(0, "z"));
+        let (old, new) = (places(100, "old"), places(0, "new"));
         assert!(policy.left_out(&old).is_empty() && policy.left_out(&new).is_empty());
         let located = policy.locate(&[&old, &new]);
         let left_out: Vec<&String> = located
@@ -521,7 +526,14 @@ mod tests {
             .map(|(name, _)| name)
             .collect();
         assert!(!left_out.is_empty());
-        let is_old = |name: &str| old.programs.iter().any(|old| old.to_string() == name);
+        let is_old = |name: &str| {
+            name.contains("writable-old") || old.programs.iter().any(|old| old.to_string() == name)
+        };
+        assert!(
+            located
+                .iter()
+                .any(|(name, _)| name.contains("writable-old"))
+        );
         assert!(!left_out.iter().any(|name| is_old(name)), "{left_out:?}");
     }
 
