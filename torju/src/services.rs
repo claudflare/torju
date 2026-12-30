@@ -7,6 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
+    os::unix::fs::MetadataExt as _,
     path::Path,
 };
 
@@ -310,10 +311,15 @@ impl Lists {
                     .into_iter()
                     .map(|dir| format!("{dir}{part}"))
                     .partition(|dir| Path::new(dir).is_dir());
-                // A package can create the directories one after the other.
-                let missing = missing.into_iter().take(MAX_EXPANDED);
+                // A package can create the directories one after the other. But some are for
+                // logs or other data, and change all the time.
+                let is_for_programs = |dir: &String| {
+                    let above = dir.strip_suffix(part).unwrap_or(dir);
+                    !is_for_data(Path::new(above))
+                };
+                let missing = missing.into_iter().filter(is_for_programs);
                 self.directories
-                    .extend(missing.map(|dir| format!("{dir}/")));
+                    .extend(missing.take(MAX_EXPANDED).map(|dir| format!("{dir}/")));
                 found = self.limited(entry, existing);
             }
             expanded.extend(found.into_iter().map(|dir| format!("{dir}/{name}")));
@@ -413,8 +419,18 @@ impl Dirs {
     }
 }
 
+/// Whether a directory belongs to someone else than the one that contains it, or anyone can write
+/// to it.
+fn is_for_data(dir: &Path) -> bool {
+    let owner = |path: &Path| fs::metadata(path).ok().map(|found| found.uid());
+    let is_open = fs::metadata(dir).is_ok_and(|found| found.mode() & 0o002 != 0);
+    is_open || dir.parent().is_some_and(|above| owner(above) != owner(dir))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
     use super::*;
     use crate::paths::tests::Machine;
 
@@ -519,6 +535,8 @@ mod tests {
         let programs = ["php81/sbin/php-fpm", "php82/sbin/php-fpm"].map(|name| machine.file(name));
         machine.dir("php83/sbin");
         machine.dir("php84");
+        machine.dir("tmp");
+        fs::set_permissions(machine.path("tmp"), fs::Permissions::from_mode(0o1777)).unwrap();
         let lists = look_up(&machine, [&["*/sbin/php-fpm"], &[], &[], &[], &[]]);
         assert_eq!(lists.web, programs.into());
         // Not installed yet, or being upgraded.
@@ -526,6 +544,8 @@ mod tests {
         assert!(lists.directories.contains(&machine.path("")));
         // The rest can follow later.
         assert!(lists.directories.contains(&machine.path("php84/sbin/")));
+        // This is no place for programs.
+        assert!(!lists.directories.contains(&machine.path("tmp/sbin/")));
     }
 
     #[test]
