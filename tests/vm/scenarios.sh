@@ -120,6 +120,7 @@ if runs default; then
 
 echo "== administrators, without a configuration"
 start
+allowed "the memory of the agent is not merged into huge pages" grep -qx "THP_enabled:.0" /proc/$agent/status
 administration
 nothing_logged "nothing is reported"
 

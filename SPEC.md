@@ -682,6 +682,8 @@ same run.
 - `systemctl status` shows both kinds of memory together: about 32 MB at these limits, on a machine with 16 GB.
 - While it starts, the agent needs more for under a second: about 32 MB in the process, to read the types of the
   kernel. Afterwards, it must return that memory (`malloc_trim`), and must not keep the types.
+- Where the kernel uses huge pages for every program (`always`, as on AlmaLinux 9), it would merge the memory of the
+  agent into pages of 2 MB after a while: 12 to 13 MB in all. The agent therefore opts out (`PR_SET_THP_DISABLE`).
 - [ ] No measurable CPU time when idle.
 
 ### Correct

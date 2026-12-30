@@ -17,6 +17,7 @@ use aya::maps::{MapData, PerCpuArray, RingBuf};
 use rustix::{
     event::{PollFd, PollFlags, poll},
     process::{Resource, Rlimit, getrlimit, setrlimit},
+    thread::disable_transparent_huge_pages,
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
 use torju_common::ACTION_ALERT;
@@ -64,6 +65,11 @@ pub fn run(config: &Path) -> Result<()> {
     if units::has_old_control_groups() {
         output.log(format_args!("warning: {}", units::OLD_CONTROL_GROUPS));
     }
+
+    // Where they are used for every program, as on AlmaLinux, the kernel merges the few
+    // pages that the agent uses into some of 2 MB each, up to 6 MB more. If this fails,
+    // the agent only takes more memory.
+    let _ = disable_transparent_huge_pages(true);
 
     let stop = Arc::new(AtomicBool::new(false));
     // Also ends the wait for events, even if the signal comes just before it.
