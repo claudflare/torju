@@ -10,7 +10,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 all_versions=(249 252 255 257)
-all_parts=(updates containers nspawn namespaces apps php apache abuse asking boot)
+all_parts=(updates containers nspawn namespaces starting apps php apache abuse asking boot)
 versions=()
 parts=()
 for argument in "$@"; do

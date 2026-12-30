@@ -33,6 +33,7 @@ all=(
     "php-fpm php.sh $php/root fpm"
     "config-rejected config.sh rejected"
     "config-unreadable config.sh unreadable"
+    "config-writing config.sh writing"
     "config-missing config.sh missing"
     "config-systemd config.sh systemd"
     "config-warnings config.sh warnings"

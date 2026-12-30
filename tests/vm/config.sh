@@ -2,7 +2,7 @@
 # Checks that a mistake in the configuration never silently weakens the protection: each case
 # in the table of docs/architecture.md, on a change and at the start.
 #
-# Usage: config.sh TORJU_BINARY [change|unreadable|rejected|missing|systemd|warnings|kills|kills-again|order]
+# Usage: config.sh TORJU_BINARY [change|writing|unreadable|rejected|missing|systemd|warnings|kills|kills-again|order]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -87,6 +87,54 @@ for entry in "${rejected[@]}"; do
     denied "$name: torju check" "$torju" check
 done
 stop
+
+fi
+if runs writing; then
+
+echo "== a file that is still being written"
+printf '%s\n' "$valid" | configure
+start
+# As a slow copy, whose first part alone would be valid.
+exec 4>$config
+printf '[service.web]\nmode = "enforce"\n' >&4
+sleep 1
+allowed "the first part does not count" enforced
+printf 'allow = ["/usr/bin/true", "/usr/bin/id"]\n[service.shop]\nmode = "enforce"\n' >&4
+exec 4>&-
+reported "the whole file does" 'the configuration was changed'
+allowed "its program" in_web /usr/bin/id
+allowed "it was read once" [ "$(reactions)" = 1 ]
+
+echo "== directories that change without a pause"
+# The agent watches this one, because of the built-in list.
+for i in 1 2 3; do
+    python3 -c '
+import os, sys
+path = "/usr/local/bin/noise" + sys.argv[1]
+while True:
+    os.close(os.open(path, os.O_CREAT | os.O_WRONLY))
+    os.unlink(path)' $i &
+    noise+=($!)
+done
+sleep 1
+printf '%s\n' "$valid" | configure
+allowed "a new configuration applies" enforced
+denied "event: a program that is not allowed" in_web /usr/bin/who
+logged "event" '"action":"block",.*"path":"/usr/bin/who"'
+ticks() { awk '{ print $14 + $15 }' /proc/$agent/stat; }
+before=$(ticks)
+sleep 2
+used=$((($(ticks) - before) / 2))
+echo "      the agent uses $used % of a CPU"
+allowed "it leaves most of the time to others" [ $used -lt 60 ]
+stop_time() { local since=$(date +%s%N); stop; echo $((($(date +%s%N) - since) / 1000000)); }
+stop_time >$work/busy
+kill "${noise[@]}"
+start
+stop_time >$work/idle
+# The kernel takes about 0.1 s for each program that is detached.
+echo "      it took $(<$work/busy) ms to stop, and $(<$work/idle) ms without these changes"
+allowed "it still stops" [ $(<$work/busy) -lt $(($(<$work/idle) + 5000)) ]
 
 fi
 if runs unreadable; then
