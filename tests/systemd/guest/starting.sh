@@ -40,6 +40,50 @@ agent=yes
 allowed "every service is guarded, $rounds times ${#names[@]} services" [ $bad = 0 ]
 allowed "all of them could start" [ $failed = 0 ]
 
+echo "== they start after systemd was asked, and before the agent guards"
+# Only the agent sees this systemctl, which takes a second longer to answer.
+systemctl=$(readlink -f "$(command -v systemctl)")
+cp $systemctl /opt/systemctl
+printf '#!/bin/sh\n/opt/systemctl "$@"\nstatus=$?\nsleep 1.0625\nexit $status\n' >/opt/slow-answer
+printf '#!/bin/sh\nexit 1\n' >/opt/no-answer
+chmod 755 /opt/slow-answer /opt/no-answer
+# Usage: systemctl_of_agent [PROGRAM]
+systemctl_of_agent() {
+    local file=/etc/systemd/system/torju.service.d/systemctl.conf
+    mkdir -p ${file%/*}
+    if [ $# = 0 ]; then unlink $file; else printf '[Service]\nBindReadOnlyPaths=%s:%s\n' $1 $systemctl >$file; fi
+    systemctl daemon-reload
+}
+# systemd has answered, and the agent waits for the end of that script.
+is_waiting() { for _ in $(seq 150); do pgrep -f 'sleep 1\.0625' >/dev/null && return; sleep 0.02; done; return 1; }
+app quick
+[ $version -lt 257 ] || app private PrivatePIDs=yes
+quick=quick
+[ $version -lt 257 ] || quick="quick private"
+systemctl stop torju
+for name in $quick app1; do section $name enforce; done >$config
+systemctl_of_agent /opt/slow-answer
+systemctl start --no-block torju
+allowed "the agent asks" is_waiting
+for name in $quick; do allowed "$name: start" ready $name start; done
+allowed "the agent does not guard yet" [ "$(systemctl is-active torju)" = activating ]
+for name in $quick; do allowed "control: $name: not yet" ask $name /usr/bin/id; done
+systemctl start torju
+for name in $quick; do denied "$name: it is guarded" ask $name /usr/bin/id; done
+echo "== the same with a new section"
+section app1 enforce | configure
+systemctl stop $quick
+unlink $config
+sleep 3
+for name in $quick app1; do section $name enforce; done >$config.new && mv $config.new $config
+allowed "the agent asks" is_waiting
+for name in $quick; do allowed "$name: start" ready $name start; done
+sleep 3
+for name in $quick; do denied "$name: it is guarded" ask $name /usr/bin/id; done
+systemctl_of_agent
+for name in "${names[@]}" io _named; do section $name enforce; done >$config
+systemctl restart torju
+
 echo "== names that systemd changes for the control group"
 for name in io _named; do
     allowed "$name: its control group has another name" [ -d /sys/fs/cgroup/system.slice/_$name.service ]
@@ -54,9 +98,9 @@ stop
 if [ $version -ge 257 ]; then
     mkdir /out
     cp /bin/bash /usr/local/sbin/nginx
-    printf '[Service]\nPrivatePIDs=yes\nExecStart=%s private\n' $tests/loop.sh | service private
+    printf '[Service]\nPrivatePIDs=yes\nExecStart=%s private\n' $tests/loop.sh | service loop
     systemctl daemon-reload
-    systemctl start private
+    systemctl start loop
     # The status of the next attempt.
     private() {
         unlink /out/private
@@ -68,13 +112,7 @@ if [ $version -ge 257 ]; then
 else
     echo "skip  PrivatePIDs=yes: systemd $version does not have it"
 fi
-printf '#!/bin/sh\nexit 1\n' >/opt/no-answer
-chmod 755 /opt/no-answer
-systemctl=$(readlink -f "$(command -v systemctl)")
-# Only the agent sees it.
-mkdir -p /etc/systemd/system/torju.service.d
-printf '[Service]\nBindReadOnlyPaths=/opt/no-answer:%s\n' $systemctl >/etc/systemd/system/torju.service.d/no-answer.conf
-systemctl daemon-reload
+systemctl_of_agent /opt/no-answer
 # The agent writes it again once systemd has answered.
 unlink /var/lib/torju/config.toml
 start

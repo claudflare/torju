@@ -85,6 +85,16 @@ pub fn of_process(cgroup: &str) -> (Option<&str>, &str) {
     )
 }
 
+/// Whether a control group belongs to a unit of the systemd that runs as PID 1: there are only
+/// slices above those. A container can have units with the same names.
+pub fn is_of_system(cgroup: &str) -> bool {
+    let mut above = cgroup
+        .split('/')
+        .filter(|name| !name.is_empty())
+        .take_while(|name| !name.ends_with(SUFFIX));
+    above.all(|name| name.ends_with(".slice"))
+}
+
 /// Whether this is the name of a template. No unit has it, only those made from it, such as
 /// `getty@tty1.service`.
 pub fn is_template(name: &str) -> bool {
@@ -284,6 +294,19 @@ ActiveState=inactive
         assert_eq!(unit("nginx.service"), "nginx.service");
         assert_eq!(unit("_io.service"), "io.service");
         assert_eq!(unit("__x.service"), "_x.service");
+    }
+
+    #[test]
+    fn units_of_containers_are_others() {
+        assert!(is_of_system("/system.slice/web.service"));
+        assert!(is_of_system(
+            "/system.slice/system-web.slice/web@1.service/x"
+        ));
+        assert!(is_of_system("/web.service"));
+        assert!(!is_of_system(
+            "/system.slice/docker-1.scope/system.slice/web.service"
+        ));
+        assert!(!is_of_system("/docker/1/system.slice/web.service"));
     }
 
     #[test]

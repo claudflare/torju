@@ -3,7 +3,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs, io,
+    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -30,7 +30,7 @@ use crate::{
     processes::{self, Found, Named, ScanMap},
     review::{self, Machine, Review},
     services::{Lists, writable_places},
-    state::{self, Source, Units},
+    state::{self, Source, Text, Units},
     tries::Trie,
     units::{self, short_name},
     watch::{Changes, Watcher},
@@ -93,7 +93,7 @@ pub struct Guard {
     config_path: PathBuf,
     copy_path: PathBuf,
     /// What the file contained when it was read the last time, or why that failed.
-    text: Result<String, io::ErrorKind>,
+    text: Text,
     /// Whether it was valid, but could not be used.
     has_failed: bool,
     /// The configuration in use.
@@ -171,7 +171,7 @@ impl Guard {
     pub fn start(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) -> Result<()> {
         self.look_up(output);
         self.text = self.current_text();
-        let file = state::read(&self.config_path);
+        let file = state::parse(&self.config_path, &self.text);
         let copy = state::read_copy(&self.copy_path);
         let copied = copy.as_ref().ok().and_then(Option::as_ref);
         let units = self.ask_all(state::names(file.as_ref().ok(), copied), watcher, output);
@@ -203,6 +203,10 @@ impl Guard {
     pub fn update(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
         let before = self.guarded();
         if work.changes.config || work.changes.units {
+            // systemd can read the unit files again while someone writes this file.
+            if work.changes.config || self.is_file_complete() {
+                self.text = self.current_text();
+            }
             self.reload(watcher, output);
         } else {
             if work.changes.files {
@@ -262,8 +266,8 @@ impl Guard {
         !matches!(age, Ok(Ok(age)) if age < SETTLED)
     }
 
-    fn current_text(&self) -> Result<String, io::ErrorKind> {
-        fs::read_to_string(&self.config_path).map_err(|error| error.kind())
+    fn current_text(&self) -> Text {
+        state::text(&self.config_path)
     }
 
     /// Removes what is not needed any more. Returns how long to wait before calling this
@@ -340,8 +344,8 @@ impl Guard {
             let explained = format!("{} {} {}", event.rule, event.service, record.path);
             if self.is_first(explained) {
                 let is_visible = event.device == NO_DEVICE || self.mounts.is_visible(event.device);
-                let programs = service.as_ref().and_then(|name| self.applied.get(name));
-                let programs = programs.map(|rules| rules.programs.clone());
+                let rules = service.as_ref().and_then(|name| self.applied.get(name));
+                let rules = rules.cloned().unwrap_or_default();
                 let section = service
                     .as_ref()
                     .and_then(|name| self.config.services.get(name));
@@ -350,7 +354,7 @@ impl Guard {
                     &record.path,
                     is_visible,
                     service.as_deref().map(|name| (name, section)),
-                    &programs.unwrap_or_default(),
+                    &rules,
                     ROOT,
                     &mut self.mounts,
                 );
@@ -371,9 +375,8 @@ impl Guard {
     }
 
     fn read_and_apply(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) {
-        self.text = self.current_text();
         self.has_failed = false;
-        let file = state::read(&self.config_path);
+        let file = state::parse(&self.config_path, &self.text);
         let mut names = state::names(file.as_ref().ok(), Some(&self.config));
         self.numbers.update();
         names.extend(self.numbers.units().into_iter().map(|(name, _)| name));

@@ -9,7 +9,7 @@ use std::{
     mem::MaybeUninit,
     os::fd::{AsFd as _, AsRawFd as _},
     path::Path,
-    ptr,
+    ptr, thread,
     time::{Duration, Instant},
 };
 
@@ -40,15 +40,28 @@ pub fn output(
     let child =
         spawn(&program, arguments, &input).with_context(|| format!("cannot start {name}"))?;
     drop(input);
+    let start = Instant::now();
     let answer = read(&mut output, timeout);
-    if answer.is_err() {
-        // It has ended already if this fails.
-        let _ = kill_process(child, Signal::KILL);
-    }
+    // After its output, it only has to end.
+    let mut kills = answer.is_err();
     let status = loop {
-        match waitpid(Some(child), WaitOptions::empty()) {
+        if kills {
+            // It has ended already if this fails.
+            let _ = kill_process(child, Signal::KILL);
+        }
+        let options = if kills {
+            WaitOptions::empty()
+        } else {
+            WaitOptions::NOHANG
+        };
+        match waitpid(Some(child), options) {
             Err(rustix::io::Errno::INTR) => {}
-            result => break result?.context("the child process is gone")?.1,
+            Err(error) => return Err(error.into()),
+            Ok(Some((_, status))) => break status,
+            Ok(None) => {
+                kills = start.elapsed() >= timeout;
+                thread::sleep(Duration::from_millis(1));
+            }
         }
     };
     let answer = answer?;
@@ -206,6 +219,10 @@ mod tests {
         let start = Instant::now();
         let error = shell("exec sleep 60", Duration::from_millis(100)).unwrap_err();
         assert!(error.to_string().contains("no answer"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(10));
+        // It has closed its output, but does not end.
+        let start = Instant::now();
+        assert!(shell("exec sleep 60 >&-", Duration::from_millis(100)).is_err());
         assert!(start.elapsed() < Duration::from_secs(10));
     }
 }

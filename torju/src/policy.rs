@@ -31,6 +31,8 @@ pub struct Rules {
     pub mode: u32,
     /// Whether systemd could not say what the unit starts.
     pub is_unknown: bool,
+    /// Why nothing can be allowed for it, if it is never guarded as a whole.
+    pub never_guarded: Option<&'static str>,
     /// What it may start.
     pub programs: BTreeSet<Place>,
     /// What it may change.

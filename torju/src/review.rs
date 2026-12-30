@@ -91,6 +91,7 @@ pub fn review(
         return review;
     }
     if let Some(reason) = never_guarded(name, unit, machine) {
+        review.rules.never_guarded = Some(reason);
         if section.is_some() {
             let text = format!("{short:?} is never guarded: {reason}");
             review.warnings.push(text);
@@ -240,10 +241,11 @@ pub fn explain(
     path: &str,
     is_visible: bool,
     service: Option<(&str, Option<&Service>)>,
-    programs: &BTreeSet<Place>,
+    rules: &Rules,
     trusted_uid: u32,
     mounts: &mut Mounts,
 ) -> String {
+    let programs = &rules.programs;
     let rule = rule_name(event.rule);
     let who = service.map_or("a web server or PHP".to_owned(), |(name, _)| {
         short_name(name).to_owned()
@@ -262,6 +264,11 @@ pub fn explain(
     let short = short_name(name);
     if is_user_session(name) {
         return format!("{what}. It is in a user session, so nothing can be allowed for it");
+    }
+    if let Some(reason) = rules.never_guarded {
+        return format!(
+            "{what}. Nothing can be allowed for a web server or PHP in {short}: {reason}"
+        );
     }
     if !is_visible {
         return format!("{what}. The host does not see this file, so it cannot be allowed");
@@ -435,6 +442,7 @@ mod tests {
         // SAFETY: any bit pattern is a valid event.
         let mut event: Event = unsafe { std::mem::zeroed() };
         event.action = ACTION_BLOCK;
+        let mut rules = Rules::default();
         let mut explain = |kind, rule, path: &str, service| {
             (event.kind, event.rule) = (kind, rule);
             super::explain(
@@ -442,7 +450,7 @@ mod tests {
                 path,
                 true,
                 service,
-                &BTreeSet::new(),
+                &rules,
                 0,
                 &mut Mounts::default(),
             )
@@ -477,5 +485,16 @@ mod tests {
         assert!(!text.contains("allow-write"), "{text}");
         let text = explain(EVENT_EXEC, RULE_SERVICE_TOOLS, &env, None);
         assert!(text.contains("in no unit"), "{text}");
+        rules.never_guarded = Some("it runs sshd");
+        let text = super::explain(
+            &event,
+            &env,
+            true,
+            Some(("ssh.service", None)),
+            &rules,
+            0,
+            &mut Mounts::default(),
+        );
+        assert!(text.ends_with("PHP in ssh: it runs sshd"), "{text}");
     }
 }

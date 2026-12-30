@@ -291,6 +291,7 @@ daemon_reload
 touch /usr/local/bin/something # The agent looks everything up again.
 sleep 1.5
 denied "its link leads to sshd now" it_ran
+logged "event for it" '"action":"block","rule":"not-allowed","service":"app","mode":"enforce","path":"/usr/bin/id"'
 not_reported "it counts as sshd" '"app" is never guarded'
 
 echo "== a unit whose control group has another name"

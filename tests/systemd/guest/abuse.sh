@@ -44,11 +44,10 @@ denied "unit of systemd --user" user_unit
 allowed "nothing ran" [ ! -e $work/user-unit-ran ]
 logged "event for it" '"action":"block","rule":"not-allowed","service":"abuse","mode":"enforce","path":"'"$(readlink -f /usr/bin/touch)"'"'
 if [ -e $executor ]; then
-    ask abuse $executor --version
-    allowed "systemd-executor can be started" [ $? != 13 ]
+    allowed "systemd-executor can be started" ask abuse $executor --version
     logged_before=$(grep -c /usr/bin/id $work/events)
     ask abuse orphan $executor --deserialize 0
-    denied "another program" ask abuse /usr/bin/id
+    denied "the service starts another program after that" ask abuse /usr/bin/id
     allowed "that was the first event for it" [ "$logged_before" = 0 ]
 else
     echo "skip  systemd-executor: systemd $version does not have it"

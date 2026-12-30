@@ -43,9 +43,21 @@ pub type ScanMap = Array<MapData, TaskScan>;
 pub struct Named {
     pub unit: String,
     pub number: ServiceNumber,
-    /// Path of its control group. Empty if it does not run, and `None` if systemd could not
-    /// say. Then the name decides, as in the kernel.
+    /// Path of its control group. Empty if it did not run when systemd was asked, and `None`
+    /// if systemd could not say. Then the name decides, as in the kernel: it can have started
+    /// since.
     pub control_group: Option<String>,
+}
+
+impl Named {
+    /// Whether a process that is not in a container belongs to this unit. `path` is that of
+    /// its control group, and `unit` what the path says.
+    fn contains(&self, unit: Option<&str>, path: &str) -> bool {
+        match self.control_group.as_deref() {
+            Some(group) if !group.is_empty() => is_in(path, group),
+            _ => unit == Some(&self.unit) && units::is_of_system(path),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -403,11 +415,15 @@ impl Search<'_> {
         let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
         let (unit, path) = units::of_process(&cgroup);
         let is_contained = scan.is_contained != 0;
-        let named = self.named.iter().find(|named| match &named.control_group {
-            Some(group) => !group.is_empty() && is_in(path, group),
-            None => !is_contained && unit == Some(&named.unit),
+        let named = self.named.iter().find(|named| {
+            // systemd knows better than the name what belongs to the group of a unit.
+            let is_known = named.control_group.as_ref().is_some_and(|g| !g.is_empty());
+            (is_known || !is_contained) && named.contains(unit, path)
         });
-        if self.waits && named.is_some() && scan.is_launching != 0 && scan.previous.state == 0 {
+        // The other bits only say that the process is the first one of a namespace, or that it
+        // is starting a program.
+        let is_guarded = scan.previous.state & MARK_DEFAULT != 0;
+        if self.waits && named.is_some() && scan.is_launching != 0 && !is_guarded {
             return Ok(None);
         }
         // A process can change its name, and a file can be replaced by an

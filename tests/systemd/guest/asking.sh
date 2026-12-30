@@ -63,7 +63,8 @@ ln -s site.service /etc/systemd/system/other-name.service
 systemctl daemon-reload
 reported "two sections are for one unit" 'two sections are for the service "site"'
 denied "the rules stay" ask site /usr/bin/id
-denied "torju check" "$torju" check
+"$torju" check >$work/check 2>&1
+allowed "torju check says so too" grep -q 'two sections are for the service "site"' $work/check
 unlink /etc/systemd/system/other-name.service
 systemctl daemon-reload
 

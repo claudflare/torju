@@ -73,9 +73,12 @@ section $unit basic | configure
 allowed "it starts" page '/usr/sbin/sshd -f /srv/www/ssh/config'
 allowed "login" login true
 denied "download in this session" login curl --version
-denied "program in /tmp in this session" login 'cp /usr/bin/true /tmp/x && /tmp/x'
+cp /bin/true /tmp/x
+denied "program in /tmp in this session" login /tmp/x
+logged "event for it" '"action":"block","rule":"world-writable-dirs","service":"'$unit'","mode":"basic","path":"/tmp/x"'
 logged "event for it" '"action":"block","rule":"service-tools","service":"'$unit'","mode":"basic","path":"/usr/bin/curl"'
 stop
 allowed "control: without the agent, the download works" login curl --version
+allowed "control: the program in /tmp too" login /tmp/x
 
 finish

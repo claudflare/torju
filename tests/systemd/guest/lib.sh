@@ -74,7 +74,7 @@ for line in open(sys.argv[2]):
     event = json.loads(line)
     if event["service"] == sys.argv[1] and event["action"] == "block" and event["event"] == "exec":
         paths.add(event["path"])
-print("\n".join(sorted(paths)))' "$1" $work/events
+print("\n".join(sorted(paths)))' "$1" $work/events || echo "the events cannot be read"
 }
 # Allows what a service needs, as an administrator would do it: allow what was blocked, and
 # try again. Leaves the list in `programs`.

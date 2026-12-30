@@ -45,17 +45,27 @@ pub enum Source {
     Defaults,
 }
 
+/// The text of a file, or why it cannot be read.
+pub type Text = Result<String, io::ErrorKind>;
+
+/// Reads the text of a file for [`parse`].
+pub fn text(path: &Path) -> Text {
+    fs::read_to_string(path).map_err(|error| error.kind())
+}
+
 /// Reads a file, which must exist.
 pub fn read(path: &Path) -> Result<Config> {
+    parse(path, &text(path))
+}
+
+/// The same with a text that was read before.
+pub fn parse(path: &Path, text: &Text) -> Result<Config> {
     let shown = path.display();
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return Err(anyhow!("{shown} is missing"));
-        }
-        Err(error) => return Err(error).with_context(|| format!("cannot read {shown}")),
-    };
-    Config::parse(&text).with_context(|| format!("{shown} is not valid"))
+    match text {
+        Ok(text) => Config::parse(text).with_context(|| format!("{shown} is not valid")),
+        Err(io::ErrorKind::NotFound) => Err(anyhow!("{shown} is missing")),
+        Err(kind) => Err(io::Error::from(*kind)).with_context(|| format!("cannot read {shown}")),
+    }
 }
 
 /// Reads the copy. `Ok(None)` if there is none yet.

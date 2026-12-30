@@ -325,7 +325,8 @@ for name in shadow sudoers; do echo old >/etc/$name.new && mv -f /etc/$name.new 
 touch /srv/mounted
 mkdir -p /srv/mounted.d /etc/profile.d
 start
-# What the agent opens once, after the start, does not count.
+# What the agent opens once, the first time that it does something, does not count.
+touch /etc/something-else
 sleep 2.5
 watch_opens
 # The agent looks at everything again.

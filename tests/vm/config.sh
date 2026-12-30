@@ -97,6 +97,8 @@ start
 # As a slow copy, whose first part alone would be valid.
 exec 4>$config
 printf '[service.web]\nmode = "enforce"\n' >&4
+# The agent also reads the file when systemd reads the unit files again.
+daemon_reload
 sleep 1
 allowed "the first part does not count" enforced
 printf 'allow = ["/usr/bin/true", "/usr/bin/id"]\n[service.shop]\nmode = "enforce"\n' >&4
@@ -117,6 +119,7 @@ while True:
     noise+=($!)
 done
 sleep 1
+for pid in "${noise[@]}"; do allowed "control: files are created and deleted" kill -0 $pid; done
 printf '%s\n' "$valid" | configure
 allowed "a new configuration applies" enforced
 denied "event: a program that is not allowed" in_web /usr/bin/who

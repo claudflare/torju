@@ -277,6 +277,10 @@ for _ in range(1500):
     try: os.execv('/tmp/x', ['x'])
     except PermissionError: pass" $1
 }
+# The first event of a unit makes the agent ask systemd. Events can be lost meanwhile, but not
+# without a message.
+flood 1002
+sleep 2
 flood 1001
 guarded payload memfd x 2>/dev/null
 logged "event of another rule" '"rule":"memfd"'
@@ -284,6 +288,11 @@ sleep 1
 written=$(grep -c '"uid":1001' $work/events)
 [ $written = 1000 ] && pass "a flood is limited" || fail "a flood is limited ($written events)"
 stop
+written=$(grep -c '"uid":1002' $work/events)
+held_back=$(sed -n 's/^torju: \([0-9]*\) more events of the rule world-writable-dirs by user 1002 .*/\1/p' $work/log)
+lost=$(awk '/events were lost/ { n += $2 } END { print n + 0 }' $work/log)
+[ $((written + held_back + lost)) = 1500 ] && pass "no event is missing without a message" ||
+    fail "no event is missing without a message ($written shown, ${held_back:-0} held back, $lost lost)"
 grep -q '500 more events of the rule world-writable-dirs by user 1001 are not shown' $work/log && pass "the others are counted" || fail "the others are counted"
 
 echo "== nobody reads the events"
