@@ -371,12 +371,12 @@ log >$work/journal
 allowed "the log says why" grep -q 'belongs to a file for Torju 0.3.*Using the built-in defaults' $work/journal
 denied "program in /tmp, web server" web_program
 denied "cron job of a web server" cron_job /usr/local/sbin/nginx
-in_systemd sh -c 'printf "[service.x]\nmode = \"basic\"\n" >/etc/torju/config.toml'
+in_systemd sh -c 'printf "[service.holder]\nmode = \"basic\"\n" >/etc/torju/config.toml'
 allowed "a new file is valid" in_systemd /usr/sbin/torju check
 allowed "another update" installed
 denied "it says something about the file" old_message
 allowed "service" is_active
-allowed "own configuration is kept" in_systemd grep -q 'service.x' /etc/torju/config.toml
+allowed "own configuration is kept" in_systemd grep -q 'service.holder' /etc/torju/config.toml
 allowed "removal" purged
 
 fi

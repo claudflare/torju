@@ -20,6 +20,10 @@ pub const SUFFIX: &str = ".service";
 /// asked to.
 const TIMEOUT: Duration = Duration::from_secs(10);
 
+/// The same for what only makes a warning more helpful. The agent asks this before it protects
+/// anything.
+const SUGGESTION_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Units in one call. The names must fit on a command line.
 const MAX_NAMES: usize = 256;
 
@@ -153,19 +157,19 @@ pub fn ask<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<BTreeMap<Stri
 /// The names of all services that systemd knows, to find what a misspelled one meant.
 pub fn existing() -> Result<Vec<String>> {
     let arguments = ["list-unit-files", "--type=service", "--no-legend"];
-    let answer = run(&arguments).context("cannot ask systemd")?;
+    let answer = run(&arguments, SUGGESTION_TIMEOUT).context("cannot ask systemd")?;
     let names = answer.lines().filter_map(|line| line.split(' ').next());
     Ok(names.map(str::to_owned).collect())
 }
 
 fn show(names: &[&str]) -> Result<String> {
     let arguments = [&["show", "--property", PROPERTIES, "--"], names].concat();
-    run(&arguments)
+    run(&arguments, TIMEOUT)
 }
 
-fn run(arguments: &[&str]) -> Result<String> {
+fn run(arguments: &[&str], timeout: Duration) -> Result<String> {
     let arguments = [&["--no-pager"], arguments].concat();
-    command::output("systemctl", &arguments, DEFAULT_SEARCH_PATH, TIMEOUT)
+    command::output("systemctl", &arguments, DEFAULT_SEARCH_PATH, timeout)
 }
 
 /// Reads the answer: a block for each unit, with an empty line in between. The arguments of a
