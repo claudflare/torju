@@ -199,8 +199,11 @@ static IDENTIFY_COOKIE: Global<u64> = Global::new(0);
 /// This must not be a per-CPU array: LSM programs can be preempted, and another
 /// execution on the same CPU could then replace the path between the moment it
 /// is resolved and the moment it is checked.
+///
+/// Only guarded processes need one, and those that may become so. Half of the memory of all
+/// maps goes here.
 #[map]
-static SCRATCH: HashMap<u64, Scratch> = HashMap::with_max_entries(1024, 0);
+static SCRATCH: HashMap<u64, Scratch> = HashMap::with_max_entries(512, 0);
 
 /// Always zero. `Scratch` is too large for the BPF stack, so new `SCRATCH`
 /// entries are initialised from here.
@@ -992,7 +995,11 @@ pub fn inode_unlink(ctx: LsmContext) -> i32 {
         return previous;
     }
     let dentry = ctx.arg(1);
-    if guard().action == ACTION_NONE || !(is_link_to_protected(dentry) || is_locked(dentry)) {
+    if guard().action == ACTION_NONE {
+        return 0;
+    }
+    let place = Place::of(dentry);
+    if !(place.has_name(dentry, NAME_OF_LINK) || place.is_locked()) {
         return 0;
     }
     deny_or_report(dentry, EVENT_WRITE)
@@ -1007,7 +1014,11 @@ pub fn inode_rmdir(ctx: LsmContext) -> i32 {
         return previous;
     }
     let dentry = ctx.arg(1);
-    if guard().action == ACTION_NONE || !(leads_to_protected(dentry) || is_locked(dentry)) {
+    if guard().action == ACTION_NONE {
+        return 0;
+    }
+    let place = Place::of(dentry);
+    if !(place.flags & DIR_LEADS_TO_PROTECTED != 0 || place.is_locked()) {
         return 0;
     }
     deny_or_report(dentry, EVENT_WRITE)
@@ -1058,10 +1069,12 @@ fn protect_attributes(previous: i32, dentry: *const u8, attributes: *const u8) -
     if previous != 0 {
         return previous;
     }
-    if guard().action == ACTION_NONE
-        || !kernel::changes_owner_mode_or_size(attributes)
-        || !(is_program(dentry) || is_locked(dentry))
-    {
+    if !kernel::changes_owner_mode_or_size(attributes) || guard().action == ACTION_NONE {
+        return 0;
+    }
+    let place = Place::of(dentry);
+    let is_program = place.flags & INODE_IS_PROGRAM != 0 || place.has_name(dentry, NAME_OF_PROGRAM);
+    if !(is_program || place.is_locked()) {
         return 0;
     }
     deny_or_report(dentry, EVENT_WRITE)
@@ -1208,33 +1221,67 @@ fn is_allowed(guard: &Guard, directory: InodeAddress, child: *const u8) -> bool 
     unsafe { ALLOWED_FILES.get(&*key) }.is_some()
 }
 
-/// Whether `dentry` is an allowed program.
-#[inline(always)]
-fn is_program(dentry: *const u8) -> bool {
-    let inode = kernel::dentry_inode(dentry).unwrap_or(0);
-    if inode_flags(inode) & INODE_IS_PROGRAM != 0 {
-        return true;
-    }
-    let directory = kernel::directory_of(dentry);
-    inode_flags(directory) & DIR_HAS_NAMES != 0
-        && protected_name(directory, dentry) & NAME_OF_PROGRAM != 0
+/// What is known about a file or directory and the one that contains it. Each is only looked
+/// up once, because PHP changes and deletes files all the time.
+struct Place {
+    /// `INODE_*` and `DIR_*`.
+    flags: u32,
+    directory: InodeAddress,
+    directory_flags: u32,
+    /// What contains the directory, or null.
+    above: *const u8,
 }
 
-/// Whether `dentry` is a directory that belongs to Torju, or in one.
-#[inline(always)]
-fn is_locked(dentry: *const u8) -> bool {
-    let mut current = dentry;
-    for _ in 0..MAX_DIRECTORY_DEPTH {
-        let (inode, parent) = kernel::inode_and_parent(current);
-        if inode_flags(inode) & INODE_IS_LOCKED != 0 {
+impl Place {
+    #[inline(always)]
+    fn of(dentry: *const u8) -> Self {
+        let (inode, parent) = kernel::inode_and_parent(dentry);
+        let mut place = Self {
+            flags: inode_flags(inode),
+            directory: 0,
+            directory_flags: 0,
+            above: core::ptr::null(),
+        };
+        if parent != dentry {
+            let (directory, above) = kernel::inode_and_parent(parent);
+            place.directory = directory;
+            place.directory_flags = inode_flags(directory);
+            if above != parent {
+                place.above = above;
+            }
+        }
+        place
+    }
+
+    /// Whether `dentry`, which this is about, is listed with one of these `NAME_*` flags.
+    #[inline(always)]
+    fn has_name(&self, dentry: *const u8, flags: u32) -> bool {
+        self.directory_flags & DIR_HAS_NAMES != 0
+            && protected_name(self.directory, dentry) & flags != 0
+    }
+
+    /// Whether this is a directory that belongs to Torju, or in one.
+    #[inline(always)]
+    fn is_locked(&self) -> bool {
+        if (self.flags | self.directory_flags) & INODE_IS_LOCKED != 0 {
             return true;
         }
-        if parent == current {
-            return false;
+        let mut current = self.above;
+        for _ in 0..MAX_DIRECTORY_DEPTH {
+            if current.is_null() {
+                return false;
+            }
+            let (inode, parent) = kernel::inode_and_parent(current);
+            if inode_flags(inode) & INODE_IS_LOCKED != 0 {
+                return true;
+            }
+            if parent == current {
+                return false;
+            }
+            current = parent;
         }
-        current = parent;
+        false
     }
-    false
 }
 
 /// Whether `dentry` is a directory that contains something protected, at any depth.
@@ -1246,18 +1293,14 @@ fn leads_to_protected(dentry: *const u8) -> bool {
 
 #[inline(always)]
 fn inode_flags(inode: InodeAddress) -> u32 {
+    // A file that is about to be created has none yet.
+    if inode == 0 {
+        return 0;
+    }
     // SAFETY: the value is copied.
     unsafe { PROTECTED_INODES.get(&inode) }
         .copied()
         .unwrap_or(0)
-}
-
-/// Whether `dentry` is a symbolic link on the way to something protected.
-#[inline(always)]
-fn is_link_to_protected(dentry: *const u8) -> bool {
-    let directory = kernel::directory_of(dentry);
-    inode_flags(directory) & DIR_HAS_NAMES != 0
-        && protected_name(directory, dentry) & NAME_OF_LINK != 0
 }
 
 /// The `NAME_*` value of `dentry` in `directory`, or zero if it is not listed.
