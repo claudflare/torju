@@ -306,11 +306,15 @@ impl Lists {
                     self.directories.insert(format!("{dir}/"));
                     next.extend(dirs.starting_with(&format!("{dir}/")));
                 }
-                next.retain_mut(|dir| {
-                    dir.push_str(part);
-                    Path::new(dir).is_dir()
-                });
-                found = self.limited(entry, next);
+                let (existing, missing): (Vec<_>, Vec<_>) = next
+                    .into_iter()
+                    .map(|dir| format!("{dir}{part}"))
+                    .partition(|dir| Path::new(dir).is_dir());
+                // A package can create the directories one after the other.
+                let missing = missing.into_iter().take(MAX_EXPANDED);
+                self.directories
+                    .extend(missing.map(|dir| format!("{dir}/")));
+                found = self.limited(entry, existing);
             }
             expanded.extend(found.into_iter().map(|dir| format!("{dir}/{name}")));
         }
@@ -514,11 +518,14 @@ mod tests {
         let machine = Machine::new("glob");
         let programs = ["php81/sbin/php-fpm", "php82/sbin/php-fpm"].map(|name| machine.file(name));
         machine.dir("php83/sbin");
+        machine.dir("php84");
         let lists = look_up(&machine, [&["*/sbin/php-fpm"], &[], &[], &[], &[]]);
         assert_eq!(lists.web, programs.into());
         // Not installed yet, or being upgraded.
         assert!(is_web(&lists, &machine.path("php83/sbin/php-fpm")));
         assert!(lists.directories.contains(&machine.path("")));
+        // The rest can follow later.
+        assert!(lists.directories.contains(&machine.path("php84/sbin/")));
     }
 
     #[test]

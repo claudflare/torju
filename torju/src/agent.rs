@@ -117,6 +117,10 @@ pub fn run(config: &Path) -> Result<()> {
     let mut limiter = Limiter::new();
     let mut reported_losses = 0;
     let mut work = Work::default();
+    // Something can have changed before it was watched.
+    if let Some(watcher) = &mut watcher {
+        work.changes.add(watcher.take_unwatched());
+    }
     let mut last_tick = Instant::now();
     let mut not_before = Instant::now();
     let mut last_update: Option<Instant> = None;

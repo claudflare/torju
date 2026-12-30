@@ -116,9 +116,15 @@ impl Watcher {
         let known: HashSet<i32> = self.files.values().copied().collect();
         let mut files = BTreeMap::new();
         for path in directories {
-            // One that does not exist yet appears in the one above.
-            if let Ok(watch) = inotify::add_watch(&self.inotify, path, MASK) {
-                files.insert(path.clone(), watch);
+            // One that does not exist yet appears in the closest one above that does.
+            for path in path.ancestors() {
+                if files.contains_key(path) {
+                    break;
+                }
+                if let Ok(watch) = inotify::add_watch(&self.inotify, path, MASK) {
+                    files.insert(path.to_owned(), watch);
+                    break;
+                }
             }
         }
         self.files = files;
@@ -154,6 +160,11 @@ impl Watcher {
                 }
             }
         }
+    }
+
+    /// Notes that the files have to be looked up again.
+    pub fn set_unwatched(&mut self) {
+        self.unwatched.files = true;
     }
 
     /// What can have changed before [`Self::set`] started to watch it.
@@ -362,7 +373,15 @@ mod tests {
     fn watched_directories_can_change() {
         let mut setup = Setup::new("watch-files");
         assert!(setup.set(&["a"]));
-        assert!(!setup.set(&["a", "missing"]));
+        assert!(!setup.set(&["a", "a/missing/one"]));
+        // It is noticed at each step.
+        fs::create_dir(setup.path("a/missing")).unwrap();
+        assert!(setup.watcher.read(false).files);
+        assert!(setup.set(&["a", "a/missing/one"]));
+        fs::create_dir(setup.path("a/missing/one")).unwrap();
+        assert!(setup.watcher.read(false).files);
+        assert!(!setup.set(&["a"]));
+        setup.watcher.read(false);
         fs::write(setup.path("a/x"), "").unwrap();
         fs::write(setup.path("b/x"), "").unwrap();
         assert!(setup.watcher.read(false).files);

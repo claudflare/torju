@@ -45,6 +45,9 @@ const EXECUTORS: &[&str] = &[
     "/lib/systemd/systemd-executor",
 ];
 
+/// How often to look everything up again at once while new directories keep appearing.
+const MAX_LOOKUPS: usize = 10;
+
 /// How long to wait before asking systemd again after it did not answer.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 
@@ -185,7 +188,9 @@ impl Guard {
             self.has_failed = true;
             self.warn(output, format!("some rules may not apply: {error:#}"));
         }
-        self.watch(watcher);
+        if self.watch(watcher) {
+            watcher.iter_mut().for_each(Watcher::set_unwatched);
+        }
 
         loader::attach_programs(&mut self.kernel.ebpf, loader::HOOKS)?;
         self.add_private_namespaces(output);
@@ -202,6 +207,7 @@ impl Guard {
     /// Does what is due.
     pub fn update(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
         let before = self.guarded();
+        let web = self.lists.web.clone();
         if work.changes.config || work.changes.units {
             // systemd can read the unit files again while someone writes this file.
             if work.changes.config || self.is_file_complete() {
@@ -221,11 +227,16 @@ impl Guard {
             }
             self.apply_or_warn(output);
         }
-        if self.watch(watcher) {
+        let mut attempts = 0;
+        while self.watch(watcher) {
             // Something can have changed before the new directories were watched.
+            attempts += 1;
+            if attempts == MAX_LOOKUPS {
+                watcher.iter_mut().for_each(Watcher::set_unwatched);
+                break;
+            }
             self.look_up(output);
             self.apply_or_warn(output);
-            self.watch(watcher);
         }
         // Some processes could not be recognised without systemd.
         if self.is_incomplete && self.ask_again.is_none() {
@@ -235,7 +246,9 @@ impl Guard {
             return;
         }
         let is_new = |name: &String| !before.contains(name);
-        if work.scan || self.guarded().iter().any(is_new) {
+        // A web server can start before the agent has seen that it was installed.
+        let has_new_web = !self.lists.web.is_subset(&web);
+        if work.scan || has_new_web || self.guarded().iter().any(is_new) {
             self.add_running(output);
         }
     }

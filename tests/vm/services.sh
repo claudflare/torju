@@ -344,6 +344,16 @@ sleep 1
 for program in "${programs[@]}"; do
     denied "$program" "$program" -c 'curl --version; exit $?'
 done
+# A package creates the directories one after the other.
+new=/opt/remi/php85/root/usr/sbin
+sleep 1
+mkdir /opt/remi/php85
+sleep 1
+mkdir -p $new
+sleep 1
+cp /bin/bash $new/php-fpm
+sleep 1
+denied "a new version" $new/php-fpm -c 'curl --version; exit $?'
 # In a directory that the agent has not seen.
 allowed "the same name elsewhere" cp /bin/bash /srv/nginx
 allowed "is not guarded" /srv/nginx -c 'curl --version; exit $?'
@@ -352,6 +362,12 @@ start
 for program in "${programs[@]}"; do
     denied "$program, at the start" "$program" -c 'curl --version; exit $?'
 done
+rm -rf /opt/plesk
+sleep 1
+mkdir -p /opt/plesk/php/8.5/sbin && cp /bin/bash /opt/plesk/php/8.5/sbin/php-fpm
+waiting /opt/plesk/php/8.5/sbin/php-fpm 'curl --version'
+sleep 1.5
+denied "one that starts at once" it_ran
 stop
 
 fi
