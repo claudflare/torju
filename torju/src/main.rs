@@ -4,6 +4,7 @@ mod agent;
 mod allow;
 mod btf;
 mod check;
+mod command;
 mod config;
 mod event;
 mod files;

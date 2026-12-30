@@ -5,14 +5,12 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read as _,
-    os::fd::AsFd as _,
-    process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use anyhow::{Context as _, Result, bail, ensure};
-use rustix::event::{PollFd, PollFlags, poll};
+use anyhow::{Context as _, Result, ensure};
+
+use crate::command;
 
 /// What every name of a service ends with.
 pub const SUFFIX: &str = ".service";
@@ -129,50 +127,8 @@ fn show(names: &[&str]) -> Result<String> {
 }
 
 fn run(arguments: &[&str]) -> Result<String> {
-    let mut child = Command::new("systemctl")
-        .arg("--no-pager")
-        .args(arguments)
-        .env_clear()
-        .env("PATH", DEFAULT_SEARCH_PATH)
-        .env("LC_ALL", "C.UTF-8")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("cannot start systemctl")?;
-    let answer = read(&mut child);
-    if answer.is_err() {
-        // It has ended already if this fails.
-        let _ = child.kill();
-    }
-    let status = child.wait()?;
-    let answer = answer?;
-    ensure!(status.success(), "systemctl failed: {status}");
-    Ok(answer)
-}
-
-/// Reads everything that a program writes, unless that takes too long.
-fn read(child: &mut Child) -> Result<String> {
-    let mut stdout = child.stdout.take().context("no output")?;
-    let start = Instant::now();
-    let mut answer = Vec::new();
-    let mut buffer = vec![0; 1 << 16];
-    loop {
-        let remaining = TIMEOUT.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            bail!("no answer after {} seconds", TIMEOUT.as_secs());
-        }
-        let mut fds = [PollFd::from_borrowed_fd(stdout.as_fd(), PollFlags::IN)];
-        match poll(&mut fds, remaining.try_into().ok().as_ref()) {
-            Ok(0) | Err(rustix::io::Errno::INTR) => continue,
-            Ok(_) => {}
-            Err(error) => return Err(error.into()),
-        }
-        match stdout.read(&mut buffer)? {
-            0 => return Ok(String::from_utf8_lossy(&answer).into_owned()),
-            len => answer.extend_from_slice(&buffer[..len]),
-        }
-    }
+    let arguments = [&["--no-pager"], arguments].concat();
+    command::output("systemctl", &arguments, DEFAULT_SEARCH_PATH, TIMEOUT)
 }
 
 /// Reads the answer: a block for each unit, with an empty line in between.
