@@ -228,8 +228,8 @@ torju: not allowed: user "app" can change /srv/app/node_modules
 - **A program that Torju cannot protect in this way is not allowed**, for example if there are too many directories
   above all allowed programs. The log and `torju check` say why. The exception is a kernel that
   [refuses the programs for files](#persistence-files).
-- **If there is not enough room, programs that are in use come first.** While a policy changes, those of the old and the
-  new one are protected together. What both allow keeps its protection and can always start.
+- **If there is not enough room, what is in use comes first.** While a policy changes, the programs and `allow-write` of
+  the old and the new one are looked up together. What both allow keeps its protection and can always start or be changed.
 
 ### Persistence files
 
@@ -531,7 +531,10 @@ be guarded when it started. So if events are lost, the agent looks at all runnin
   at the same address. This belongs to 0.4, because reports are sent once from then on.
 - An entry is only added if its event could be sent. If there is no room, every start is reported, within
   the limit for events. That limit also applies to names of 63 bytes or more, which cannot be remembered. It does not hold
-  back any report that is only sent once.
+  back any report that is only sent once, of a program or of a file.
+- **Learning only sees what runs during that time.** Some programs only run in rare cases, for example after a crash. The
+  week with WordPress showed this: MariaDB starts `mariadb-admin` only if it finds the socket of a server that was
+  killed. The README says so, and what to do about it.
 - 0.5 adds how often each was seen, and the agent keeps the results in `/var/lib/torju`. The map has a fixed size and
   nothing is pushed out. If it is full or events were lost, the list of that service is incomplete: `status` and
   `enforce` say so, and `--yes` refuses.
@@ -620,7 +623,7 @@ shell must now **run**.
 | The event about a process that could not be guarded is lost; the search for running processes fails | Guarded after a scan; it is repeated | 0.4 |
 | The configuration was written less than two seconds ago, on a filesystem without leases, when Torju starts | The copy applies first, then the file | 0.4 |
 | The kernel refuses the programs for files | The rest works. The log and `check` say so | 0.4 |
-| Two programs whose names differ only after 63 bytes; thousands of reports about such names | Both are reported; other reports still come | 0.4 |
+| Two programs or files whose names differ only after 63 bytes; many reports about such names in a short time | Both are reported; other reports still come | 0.4 |
 | Path of 32 names, and of 33; blocked program with a longer one | Whole, and cut; explained, without advice | 0.4 |
 | Agent killed at random moments during a change | File and copy are complete. After the restart, every process of an enforced unit is guarded again, detached children included | 0.4 |
 | `UNITS` or `SEEN` is full; units come and go, with a detached process left over | Guarded and reported; no number is used twice | 0.4 |
@@ -692,8 +695,9 @@ same run.
 
 - [ ] All scenarios pass on all supported kernels and versions of systemd.
 - [ ] WordPress and one Node.js application run enforced for a week. 0.4.0 is released on day 3 if nothing was blocked
-      unexpectedly by then and every kind of planned work has run at least once: reloads, restarts, updates and a reboot.
-      What the rest of the week finds goes into 0.4.1.
+      unexpectedly since the last change to their allowlists, and every kind of planned work has run at least once:
+      reloads, restarts, updates and a reboot. Day 3 counts from that change. If the allowlists or the code change again,
+      it moves. What the rest of the week finds goes into 0.4.1.
 
 ## Documentation
 

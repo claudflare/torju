@@ -202,6 +202,11 @@ install it.
 2. Use it for some days. This shows what `enforce` would block, once for each program:
    `sudo journalctl -u torju -o cat | grep '"action":"alert"'`
 3. Add what it needs to `allow`, and change the mode to `"enforce"`.
+4. Look at the log again after the next updates, reboots and crashes.
+
+The last step matters because `learn` and `basic` only report what runs during that time. Some
+programs only run in rare cases: MariaDB, for example, starts `/usr/bin/mariadb-admin` only after a
+crash. Under `enforce`, they are blocked, and the log says what to add.
 
 A program can only be allowed if root owns it and all directories above it, and nobody else can
 write to them. Otherwise, an attacker could replace it. `torju check` says what to change.

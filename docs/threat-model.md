@@ -110,6 +110,9 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
 - A program is allowed by its place on the host. If a service has another root directory
   (`RootDirectory=`) and its own program comes from elsewhere through `BindPaths=`, the
   agent does not find it, so allow it with its path on the host.
+- `learn` and `basic` cannot report a program that did not run during that time, for example because a service only
+  needs it after a crash. Under `enforce`, it is blocked when it is needed. This is safe, but the service can fail at a bad
+  moment.
 - An interpreter that `ExecStart=` names directly, such as `node` or `python3`, is the program of
   the service, so the service can start it again with any script.
 - If systemd was updated, but PID 1 still runs the old version when Torju starts, named services
