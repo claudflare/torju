@@ -30,11 +30,6 @@ NotifyAccess=all
 Environment=LD_PRELOAD=/opt/torju-test/renew.so RENEW=$work/renewed
 ExecStart=$systemd --user
 EOF
-service chain <<EOF
-[Service]
-Environment=LD_PRELOAD=/opt/torju-test/renew.so CHAIN=$work/chain
-ExecStart=/bin/sleep infinity
-EOF
 systemctl daemon-reload
 
 main_pid() { systemctl show -P MainPID fake; }
@@ -61,27 +56,6 @@ for _ in $(seq 25); do [ "$(systemctl show -P MainPID renewed)" != $first ] && b
 allowed "it has another main process" [ "$(systemctl show -P MainPID renewed)" != $first ]
 allowed "it is active" is_active renewed
 allowed "program of it" [ "$(status renewed)" = 0 ]
-
-echo "== processes that are gone at once"
-systemctl start chain
-sleep 0.2
-touch $work/chain
-sleep 0.7
-allowed "control: they start programs" [ "$(cat $work/chain.[1-4] | sort -u)" = 0 ]
-section chain enforce >$config
-escaped=0 rounds=${CHAIN_ROUNDS:-8}
-for round in $(seq $rounds); do
-    rm -f $work/chain*
-    systemctl restart chain
-    sleep 0.1
-    systemctl restart torju
-    touch $work/chain
-    sleep 0.7
-    for i in 1 2 3 4; do [ "$(cat $work/chain.$i)" = 126 ] || escaped=$((escaped + 1)); done
-    systemctl stop torju
-done
-allowed "none escapes, $rounds times 4 ($escaped did)" [ $escaped = 0 ]
-systemctl stop chain
 
 echo "== the agent starts"
 { section fake enforce "$systemd" /usr/lib/systemd/systemd-executor; section renewed enforce; } >$config

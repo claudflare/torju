@@ -5,7 +5,7 @@
 //! named them.
 
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs::{self, File},
     io, thread,
     time::{Duration, Instant},
@@ -18,6 +18,7 @@ use aya::{
     programs::Lsm,
 };
 use rustix::{
+    io::Errno,
     process::{Pid, getpgid},
     time::{ClockId, clock_gettime},
 };
@@ -33,6 +34,14 @@ const HOOK: &str = "task_getpgid";
 /// How often to look for processes and threads that were created in the meantime. Only
 /// services that keep creating them very quickly need more than a few attempts.
 const MAX_ATTEMPTS: usize = 100;
+
+/// The same for the threads of one process. If it has many, a new one that ends at once is only
+/// seen now and then.
+const MAX_THREAD_ATTEMPTS: usize = 2000;
+
+/// How often in a row there must be nothing new. The kernel leaves out a thread that is just ending,
+/// although the one that it has created follows it in the list.
+const COMPLETE_ATTEMPTS: usize = 6;
 
 /// How often to look again only because a process has ended before it was read. It can have left
 /// others behind that were not listed yet. On a busy machine, there is always one.
@@ -84,7 +93,8 @@ pub struct Found {
     pub processes: BTreeMap<ServiceNumber, usize>,
     /// Processes that cannot be guarded, because there are too many threads.
     pub failed: BTreeMap<ServiceNumber, usize>,
-    /// Whether some may be missing, because new ones kept appearing.
+    /// Whether some may be missing, because new ones kept appearing or because their control
+    /// group cannot be read.
     pub is_incomplete: bool,
     /// Whether the kernel side did not know some of them.
     pub has_new: bool,
@@ -128,6 +138,7 @@ pub fn add_running(
         launching: Vec::new(),
         launches: None,
         has_missed: false,
+        has_unknown: false,
     };
     let found = search.add_all(&mut scanner, waits);
     scanner.detach()?;
@@ -257,42 +268,63 @@ impl<'a> Scanner<'a> {
     /// Returns whether any thread of the process did not have this mark before.
     fn add_threads(&mut self, pid: i32, mark: Mark) -> Result<Added> {
         let mut any = Added::Nothing;
+        let mut seen = HashSet::new();
+        let mut without_new = 0;
         // A thread that is not guarded yet can create others too.
-        for _ in 0..MAX_ATTEMPTS {
+        for attempt in 1.. {
             // Errors only mean that the process or thread has ended.
             let Ok(threads) = fs::read_dir(format!("/proc/{pid}/task")) else {
                 break;
             };
+            let threads = threads.flatten().map(|thread| thread.file_name());
+            let threads: Vec<i32> = threads.filter_map(|id| id.to_str()?.parse().ok()).collect();
             let mut added = false;
-            for thread in threads.flatten() {
-                let id = thread.file_name().to_str().and_then(|id| id.parse().ok());
-                if let Some(id) = id {
-                    match self.scan(id, mark)?.outcome {
-                        SCAN_FAILED => return Ok(Added::Failed),
-                        outcome => added |= outcome == SCAN_ADDED,
-                    }
+            // The last ones are the newest. They may only exist for a moment.
+            for &thread in threads.iter().rev().filter(|id| !seen.contains(*id)) {
+                match self.scan_living(thread, mark)?.map(|scan| scan.outcome) {
+                    Some(SCAN_FAILED) => return Ok(Added::Failed),
+                    Some(outcome) => added |= outcome == SCAN_ADDED,
+                    // It can have created another one that was not listed yet.
+                    None => added = true,
                 }
             }
-            if !added {
-                break;
+            if added {
+                any = Added::Some;
+                without_new = 0;
+            } else {
+                without_new += 1;
+                if without_new == COMPLETE_ATTEMPTS {
+                    break;
+                }
             }
-            any = Added::Some;
+            if attempt == MAX_THREAD_ATTEMPTS {
+                return Ok(Added::Incomplete);
+            }
+            // The IDs of the others can be used again.
+            seen = threads.into_iter().collect();
         }
         Ok(any)
     }
 
-    /// Asks about a thread, and adds `wanted` to its mark.
+    /// Asks about a thread, and adds `wanted` to its mark. If it has ended, nothing is known.
     fn scan(&mut self, thread: i32, wanted: Mark) -> Result<TaskScan> {
+        Ok(self.scan_living(thread, wanted)?.unwrap_or_default())
+    }
+
+    /// The same, but `None` if the thread has ended.
+    fn scan_living(&mut self, thread: i32, wanted: Mark) -> Result<Option<TaskScan>> {
         let request = TaskScan {
             wanted,
             outcome: SCAN_UNCHANGED,
             ..TaskScan::default()
         };
         self.map.set(0, &request, 0)?;
-        // The call itself is the message to the kernel side. It fails if the
-        // thread has ended.
-        let _ = Pid::from_raw(thread).map(|id| getpgid(Some(id)));
-        Ok(self.map.get(&0, 0)?)
+        // The call itself is the message to the kernel side.
+        let answer = Pid::from_raw(thread).map(|id| getpgid(Some(id)));
+        if matches!(answer, None | Some(Err(Errno::SRCH))) {
+            return Ok(None);
+        }
+        Ok(Some(self.map.get(&0, 0)?))
     }
 }
 
@@ -300,6 +332,8 @@ impl<'a> Scanner<'a> {
 enum Added {
     Nothing,
     Some,
+    /// The same, but there may be more threads.
+    Incomplete,
     Failed,
 }
 
@@ -322,6 +356,8 @@ struct Search<'a> {
     launches: Option<Launches>,
     /// Whether a process had ended in the last pass before it was read.
     has_missed: bool,
+    /// Whether nothing shows to which unit some process belongs.
+    has_unknown: bool,
 }
 
 struct Launch {
@@ -377,10 +413,10 @@ impl Search<'_> {
                 self.launches = Some(ask_about(&self.launching));
             }
         }
-        let is_new = |(_, outcome): &(ServiceNumber, Added)| *outcome == Added::Some;
+        let any = |wanted| outcomes.values().any(|(_, outcome)| *outcome == wanted);
         let mut found = Found {
-            is_incomplete,
-            has_new: outcomes.values().any(is_new),
+            is_incomplete: is_incomplete || self.has_unknown || any(Added::Incomplete),
+            has_new: any(Added::Some),
             launching: self.launching.drain(..).map(|launch| launch.unit).collect(),
             ..Found::default()
         };
@@ -412,7 +448,7 @@ impl Search<'_> {
             // If it has ended before it got the mark, what it started has none either.
             let is_gone =
                 outcome == Added::Nothing && fs::read(format!("/proc/{pid}/cgroup")).is_err();
-            any_added |= outcome == Added::Some || is_gone;
+            any_added |= matches!(outcome, Added::Some | Added::Incomplete) || is_gone;
             outcomes.insert(pid, (mark.service, outcome));
             Ok(())
         };
@@ -474,8 +510,10 @@ impl Search<'_> {
         }
         let scan = scanner.scan(pid, Mark::default())?;
         // If it has ended, its name can still say what it was.
-        let cgroup = read(format!("/proc/{pid}/cgroup")).unwrap_or_else(|_| {
+        let cgroup = read(format!("/proc/{pid}/cgroup")).unwrap_or_else(|error| {
             self.has_missed = true;
+            // The kernel does not show a path of more than 4096 bytes.
+            self.has_unknown |= error.kind() == io::ErrorKind::InvalidFilename;
             String::new()
         });
         let (unit, path) = units::of_process(&cgroup);

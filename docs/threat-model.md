@@ -76,6 +76,8 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   answer. The other way
   round, if systemd really takes that long to start a service, its command is checked like any
   other.
+- Whoever can create processes very quickly can keep systemd so busy that it starts Torju late, or not
+  at all until that ends. Without Torju, nothing is guarded.
 - A web server that was just installed is guarded once the agent has noticed it, usually within
   milliseconds. One that starts before that is found afterwards.
 - A web server in a container that shares the PID namespace of the host (`--pid=host`) cannot be

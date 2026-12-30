@@ -54,8 +54,8 @@ const ASK_AGAIN: Duration = Duration::from_secs(10);
 /// How long to wait before looking again at processes that systemd seemed to be starting.
 const SCAN_AGAIN: Duration = Duration::from_secs(1);
 
-/// How long to go on with that after there were none.
-const LAUNCH_FORGOTTEN: Duration = Duration::from_secs(5);
+/// After how many times without any to stop that.
+const LAUNCH_FORGOTTEN: u32 = 5;
 
 /// By then, every process that a service was creating before [`loader::attach_fork`]
 /// exists.
@@ -117,8 +117,9 @@ pub struct Guard {
     ask_again: Option<Instant>,
     /// When to look again at processes that systemd seemed to be starting.
     scan_again: Option<Instant>,
-    /// Their units, with the first and the last time that each had any.
-    launching: BTreeMap<String, (Instant, Instant)>,
+    /// Their units, with the first time that each had any, and how many scans in a row have found
+    /// none since.
+    launching: BTreeMap<String, (Instant, u32)>,
     /// Whether running processes may be missing, because systemd did not answer.
     is_incomplete: bool,
     /// The rules in use.
@@ -683,15 +684,15 @@ impl Guard {
             &mut self.numbers,
             is_first,
         )?;
-        for unit in &found.launching {
-            // systemd can take longer to answer than it takes to forget the unit.
-            let times = self.launching.entry(unit.clone());
-            times.or_insert((start, start)).1 = Instant::now();
-        }
         // A scan can miss a process that is replaced by another one all the time.
-        self.launching
-            .retain(|_, (_, last)| last.elapsed() < LAUNCH_FORGOTTEN);
-        if is_first || found.has_new || !found.failed.is_empty() {
+        self.launching.retain(|_, (_, misses)| {
+            *misses += 1;
+            *misses < LAUNCH_FORGOTTEN
+        });
+        for unit in found.launching.iter().cloned() {
+            self.launching.entry(unit).or_insert((start, 0)).1 = 0;
+        }
+        if is_first || found.has_new || found.is_incomplete || !found.failed.is_empty() {
             self.report_running(&found, output);
         }
         // The scan can have found web servers in units that are not named.
@@ -725,7 +726,7 @@ impl Guard {
         if found.is_incomplete {
             problems.push(
                 "some running processes of services may not be guarded, because new ones kept \
-                 appearing"
+                 appearing, or because the path of their control group is too long"
                     .to_owned(),
             );
         }
