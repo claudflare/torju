@@ -538,13 +538,17 @@ pub fn dentry_device(dentry: *const u8) -> u32 {
 #[inline(always)]
 pub unsafe fn names(mut dentry: *const u8, buf: *mut [u8; EVENT_PATH_LEN]) -> Option<u32> {
     let mut len = 0_usize;
-    for _ in 0..MAX_NAMES {
+    let mut complete = false;
+    // The last round only finds out whether all names are there. Asking that after the loop is too
+    // much for the verifier before Linux 6.2.
+    for count in 0..=MAX_NAMES {
         let parent = pointer(dentry, &OFF_DENTRY_PARENT);
         if parent == dentry {
+            complete = true;
             break;
         }
         // One more name and the last NUL must fit.
-        if len >= EVENT_PATH_LEN - NAME_CAPACITY {
+        if count == MAX_NAMES || len >= EVENT_PATH_LEN - NAME_CAPACITY {
             break;
         }
         let name = name_of(dentry);
@@ -566,9 +570,7 @@ pub unsafe fn names(mut dentry: *const u8, buf: *mut [u8; EVENT_PATH_LEN]) -> Op
         // SAFETY: just checked.
         unsafe { *buf.cast::<u8>().add(len) = 0 };
     }
-    // Only the root is its own parent.
-    let is_complete = pointer(dentry, &OFF_DENTRY_PARENT) == dentry;
-    is_complete.then_some(len as u32)
+    complete.then_some(len as u32)
 }
 
 /// Inode of the file that the process of a `struct task_struct` was started from.
