@@ -1,8 +1,9 @@
 """Sends a POST request to PHP-FPM, like a web server would, and prints the response.
 
-Usage: fastcgi.py SCRIPT [NAME=VALUE]...
+Usage: [SOCKET=PATH] fastcgi.py SCRIPT [NAME=VALUE]...
 """
 
+import os
 import socket
 import struct
 import sys
@@ -29,7 +30,10 @@ params = {
     "CONTENT_TYPE": "application/x-www-form-urlencoded",
     "CONTENT_LENGTH": str(len(body)),
 }
-with socket.create_connection(("127.0.0.1", 9000), timeout=8) as s:
+path = os.environ.get("SOCKET")
+with socket.socket(socket.AF_UNIX if path else socket.AF_INET) as s:
+    s.settimeout(8)
+    s.connect(path or ("127.0.0.1", 9000))
     s.sendall(
         record(BEGIN, struct.pack("!HB5x", 1, 0))
         + record(PARAMS, b"".join(param(*p) for p in params.items()))

@@ -1,0 +1,16 @@
+#!/bin/busybox sh
+# The first program in the VM: mounts the system, adds the files of the tests, and starts
+# systemd. See run.sh.
+/bin/busybox --install -s /bin
+export PATH=/bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+while read -r module; do insmod "/modules/$module"; done </modules/order
+for _ in $(seq 100); do [ -b /dev/vda ] && break; usleep 50000; done
+mount -t ext4 /dev/vda /new || { echo "the system cannot be mounted"; poweroff -f; }
+cp -a /files/. /new/
+sh /new/opt/torju-test/prepare.sh /new
+umount /proc /sys
+mount --move /dev /new/dev
+exec switch_root /new /lib/systemd/systemd

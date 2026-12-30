@@ -10,34 +10,13 @@ set -uo pipefail
 here=$(dirname "$(readlink -f "$0")")
 torju=$1
 work=/run/torju-test
-failures=0
 agent=
 
 mkdir -p $work
 mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
-
-pass() { echo "ok    $1"; }
-fail() { echo "FAIL  $1"; failures=$((failures + 1)); }
-allowed() { local name=$1; shift; if "$@" >/dev/null 2>&1; then pass "$name"; else fail "$name (was denied)"; fi; }
-# A program that is missing (127) or takes too long (124) was not denied.
-denied() {
-    local name=$1 status
-    shift
-    "$@" >/dev/null 2>&1
-    status=$?
-    case $status in
-    0) fail "$name (was allowed)" ;;
-    124 | 127) fail "$name (was not denied, status $status)" ;;
-    *) pass "$name (status $status)" ;;
-    esac
-}
-# Documented gaps. If one starts being denied, update docs/threat-model.md.
-known_gap() { local name=$1; shift; if "$@" >/dev/null 2>&1; then echo "gap   $name"; else fail "$name is now denied, update the docs"; fi; }
-logged() {
-    local name=$1 pattern=$2
-    for _ in $(seq 30); do grep -qE "$pattern" $work/events && { pass "$name"; return; }; sleep 0.1; done
-    fail "$name (no event matching $pattern)"
-}
+config=/etc/torju/config.toml
+mkdir -p ${config%/*} && mount -t tmpfs tmpfs ${config%/*}
+source "$here/checks.sh"
 
 # The agent keeps its files here.
 state=/var/lib/torju
@@ -84,18 +63,6 @@ in_unit() { (echo $BASHPID >"$groups/$1.service/cgroup.procs" && shift && exec "
 # What systemd does when it reads the unit files again.
 daemon_reload() { rm -rf /run/systemd/generator; mkdir /run/systemd/generator; }
 
-# Replaces the configuration with what it reads. If the agent runs, this waits until it
-# has reacted.
-config=/etc/torju/config.toml
-mkdir -p ${config%/*} && mount -t tmpfs tmpfs ${config%/*}
-configure() {
-    local before
-    before=$(reactions)
-    cat >$config.new && mv $config.new $config
-    [ -z "$agent" ] || for _ in $(seq 50); do [ "$(reactions)" != "$before" ] && return; sleep 0.1; done
-}
-reactions() { cat $work/log 2>/dev/null | grep -cE 'the configuration was changed|Still using|stay as they were'; }
-
 start() {
     : >$work/events
     "$torju" "$@" run >$work/events 2>$work/log &
@@ -110,21 +77,6 @@ start() {
     exit 1
 }
 stop() { kill $agent; wait $agent; agent=; }
-nothing_logged() {
-    sleep 0.3
-    if [ -s $work/events ]; then fail "$1, but there are events:"; head -5 $work/events; else pass "$1"; fi
-}
-# Waits until the log has a line with this pattern.
-said() {
-    for _ in $(seq 50); do grep -qE -- "$1" $work/log && return; sleep 0.1; done
-    return 1
-}
-# The same for a check. Shows the log if there is none.
-reported() {
-    if said "$2"; then pass "$1"; else fail "$1 (nothing in the log matches $2):"; sed 's/^/      /' $work/log; fi
-}
-not_reported() { if grep -E -- "$2" $work/log; then fail "$1"; else pass "$1"; fi; }
-
 # Runs a service that waits before it runs a command, and reports whether that worked:
 # waiting SERVICE COMMAND, and later `it_ran`.
 waiting() {
@@ -163,17 +115,4 @@ nothing_opened() {
     local name=$1 names
     names=$(opened | sort | uniq -c)
     if [ -z "$names" ]; then pass "$name"; else fail "$name, but these were, with the number of times:"; echo "$names"; fi
-}
-
-# Whether this VM runs that part of the script. run.sh starts a VM for each `part`, and
-# without one, everything runs.
-part=
-parts=0
-runs() { [ "${part:-$1}" = "$1" ] && parts=$((parts + 1)); }
-
-finish() {
-    echo
-    # A misspelled part must not look like a success.
-    [ $parts != 0 ] || [ -z "$part" ] || fail "there is no part $part"
-    if [ $failures = 0 ]; then echo "ALL SCENARIOS PASSED"; else echo "$failures SCENARIOS FAILED"; exit 1; fi
 }
