@@ -44,10 +44,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kernel: [v6.1, v6.12, v6.18, v7.4]
+        # What these names stand for is in tests/vm/fetch-kernel.sh.
+        kernel: [v5.14, v5.15, v6.1, v6.8, v6.12, v6.18, v7.4]
         # Two halves that take about the same time. With "-", everything else runs, so that a
         # new test cannot be forgotten here.
         tests: [package, -package]
+        # The tests that need systemd as PID 1, each version with the kernel that its
+        # distribution has.
+        include:
+          - { kernel: v5.15, tests: package, systemd: 249 }
+          - { kernel: v6.1, tests: package, systemd: 252 }
+          - { kernel: v6.8, tests: package, systemd: 255 }
+          - { kernel: v6.12, tests: package, systemd: 257 }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,7 +67,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 virtiofsd busybox-static runc python3-pip
+            qemu-system-x86 virtiofsd busybox-static runc python3-pip libarchive-tools \
+            mmdebstrap debian-archive-keyring ubuntu-keyring
           pipx install virtme-ng==1.35
           sudo chmod 666 /dev/kvm
       # Some packages are only downloaded if the image of the runner does not have them.
@@ -71,10 +80,17 @@ jobs:
           path: |
             ~/.cache/virtme-ng
             target/vm
-          key: vm-${{ matrix.kernel }}-${{ matrix.tests }}-${{ steps.image.outputs.version }}-${{ hashFiles('tests/vm/fetch-*.sh', 'tests/vm/run.sh') }}
+            target/systemd/*.img
+          key: vm-${{ matrix.kernel }}-${{ matrix.tests }}-${{ steps.image.outputs.version }}-${{ hashFiles('tests/vm/fetch-*.sh', 'tests/vm/run.sh', 'tests/systemd/build.sh') }}
       - run: tests/vm/run.sh ${{ matrix.tests }}
         env:
           KERNEL: ${{ matrix.kernel }}
+      - name: Tests with systemd ${{ matrix.systemd }}
+        if: matrix.systemd && !cancelled()
+        run: tests/systemd/run.sh "$VERSION"
+        env:
+          KERNEL: ${{ matrix.kernel }}
+          VERSION: ${{ matrix.systemd }}
 
   # The rules for `main` require checks with these names. A job that is skipped would count as
   # passed, so this one always runs.
@@ -87,7 +103,7 @@ jobs:
     permissions: {}
     strategy:
       matrix:
-        kernel: [v6.1, v6.12, v6.18, v7.4]
+        kernel: [v5.14, v5.15, v6.1, v6.8, v6.12, v6.18, v7.4]
     steps:
       - name: Check that the VM tests of all kernels passed
         run: '[ "$RESULT" = success ]'

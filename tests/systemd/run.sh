@@ -3,8 +3,7 @@
 # need one. The host is never modified and never runs the agent.
 #
 # Usage: tests/systemd/run.sh [VERSION | PART]...      (all versions and parts, or only these)
-#        KERNEL=v6.1 tests/systemd/run.sh   (a kernel that tests/vm/run.sh has downloaded, or
-#                                            the path of one, with its modules in ../lib)
+#        KERNEL=v6.1 tests/systemd/run.sh   (see tests/vm/fetch-kernel.sh, or a path)
 #        JOBS=2 tests/systemd/run.sh        (how many VMs run at the same time)
 set -euo pipefail
 
@@ -25,10 +24,7 @@ for program in qemu-system-x86_64 busybox cpio /usr/sbin/modprobe; do
 done
 
 kernel=${KERNEL:-/boot/vmlinuz-$(uname -r)}
-if [[ $kernel == v* ]]; then
-    kernel=$(compgen -G "$HOME/.cache/virtme-ng/$kernel/*/boot/vmlinuz*" | head -1) ||
-        { echo "$KERNEL is missing, run tests/vm/run.sh with it first" >&2; exit 1; }
-fi
+if [[ $kernel == v* ]]; then kernel=$(tests/vm/fetch-kernel.sh "$kernel"); fi
 release=${kernel##*/vmlinuz-}
 modules=${kernel%/boot/*}
 [ -d "$modules/lib/modules/$release" ] || modules=$modules/usr
@@ -153,4 +149,7 @@ for test in "${tests[@]}"; do
     tail -15 "$work/$name.console" | tr -d '\r' || true
     status=1
 done
+# What was left out must not go unnoticed.
+skipped=$(cat "$work"/*.out | tr -d '\r' | grep '^skip' | sort -u || true)
+[ -z "$skipped" ] || printf '=== not tested\n%s\n' "$skipped"
 exit $status

@@ -5,7 +5,7 @@
 # Usage: tests/vm/run.sh [NAME]...      (all tests, or those that start with a NAME:
 #                                        "scenarios", "files-allowed", ...)
 #        tests/vm/run.sh -NAME...      (leaves out those that start with a NAME)
-#        KERNEL=v6.1 tests/vm/run.sh   (downloads that version)
+#        KERNEL=v6.1 tests/vm/run.sh   (downloads that version, see fetch-kernel.sh)
 #        SKIP_PHP=1 tests/vm/run.sh    (on distributions without apt)
 #        JOBS=4 tests/vm/run.sh        (how many VMs run at the same time)
 set -euo pipefail
@@ -52,6 +52,7 @@ all=(
     "programs-updates programs.sh updates"
     "programs-switches programs.sh switches"
     "scenarios-modes scenarios.sh modes"
+    "verifier verifier.sh"
     "package-by-hand package.sh $deb $old by-hand"
     "package-update package.sh $deb $old update"
     "package-old package.sh $deb $old old"
@@ -85,6 +86,15 @@ selected() { [[ " ${tests[*]%% *}" == *" $1-"* ]]; }
 cargo build --release
 torju=${CARGO_TARGET_DIR:-$PWD/target}/release/torju
 kernel=${KERNEL:-/boot/vmlinuz-$(uname -r)}
+if [[ $kernel == v* ]]; then kernel=$(tests/vm/fetch-kernel.sh "$kernel"); fi
+lsm=landlock,lockdown,yama,integrity,apparmor,bpf
+options=()
+if [[ $kernel == *.el9* ]]; then
+    # This kernel ignores the whole list if it does not know one of them.
+    lsm=${lsm/apparmor,/}
+    # It does not have the drivers for the small machine that virtme-ng uses otherwise.
+    options=(--disable-microvm)
+fi
 logs=$(mktemp -d)
 cleanup() {
     # The VMs of an interrupted run would go on without this.
@@ -113,11 +123,10 @@ run_vm() {
     local name=$1 script=$2 result=FAILED
     shift 2
     local guest="bash $PWD/tests/vm/$script $torju $*"
-    local vm=(vng --run "$kernel" --user root --cpus 2 --memory 1G
-        --append "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" -- "$guest")
+    local vm=(vng --run "$kernel" "${options[@]}" --user root --cpus 2 --memory 1G
+        --append "lsm=$lsm" -- "$guest")
     SECONDS=0
-    # The time limit includes downloading a kernel. vng insists on a terminal,
-    # which CI and editors do not provide: `script` creates one.
+    # vng insists on a terminal, which CI and editors do not provide: `script` creates one.
     timeout 900 script -qec "$(printf '%q ' "${vm[@]}")" /dev/null </dev/null 2>&1 |
         tr -d '\r' >"$logs/$name" || true
     # The exit status of vng is not that of the guest, so look for a marker.
@@ -128,19 +137,6 @@ run_vm() {
     echo "$name $result after $SECONDS s" >&2
 }
 
-# The first VM downloads the kernel, so that the others find it.
-if [[ $kernel == v* ]] && ! compgen -G "$HOME/.cache/virtme-ng/$kernel/*/boot/vmlinuz*" >/dev/null; then
-    SECONDS=0
-    timeout 600 script -qec "vng --run $kernel -- true" /dev/null </dev/null >/dev/null 2>&1 || true
-    echo "downloading $kernel took $SECONDS s" >&2
-fi
-# Since 7.0, the packages have the modules in usr/lib. virtme-ng 1.35, the version of
-# Debian 13, only looks for them in lib.
-if [[ $kernel == v* ]]; then
-    for dir in "$HOME/.cache/virtme-ng/$kernel"/*/; do
-        if [ -d "$dir/usr/lib/modules" ] && ! [ -e "$dir/lib" ]; then ln -s usr/lib "$dir/lib"; fi
-    done
-fi
 if selected files && [ -n "$btrfs" ]; then tests/vm/fetch-btrfs.sh "$btrfs"; fi
 if selected php && ! tests/vm/fetch-php.sh "$php"; then
     echo "cannot get PHP, set SKIP_PHP=1 to leave out its tests" >&2
@@ -179,4 +175,11 @@ for test in "${tests[@]}"; do
     cat "$logs/$name" || true
     [ -e "$logs/$name.passed" ] || { echo "=== $name FAILED"; status=1; }
 done
+# What was left out must not go unnoticed.
+skipped=$(grep -h '^skip' "$logs"/* | sort -u || true)
+if [ -n "$skipped" ]; then
+    printf '=== not tested with %s\n%s\n' "${kernel##*/vmlinuz-}" "$skipped"
+    [ -z "${GITHUB_STEP_SUMMARY:-}" ] ||
+        printf '**Not tested with %s**\n\n%s\n' "${kernel##*/vmlinuz-}" "$skipped" >>"$GITHUB_STEP_SUMMARY"
+fi
 exit $status
