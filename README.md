@@ -1,4 +1,9 @@
-# Torju
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/brand/torju-logo-on-dark.svg">
+    <img src="docs/brand/torju-logo-on-light.svg" alt="Torju" width="240">
+  </picture>
+</h1>
 
 A light eBPF-based EDR for Linux servers that **blocks by default**, written in
 Rust with [aya](https://aya-rs.dev). *Torju* is Finnish for "repel!" and is
