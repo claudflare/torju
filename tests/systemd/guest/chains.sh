@@ -30,7 +30,9 @@ echo "== the agent starts"
 processes=0 threads=0 lost=0 active=0 rounds=16
 for round in $(seq $rounds); do
     rm -f $work/chain* $work/threads*
-    systemctl restart chain threads
+    # On a slow machine, this can fail while the old processes are being removed. Torju is stopped
+    # then.
+    for _ in 1 2 3; do systemctl restart chain threads && break; sleep 0.5; done
     sleep 0.1
     systemctl restart torju && is_active torju && active=$((active + 1))
     touch $work/chain $work/threads

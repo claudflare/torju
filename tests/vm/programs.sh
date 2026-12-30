@@ -324,8 +324,7 @@ denied "one that is not protected" app $late
 why="\"app\" may not start $late, although this is allowed: Torju cannot protect it.*too many files"
 reported "the reason" "warning: $why"
 reported "it is explained" "app was not allowed to start $late .*on the allowlist, but Torju cannot protect it"
-"$torju" check 2>$work/check >/dev/null
-allowed "torju check says why" grep -qE "$why" $work/check
+allowed "torju check says why" check_says "$why"
 allow $late
 allowed "it can start again" app $late
 denied "changing it" app $nginx -c "echo x >>$late; exit \$?"
@@ -338,8 +337,7 @@ allowed "no room is left" python3 $here/fill_map.py PROTECTED_NAMES 0
 allow $late $tool
 denied "a program that is new" app $tool
 reported "the reason" "\"app\" may not start $tool, although this is allowed: Torju cannot protect it.*cannot add a protected file"
-"$torju" check 2>$work/check >/dev/null
-allowed "torju check says why" grep -q "\"app\" may not start $tool, although this is allowed" $work/check
+allowed "torju check says why" check_says "\"app\" may not start $tool, although this is allowed"
 allowed "one that was protected before" app $late
 stop
 

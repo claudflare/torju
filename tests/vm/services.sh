@@ -201,8 +201,7 @@ reported "a later file can be applied" 'the configuration was changed'
 reported "it is found" '[1-9][0-9]* running process.* guarded'
 denied "it does not wait for the disk" test -e $state/config.toml
 denied "shell, service that was running" it_ran
-sleep 2.5
-allowed "the copy is written then" test -e $state/config.toml
+allowed "the copy is written then" copied /usr/bin/env
 stop
 rm $config
 
@@ -295,8 +294,7 @@ logged "event for it" '"action":"block","rule":"too-many-service-threads",.*"pat
 allowed "administrator" /bin/true
 configure <<<"$(printf '[service.app]\nmode = "learn"')"
 reported "processes of a named service that cannot be guarded" 'warning: [0-9]+ processes of "app" are not guarded, because there are too many threads'
-"$torju" check 2>$work/check >/dev/null
-allowed "torju check says so too" grep -q 'processes of "app" are not guarded' $work/check
+allowed "torju check says so too" check_says 'processes of "app" are not guarded'
 kill $filler; touch $work/go; wait $filler $running 2>/dev/null
 stop
 

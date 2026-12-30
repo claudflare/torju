@@ -41,6 +41,16 @@ configure() {
     cat >$config.new && mv $config.new $config
     [ -z "$agent" ] || for _ in $(seq 50); do [ "$(reactions)" != "$before" ] && return; sleep 0.1; done
 }
+# Whether the copy contains this, or does soon. The agent writes it after everything else.
+copied() {
+    for _ in $(seq 50); do grep -qF -- "$1" $state/config.toml 2>/dev/null && return; sleep 0.1; done
+    return 1
+}
+# The same for what `torju check` says. It gets some of that from a file of the agent.
+check_says() {
+    for _ in $(seq 25); do "$torju" check 2>&1 >/dev/null | grep -E -- "$1" >/dev/null && return; sleep 0.2; done
+    return 1
+}
 reactions() { cat $work/log 2>/dev/null | grep -cE 'the configuration was changed|Still using|stay as they were'; }
 
 nothing_logged() {

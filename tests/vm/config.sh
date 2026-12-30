@@ -174,7 +174,7 @@ daemon_reload
 reported "unknown service, with a suggestion" 'there is no service "wbe".*did you mean "web"\?'
 configure < <(printf '[service.www]\nmode = "enforce"\nallow = ["/usr/bin/true"]\n[service.shop]\nmode = "enforce"\n')
 allowed "alias" enforced
-allowed "the copy has the real name" grep -qF '[service."web.service"]' $copy
+allowed "the copy has the real name" copied '[service."web.service"]'
 configure <<<"$valid"
 allowed "the real name instead of the alias" enforced
 not_reported "that is no reason to warn" '"www" is no longer enforced'
@@ -360,7 +360,8 @@ for i in $(seq 6); do
     "$torju" check >/dev/null 2>&1 && "$torju" check $copy >/dev/null 2>&1 || broken=$((broken + 1))
 done
 rm -f $work/tried $work/escaped; touch $work/try
-for _ in $(seq 50); do [ -e $work/tried ] && break; sleep 0.1; done
+# The kernel can take a moment to remove the hooks of a process that was killed.
+for _ in $(seq 50); do [ -e $work/escaped ] && break; sleep 0.1; done
 allowed "control: without the agent, the detached process can start it" [ -e $work/escaped ]
 touch $work/done
 allowed "file and copy are always complete" [ $broken = 0 ]
@@ -382,9 +383,9 @@ for call in fsync rename renameat renameat2; do
 done
 echo >$tracing/trace
 configure < <(rules last)
+allowed "it was changed" copied env-last
 sleep 0.3
 calls=$(grep -oE 'sys_(fsync|rename)' $tracing/trace | tr '\n' ' ')
-allowed "it was changed" grep -q 'env-last' $copy
 allowed "fsync of the file, rename, fsync of the directory" [ "$calls" = "sys_fsync sys_rename sys_fsync " ]
 stop
 
