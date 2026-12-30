@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Checks that a mistake in the configuration never silently weakens the protection: each case
-# in the table of docs/architecture.md, on a change and at the start.
+# in the table of SPEC.md, on a change and at the start.
 #
 # Usage: config.sh TORJU_BINARY [change|writing|unreadable|rejected|missing|systemd|warnings|kills|kills-again|order]
 source "$(dirname "$0")/lib.sh"

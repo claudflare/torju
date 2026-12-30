@@ -61,7 +61,11 @@ impl Mounts {
             if self.changes.is_none() {
                 self.changes = File::open(PATH).ok();
             }
-            self.list = parse(&fs::read(PATH).unwrap_or_default());
+            match fs::read(PATH) {
+                Ok(text) => self.list = parse(&text),
+                // Try again the next time, and use the old list until then.
+                Err(_) => self.changes = None,
+            }
         }
     }
 

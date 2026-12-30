@@ -71,6 +71,8 @@ jobs:
             mmdebstrap debian-archive-keyring ubuntu-keyring
           pipx install virtme-ng==1.35
           sudo chmod 666 /dev/kvm
+          # The systems with their own systemd are built in a user namespace.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       # Some packages are only downloaded if the image of the runner does not have them.
       - id: image
         run: echo "version=$ImageVersion" >>"$GITHUB_OUTPUT"
