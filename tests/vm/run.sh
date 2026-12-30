@@ -21,6 +21,7 @@ btrfs=
 if command -v apt-get >/dev/null; then btrfs=$PWD/target/vm/btrfs; fi
 deb=$PWD/target/release-files/torju_amd64.deb
 old=$PWD/target/vm/torju-0.1.0.deb
+previous=$PWD/target/vm/torju-0.3.1.deb
 all=(
     "config-change config.sh change"
     "package-masked package.sh $deb $old masked"
@@ -56,6 +57,7 @@ all=(
     "package-by-hand package.sh $deb $old by-hand"
     "package-update package.sh $deb $old update"
     "package-old package.sh $deb $old old"
+    "package-previous package.sh $deb $previous previous"
 )
 # A misspelled name must not leave out tests, or run others than expected.
 for argument in "$@"; do
@@ -144,11 +146,15 @@ fi
 if selected package; then
     .github/package.sh
     mkdir -p target/vm
-    sum=aa8914198dfa6a81e66a6f6daccabf836de96bf91100f377bc34d2907e3285aa
-    if ! sha256sum --quiet -c <<<"$sum  $old" 2>/dev/null; then
-        curl -fsSL -o "$old" https://github.com/clsouto/torju/releases/download/v0.1.0/torju_amd64.deb
-        sha256sum --quiet -c <<<"$sum  $old"
-    fi
+    while read -r version sum file; do
+        if ! sha256sum --quiet -c <<<"$sum  $file" 2>/dev/null; then
+            curl -fsSL -o "$file" "https://github.com/clsouto/torju/releases/download/v$version/torju_amd64.deb"
+            sha256sum --quiet -c <<<"$sum  $file"
+        fi
+    done <<EOF
+0.1.0 aa8914198dfa6a81e66a6f6daccabf836de96bf91100f377bc34d2907e3285aa $old
+0.3.1 2b889f9f11c2cec5e800439bc5b6b86caab682c961df09dba46c71f26daa8d0c $previous
+EOF
     # dpkg reads thousands of small files each time, which takes seconds in a VM. Only root
     # can read the locks, and dpkg creates new ones.
     tar -cf target/vm/dpkg.tar -C /var/lib \

@@ -12,6 +12,20 @@ else
     deb-systemd-helper update-state torju.service || true
 fi
 
+# Whoever changed the file of 0.3 can keep it, and then what it blocked in addition is gone.
+if grep -Eqs '^[[:space:]]*\[+[[:space:]]*(builtin|services|rule)[[:space:]]*\]' /etc/torju/config.toml; then
+    cat <<EOF
+
+/etc/torju/config.toml IS NOT USED ANY MORE: it is a file for Torju 0.3. Until you
+replace it, only the defaults apply, which guard web servers and PHP:
+
+  https://github.com/clsouto/torju#configuration
+
+To check a new file: sudo torju check
+
+EOF
+fi
+
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload
 
