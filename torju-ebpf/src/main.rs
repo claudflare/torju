@@ -1293,10 +1293,6 @@ fn leads_to_protected(dentry: *const u8) -> bool {
 
 #[inline(always)]
 fn inode_flags(inode: InodeAddress) -> u32 {
-    // A file that is about to be created has none yet.
-    if inode == 0 {
-        return 0;
-    }
     // SAFETY: the value is copied.
     unsafe { PROTECTED_INODES.get(&inode) }
         .copied()
