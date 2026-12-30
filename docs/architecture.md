@@ -117,7 +117,9 @@ removed again after the start.
 Systemd may be about to start a command at that moment. Marking that process would check the
 command, which must always run. So the agent leaves it to the kernel side, and looks again for up to a
 second. This can take longer, for example with `Type=idle`, and a service can also leave a process
-behind that looks the same. So after that second, the agent asks systemd whether the process is its own.
+behind that looks the same. So after that second, the agent asks systemd whether the process is its own. Even that can be an
+imitation: the main process of a service can replace itself with systemd. So the agent looks again
+every second, and guards what is older than 90 seconds in any case. A process cannot change its age.
 
 ### Recognise allowed programs by directory and name
 

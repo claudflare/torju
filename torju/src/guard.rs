@@ -51,6 +51,9 @@ const MAX_LOOKUPS: usize = 10;
 /// How long to wait before asking systemd again after it did not answer.
 const ASK_AGAIN: Duration = Duration::from_secs(10);
 
+/// How long to wait before looking again at processes that systemd seemed to be starting.
+const SCAN_AGAIN: Duration = Duration::from_secs(1);
+
 /// By then, every process that a service was creating before [`loader::attach_fork`]
 /// exists.
 const FORKS_FOLLOWED: Duration = Duration::from_secs(2);
@@ -109,6 +112,8 @@ pub struct Guard {
     existing: Option<Vec<String>>,
     /// When to ask systemd again, if it did not answer.
     ask_again: Option<Instant>,
+    /// When to look again at processes that systemd seemed to be starting.
+    scan_again: Option<Instant>,
     /// Whether running processes may be missing, because systemd did not answer.
     is_incomplete: bool,
     /// The rules in use.
@@ -154,6 +159,7 @@ impl Guard {
             units: Units::new(),
             existing: None,
             ask_again: None,
+            scan_again: None,
             is_incomplete: false,
             applied: BTreeMap::new(),
             directories: BTreeSet::new(),
@@ -293,6 +299,9 @@ impl Guard {
                 self.warn(output, format!("a program stays attached: {error:#}"));
             }
         }
+        if self.scan_again.is_some_and(|at| at <= Instant::now()) {
+            self.scan(false, output);
+        }
         let named = self.config.services.keys().cloned().collect();
         match self.numbers.remove_unused(&named) {
             Ok(gone) => {
@@ -308,11 +317,10 @@ impl Guard {
             || has_old
             || self.forks.is_some()
             || self.numbers.is_removing();
-        let ask_again = self
-            .ask_again
-            .map(|at| at.saturating_duration_since(Instant::now()));
+        let again = [self.ask_again, self.scan_again].into_iter().flatten();
+        let again = again.map(|at| at.saturating_duration_since(Instant::now()));
         let soon = is_waiting.then_some(Duration::from_secs(1));
-        soon.into_iter().chain(ask_again).min()
+        soon.into_iter().chain(again).min()
     }
 
     /// Whether systemd did not answer, and it is time to try again.
@@ -616,7 +624,13 @@ impl Guard {
 
     /// Adds the processes of services that are running already.
     fn add_running(&mut self, output: &mut Output) {
-        if let Err(error) = self.try_add_running(output) {
+        self.scan(true, output);
+    }
+
+    /// `is_first` is false if this only looks again at what systemd seemed to be starting.
+    fn scan(&mut self, is_first: bool, output: &mut Output) {
+        self.scan_again = None;
+        if let Err(error) = self.try_add_running(is_first, output) {
             self.warn(
                 output,
                 format!("services that are already running are not guarded: {error:#}"),
@@ -624,7 +638,7 @@ impl Guard {
         }
     }
 
-    fn try_add_running(&mut self, output: &mut Output) -> Result<()> {
+    fn try_add_running(&mut self, is_first: bool, output: &mut Output) -> Result<()> {
         // Processes that are created from now on are followed.
         match &mut self.forks {
             Some((since, _)) => *since = Instant::now(),
@@ -646,14 +660,22 @@ impl Guard {
                 });
             }
         }
+        let start = Instant::now();
         let found = processes::add_running(
             &mut self.kernel,
             &mut self.scan,
             &self.lists,
             &named,
             &mut self.numbers,
+            is_first,
         )?;
-        self.report_running(&found, output);
+        if found.is_launching {
+            // If systemd does not answer, leave time for everything else.
+            self.scan_again = Some(Instant::now() + SCAN_AGAIN.max(start.elapsed()));
+        }
+        if is_first || found.has_new || !found.failed.is_empty() {
+            self.report_running(&found, output);
+        }
         // The scan can have found web servers in units that are not named.
         let unknown = self.numbers.units().into_iter().map(|(name, _)| name);
         let unknown: BTreeSet<String> = unknown

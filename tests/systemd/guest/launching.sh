@@ -3,7 +3,7 @@
 source /opt/torju-test/lib.sh
 
 # It runs in the process that starts the command, after that has joined the control group.
-printf 'session optional pam_exec.so quiet /bin/sleep 2.5625\n' >/etc/pam.d/slow
+printf 'session optional pam_exec.so quiet /bin/sleep 4.5625\n' >/etc/pam.d/slow
 script=/opt/slow.sh
 cat >$script <<EOF
 echo ran >$work/\$1.command
@@ -31,8 +31,8 @@ for name in "${names[@]}"; do section $name enforce; done >$config
 launch() {
     rm -f $work/*.command $work/*.id $work/*.pre
     systemctl start --no-block "${names[@]}"
-    for _ in $(seq 100); do [ "$(pgrep -fc 'sleep 2\.5625')" -ge ${#names[@]} ] && break; sleep 0.02; done
-    allowed "they are about to start" [ "$(pgrep -fc 'sleep 2\.5625')" -ge ${#names[@]} ]
+    for _ in $(seq 100); do [ "$(pgrep -fc 'sleep 4\.5625')" -ge ${#names[@]} ] && break; sleep 0.02; done
+    allowed "they are about to start" [ "$(pgrep -fc 'sleep 4\.5625')" -ge ${#names[@]} ]
     allowed "nothing has started yet" [ ! -e $work/slow.command ]
     "$@"
     for name in "${names[@]}"; do

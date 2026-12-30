@@ -17,7 +17,10 @@ use aya::{
     maps::{Array, MapData},
     programs::Lsm,
 };
-use rustix::process::{Pid, getpgid};
+use rustix::{
+    process::{Pid, getpgid},
+    time::{ClockId, clock_gettime},
+};
 use torju_common::{
     InodeAddress, MARK_DEFAULT, MARK_FIRST, MODE_BASIC, MODE_LEARN, Mark, NO_SERVICE, SCAN_ADDED,
     SCAN_FAILED, SCAN_UNCHANGED, ServiceNumber, TaskScan, UNKNOWN_SERVICE,
@@ -35,6 +38,14 @@ const MAX_ATTEMPTS: usize = 100;
 /// first, which usually takes a few milliseconds. After that, systemd is asked about them.
 const MAX_LAUNCH: Duration = Duration::from_secs(1);
 const LAUNCH_POLL: Duration = Duration::from_millis(5);
+
+/// After this time, a process does not count as being started any more. A service can run
+/// systemd itself, and then looks the same, but it cannot change the age of its process. This is
+/// the time that systemd gives a service to start, unless its unit says otherwise.
+const MAX_LAUNCH_AGE: Duration = Duration::from_secs(90);
+
+/// The unit of times in `/proc/PID/stat`, on all architectures that Rust supports eBPF for.
+const TICKS_PER_SECOND: u64 = 100;
 
 /// The kernel's `TASK_SCAN`, in which it gets questions and gives answers.
 pub type ScanMap = Array<MapData, TaskScan>;
@@ -68,16 +79,22 @@ pub struct Found {
     pub failed: BTreeMap<ServiceNumber, usize>,
     /// Whether some may be missing, because new ones kept appearing.
     pub is_incomplete: bool,
+    /// Whether the kernel side did not know some of them.
+    pub has_new: bool,
+    /// Whether systemd is still starting some, so that they are not guarded yet. A service can
+    /// imitate this for a while, so they have to be looked at again.
+    pub is_launching: bool,
 }
 
 /// Lets the kernel side guard the running web servers, PHP and named units, with everything
-/// they started.
+/// they started. `waits` is whether to wait for commands that systemd is just starting.
 pub fn add_running(
     kernel: &mut Kernel,
     map: &mut ScanMap,
     lists: &Lists,
     named: &[Named],
     numbers: &mut Numbers,
+    waits: bool,
 ) -> Result<Found> {
     let open = |paths: &BTreeSet<String>| -> Vec<File> {
         let files = paths.iter().map(File::open);
@@ -101,10 +118,10 @@ pub fn add_running(
         named: &named,
         numbers,
         processes: HashMap::new(),
-        launching: 0,
-        waits: true,
+        launching: Vec::new(),
+        launches: None,
     };
-    let found = search.add_all(&mut scanner);
+    let found = search.add_all(&mut scanner, waits);
     scanner.detach()?;
     found
 }
@@ -285,10 +302,21 @@ struct Search<'a> {
     numbers: &'a mut Numbers,
     /// The processes seen so far, by ID.
     processes: HashMap<i32, Process>,
-    /// How many in the last pass were about to start the command of a named unit.
-    launching: usize,
-    /// Whether to wait for them.
-    waits: bool,
+    /// Those that seemed to be about to start the command of a named unit in the last pass.
+    launching: Vec<Launch>,
+    /// The ones that really are, once systemd was asked.
+    launches: Option<Launches>,
+}
+
+struct Launch {
+    pid: i32,
+    parent: i32,
+    unit: String,
+}
+
+struct Launches {
+    /// The others among those that systemd was asked about.
+    imitations: BTreeSet<i32>,
 }
 
 struct Process {
@@ -300,7 +328,7 @@ struct Process {
 }
 
 impl Search<'_> {
-    fn add_all(&mut self, scanner: &mut Scanner) -> Result<Found> {
+    fn add_all(&mut self, scanner: &mut Scanner, waits: bool) -> Result<Found> {
         ensure!(
             fs::read("/proc/1/stat").is_ok(),
             "/proc hides the processes of others, probably because of hidepid="
@@ -312,23 +340,29 @@ impl Search<'_> {
         let mut is_incomplete = false;
         let start = Instant::now();
         let mut attempts = 0;
+        let mut has_new = false;
         for pass in 0.. {
-            self.launching = 0;
-            self.waits = start.elapsed() < MAX_LAUNCH;
+            self.launching.clear();
             if self.add_new(pass, scanner, &mut outcomes)? {
+                has_new = true;
                 attempts += 1;
                 if attempts == MAX_ATTEMPTS {
                     is_incomplete = true;
                     break;
                 }
-            } else if self.launching == 0 {
+            } else if self.launching.is_empty() || self.launches.is_some() {
                 break;
-            } else {
+            } else if waits && start.elapsed() < MAX_LAUNCH {
                 thread::sleep(LAUNCH_POLL);
+            } else {
+                // Only once for all of them, however many a service has left behind.
+                self.launches = Some(ask_about(&self.launching));
             }
         }
         let mut found = Found {
             is_incomplete,
+            has_new,
+            is_launching: !self.launching.is_empty(),
             ..Found::default()
         };
         for (service, outcome) in outcomes.into_values() {
@@ -369,11 +403,11 @@ impl Search<'_> {
             let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
                 continue;
             };
-            let Some((comm, parent)) = parse_stat(&stat) else {
+            let Some(stat) = parse_stat(&stat, uptime()) else {
                 continue;
             };
-            let Some(own) = self.mark_for(pid, parent, comm, scanner)? else {
-                self.launching += 1;
+            let parent = stat.parent;
+            let Some(own) = self.mark_for(pid, stat, scanner)? else {
                 continue;
             };
             // Parents are usually listed first.
@@ -408,8 +442,7 @@ impl Search<'_> {
     fn mark_for(
         &mut self,
         pid: i32,
-        parent: i32,
-        comm: &[u8],
+        Stat { comm, parent, age }: Stat,
         scanner: &mut Scanner,
     ) -> Result<Option<Mark>> {
         // Everything descends from PID 1, so its name is not enough.
@@ -431,14 +464,15 @@ impl Search<'_> {
         if let Some(named) = named
             && scan.is_launching != 0
             && !is_guarded
+            && age < MAX_LAUNCH_AGE
+            && !self.is_imitation(pid)
         {
-            if self.waits {
-                return Ok(None);
-            }
-            // A process that a service has left behind can look the same.
-            if is_started_by_systemd(pid, parent, &named.unit) {
-                return Ok(Some(Mark::default()));
-            }
+            self.launching.push(Launch {
+                pid,
+                parent,
+                unit: named.unit.clone(),
+            });
+            return Ok(None);
         }
         // A process can change its name, and a file can be replaced by an
         // upgrade. So check both.
@@ -465,6 +499,11 @@ impl Search<'_> {
         }))
     }
 
+    fn is_imitation(&self, pid: i32) -> bool {
+        let launches = self.launches.as_ref();
+        launches.is_some_and(|launches| launches.imitations.contains(&pid))
+    }
+
     /// The mark that the ancestors of a process lead to.
     fn mark_of_ancestors(&self, pid: i32) -> Mark {
         let mut mark = Mark::default();
@@ -481,25 +520,47 @@ impl Search<'_> {
     }
 }
 
-/// Whether systemd is about to start a command of `unit` with a process. This can take
-/// seconds, for example with `Type=idle` or if PAM has to ask another machine.
-fn is_started_by_systemd(pid: i32, parent: i32, unit: &str) -> bool {
-    let Ok(answer) = units::ask([unit]) else {
-        // Then nothing shows that it is not so, and what systemd starts must always run.
-        return true;
+/// Asks systemd which of these processes it has started itself. This can take it seconds, for
+/// example with `Type=idle` or if PAM has to ask another machine.
+fn ask_about(launching: &[Launch]) -> Launches {
+    let names: BTreeSet<&str> = launching
+        .iter()
+        .map(|launch| launch.unit.as_str())
+        .collect();
+    let Ok(answer) = units::ask(names) else {
+        // Then nothing shows that it is not so, and what systemd starts must always run. The
+        // age of the processes still limits this.
+        return Launches {
+            imitations: BTreeSet::new(),
+        };
     };
-    let mut started = answer
-        .values()
-        .flat_map(|unit| [unit.main_pid, unit.control_pid])
-        .flatten();
-    // With `PrivatePIDs=yes`, systemd starts a process that creates the one for the command,
-    // and knows either of them.
-    started.any(|started| [pid, parent].contains(&started) || parent_of(started) == Some(pid))
+    let is_imitation = |launch: &&Launch| {
+        let mut started = answer
+            .get(&launch.unit)
+            .into_iter()
+            .flat_map(|unit| [unit.main_pid, unit.control_pid])
+            .flatten();
+        // With `PrivatePIDs=yes`, systemd starts a process that creates the one for the command,
+        // and knows either of them.
+        !started.any(|started| {
+            [launch.pid, launch.parent].contains(&started) || parent_of(started) == Some(launch.pid)
+        })
+    };
+    let imitations = launching.iter().filter(is_imitation);
+    Launches {
+        imitations: imitations.map(|launch| launch.pid).collect(),
+    }
 }
 
 fn parent_of(pid: i32) -> Option<i32> {
     let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
-    parse_stat(&stat).map(|(_, parent)| parent)
+    parse_stat(&stat, Duration::ZERO).map(|stat| stat.parent)
+}
+
+/// The time since the system was started.
+fn uptime() -> Duration {
+    let time = clock_gettime(ClockId::Boottime);
+    Duration::from_secs(time.tv_sec.try_into().unwrap_or(0))
 }
 
 /// The mark of a process with this one, whose parent has the other one. As in the kernel, a
@@ -516,15 +577,31 @@ fn stricter(own: Mark, inherited: Mark) -> Mark {
     }
 }
 
-/// Name and parent from `/proc/PID/stat`: `PID (NAME) STATE PARENT ...`. The
-/// name can contain spaces and parentheses.
-fn parse_stat(stat: &[u8]) -> Option<(&[u8], i32)> {
+/// What `/proc/PID/stat` says about a process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stat<'a> {
+    comm: &'a [u8],
+    parent: i32,
+    /// The time since it was created. Another program does not change this.
+    age: Duration,
+}
+
+/// Reads `PID (NAME) STATE PARENT ...`. The name can contain spaces and parentheses.
+fn parse_stat(stat: &[u8], uptime: Duration) -> Option<Stat<'_>> {
     let start = stat.iter().position(|&b| b == b'(')? + 1;
     let end = stat.iter().rposition(|&b| b == b')')?;
     let comm = stat.get(start..end)?;
     let rest = std::str::from_utf8(stat.get(end + 1..)?).ok()?;
-    let parent = rest.split_whitespace().nth(1)?.parse().ok()?;
-    Some((comm, parent))
+    let mut fields = rest.split_whitespace();
+    let parent = fields.nth(1)?.parse().ok()?;
+    // The parent is field 4, and the time when it was created is field 22.
+    let created: u64 = fields.nth(17)?.parse().ok()?;
+    let created = Duration::from_secs(created / TICKS_PER_SECOND);
+    Some(Stat {
+        comm,
+        parent,
+        age: uptime.saturating_sub(created),
+    })
 }
 
 #[cfg(test)]
@@ -533,10 +610,26 @@ mod tests {
 
     #[test]
     fn stat_with_a_misleading_name() {
-        let stat = b"42 (a) S 1 (b) R 7 42 42 0";
-        assert_eq!(parse_stat(stat), Some((&b"a) S 1 (b"[..], 7)));
-        assert_eq!(parse_stat(b"42 (nginx"), None);
-        assert_eq!(parse_stat(b")("), None);
+        let fields = "42 42 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 1050 0 0";
+        let stat = format!("42 (a) S 1 (b) R 7 {fields}");
+        let expected = Stat {
+            comm: b"a) S 1 (b",
+            parent: 7,
+            age: Duration::from_secs(20),
+        };
+        let uptime = Duration::from_secs(30);
+        assert_eq!(parse_stat(stat.as_bytes(), uptime), Some(expected));
+        assert_eq!(parse_stat(b"42 (nginx", uptime), None);
+        assert_eq!(parse_stat(b")(", uptime), None);
+    }
+
+    #[test]
+    fn the_age_of_a_process() {
+        let stat = fs::read("/proc/self/stat").unwrap();
+        let age = parse_stat(&stat, uptime()).unwrap().age;
+        assert!(age < Duration::from_secs(60), "{age:?}");
+        let stat = fs::read("/proc/1/stat").unwrap();
+        assert!(parse_stat(&stat, uptime()).unwrap().age >= age);
     }
 
     #[test]

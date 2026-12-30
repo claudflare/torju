@@ -3,7 +3,8 @@
 Usage: app.py DIRECTORY
 
 Reads `*.command` in that directory, and writes the exit status to `*.result`: 13 if the
-program was blocked, 127 if it does not exist. "orphan PROGRAM" leaves its parent first.
+program was blocked, 127 if it does not exist. "orphan PROGRAM" leaves its parent first, and
+"become PROGRAM" replaces the service itself.
 """
 
 import errno
@@ -31,6 +32,8 @@ def orphan(arguments):
 def run(arguments):
     if arguments[0] == "orphan":
         return orphan(arguments[1:])
+    if arguments[0] == "become":
+        os.execv(arguments[1], arguments[1:])
     try:
         done = subprocess.run(
             arguments, stdin=subprocess.DEVNULL, capture_output=True, timeout=8

@@ -70,6 +70,10 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   found. Naming its unit guards it.
 - Instances of a template, such as `app@NAME.service`, have to be named one by one. If their names are
   not known in advance, as with `Accept=yes` in a socket, they cannot be guarded.
+- If a service that was started less than 90 seconds ago has replaced its main process with systemd
+  when Torju starts, it is guarded once the 90 seconds are over, and what it starts until then
+  within about a second. Until then, it looks like a service that systemd is still starting. On the
+  other hand, if systemd really takes longer than that, the command is checked like any other.
 - A web server that was just installed is guarded once the agent has noticed it, usually within
   milliseconds. One that starts before that is found afterwards.
 - A web server in a container that shares the PID namespace of the host (`--pid=host`) cannot be
