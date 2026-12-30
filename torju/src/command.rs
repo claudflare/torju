@@ -65,7 +65,11 @@ pub fn output(
         }
     };
     let answer = answer?;
-    ensure!(status.exit_status() == Some(0), "{name} failed: {status:?}");
+    if let Some(signal) = status.terminating_signal() {
+        bail!("{name} was ended by signal {signal}");
+    }
+    let status = status.exit_status().unwrap_or_default();
+    ensure!(status == 0, "{name} failed with status {status}");
     Ok(answer)
 }
 

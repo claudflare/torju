@@ -100,7 +100,7 @@ fn print(config: &Config, web: &BTreeSet<String>, output: &mut impl Write) -> Re
     for (name, service) in &config.services {
         writeln!(
             output,
-            "{:<8} {}  ({} programs and {} files allowed)",
+            "{:<8} {}  (allowed programs: {}, files: {})",
             service.mode.name(),
             printable(short_name(name)),
             service.allow.len(),
@@ -131,6 +131,6 @@ mod tests {
         let output = String::from_utf8(output).unwrap();
         assert_eq!(output.lines().count(), 3, "{output:?}");
         assert!(!output.contains('\u{1b}'));
-        assert!(output.contains("learn    nginx  (0 programs"));
+        assert!(output.contains("learn    nginx  (allowed programs: 0"));
     }
 }
