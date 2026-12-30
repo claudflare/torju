@@ -272,17 +272,38 @@ denied "still enforced" as_panel "/usr/bin/curl --version"
 rm /etc/torju/unrelated $state/unrelated
 
 echo "== an allowed program"
-tool=/usr/local/bin/tool
-cp /usr/bin/true $tool
-configure <<<"${panel/\"\/usr\/bin\/id\"/\"$tool\"}"
+tool=/srv/tools/tool
+attacks_on_program() {
+    echo "changed|echo x >>$tool"
+    echo "truncated|truncate -s 1 $tool"
+    echo "mode|chmod 777 $tool"
+    echo "owner|chown www-data $tool"
+    echo "replaced|cp /usr/bin/curl /srv/x && mv /srv/x $tool"
+    echo "replaced after it was deleted|rm $tool && cp /usr/bin/curl $tool"
+    echo "directory replaced|mv /srv/tools /srv/old-tools"
+}
+new_program() {
+    [ ! -e /srv/old-tools ] || mv /srv/old-tools /srv/tools
+    mkdir -p /srv/tools
+    cp /usr/bin/true $tool.new && mv $tool.new $tool
+}
+new_program
+# The service is not enforced yet, and nothing knows this program.
+configure <<<"${panel/enforce/learn}"
+while IFS='|' read -r name attack; do
+    allowed "control: $name" as_panel "$attack" </dev/null
+    new_program
+done < <(attacks_on_program)
+# `allow-write` for the program itself does not count.
+with_tool=${panel/\"\/usr\/bin\/id\"/\"$tool\"}
+configure <<<"${with_tool/\"\/etc\/passwd\"/\"$tool\"}"
+reported "it cannot be writable too" "\"panel\" may not change $tool, although allow-write says so"
 sleep 0.3
 allowed "it runs" as_panel $tool
-for attack in "changed|echo x >>$tool" "truncated|truncate -s 1 $tool" "mode|chmod 777 $tool" "owner|chown www-data $tool" \
-    "replaced|cp /usr/bin/curl /srv/x && mv /srv/x $tool" "replaced after it was deleted|rm $tool && cp /usr/bin/curl $tool" \
-    "directory replaced|mv /usr/local/bin /usr/local/old"; do
-    denied "${attack%%|*}" as_panel "${attack#*|}"
-    [ -e $tool ] || cp /usr/bin/true $tool
-done
+while IFS='|' read -r name attack; do
+    denied "$name" as_panel "$attack" </dev/null
+    new_program
+done < <(attacks_on_program)
 allowed "it still runs" as_panel $tool
 
 echo "== a blocked change fails with EACCES"

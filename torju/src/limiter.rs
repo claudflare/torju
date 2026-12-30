@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use torju_common::MAX_SEEN;
+
 const WINDOW: Duration = Duration::from_secs(30);
 
 /// Events with the same rule and user that are written in each window.
@@ -23,6 +25,8 @@ type Source = Option<(u32, u32)>;
 pub struct Limiter {
     started: Instant,
     counts: HashMap<Source, u32>,
+    /// Reports of something that is not blocked, up to `MAX_SEEN`.
+    reports: u32,
 }
 
 impl Limiter {
@@ -30,7 +34,19 @@ impl Limiter {
         Self {
             started: Instant::now(),
             counts: HashMap::new(),
+            reports: 0,
         }
+    }
+
+    /// Whether to write a report of something that is not blocked. The kernel side sends each
+    /// one once and then remembers it, until it has no room left. So none of those may be
+    /// lost, and there are not many.
+    pub fn allows_report(&mut self, rule: u32, uid: u32) -> bool {
+        if self.reports < MAX_SEEN {
+            self.reports += 1;
+            return true;
+        }
+        self.allows(rule, uid)
     }
 
     /// Counts an event, and returns whether to write it.
@@ -79,6 +95,14 @@ mod tests {
         assert_eq!(limiter.next_window(true), [(Some((1, 1000)), 5)]);
         assert!(limiter.allows(1, 1000));
         assert_eq!(limiter.next_window(true), []);
+    }
+
+    #[test]
+    fn reports_that_come_once_are_not_held_back() {
+        let mut limiter = Limiter::new();
+        assert!((0..MAX_SEEN).all(|_| limiter.allows_report(1, 33)));
+        let written = (0..MAX_EVENTS + 5).filter(|_| limiter.allows_report(1, 33));
+        assert_eq!(written.count(), MAX_EVENTS as usize);
     }
 
     #[test]

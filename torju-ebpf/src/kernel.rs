@@ -636,7 +636,11 @@ pub unsafe fn unit_name(task: *const u8, buffer: *mut [u8; UNIT_BUFFER_LEN]) -> 
                 end.cast::<[u8; 8]>().read_volatile()
             };
             if u64::from_ne_bytes(end) == u64::from_ne_bytes(*SUFFIX) {
-                found = name;
+                // systemd adds this to names that mean something else to the kernel, such as
+                // `io.service`, and to those that start with it already.
+                // SAFETY: in bounds, and written above.
+                let first = unsafe { buffer.cast::<u8>().read_volatile() };
+                found = name + u64::from(first == b'_');
             }
         }
         let parent: *const u8 = field(state, &OFF_CSS_PARENT)?;

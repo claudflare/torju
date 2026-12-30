@@ -32,6 +32,16 @@ const MASK: WatchFlags = WatchFlags::CREATE
     .union(WatchFlags::ATTRIB)
     .union(WatchFlags::ONLYDIR);
 
+/// Events after which a file is complete.
+const COMPLETE: ReadFlags = ReadFlags::CLOSE_WRITE
+    .union(ReadFlags::MOVED_TO)
+    .union(ReadFlags::MOVED_FROM)
+    .union(ReadFlags::DELETE);
+
+/// Events that are handled before anything else runs again. A service can cause them without a
+/// pause.
+const MAX_EVENTS_PER_TURN: usize = 4096;
+
 /// What may have changed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changes {
@@ -172,7 +182,10 @@ impl Watcher {
         let mut gone = HashSet::new();
         let mut buffer = [const { MaybeUninit::uninit() }; 8192];
         let mut reader = inotify::Reader::new(self.inotify.as_fd(), &mut buffer);
-        loop {
+        let mut count = 0;
+        // What is in the buffer already would be lost.
+        while count < MAX_EVENTS_PER_TURN || !reader.is_buffer_empty() {
+            count += 1;
             let event = match reader.next() {
                 Ok(event) => event,
                 Err(Errno::INTR) => continue,
@@ -193,7 +206,10 @@ impl Watcher {
                 directory.is_some_and(|path| self.fixed.get(path) == Some(&watch))
             };
             let config = self.config.file_name().unwrap_or_default();
-            if name == config.as_encoded_bytes() && is_in(self.config.parent()) {
+            if name == config.as_encoded_bytes()
+                && is_in(self.config.parent())
+                && (event.events().intersects(COMPLETE) || !is_new_file(&self.config))
+            {
                 changes.config = true;
             }
             if name.starts_with(GENERATOR) && is_in(Some(&self.systemd)) {
@@ -236,6 +252,12 @@ impl Watcher {
         let inodes = entries.filter(is_generator).map(|entry| entry.ino());
         Some((metadata.mtime(), metadata.mtime_nsec(), inodes.collect()))
     }
+}
+
+/// Whether someone may have just created this file, and will write to it. Links and
+/// directories are complete once they exist.
+fn is_new_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.nlink() == 1)
 }
 
 #[cfg(test)]
@@ -294,6 +316,21 @@ mod tests {
         assert!(setup.is_waiting());
         assert!(setup.watcher.read(false).config);
         fs::remove_file(setup.path("etc/config.toml")).unwrap();
+        assert!(setup.watcher.read(false).config);
+        // It only counts once it is complete.
+        let file = File::create(setup.path("etc/config.toml")).unwrap();
+        assert!(!setup.watcher.read(false).config);
+        drop(file);
+        assert!(setup.watcher.read(false).config);
+        // What is never written to is complete at once.
+        fs::remove_file(setup.path("etc/config.toml")).unwrap();
+        setup.watcher.read(false);
+        fs::create_dir(setup.path("etc/config.toml")).unwrap();
+        assert!(setup.watcher.read(false).config);
+        fs::remove_dir(setup.path("etc/config.toml")).unwrap();
+        fs::write(setup.path("etc/other"), "x").unwrap();
+        setup.watcher.read(false);
+        fs::hard_link(setup.path("etc/other"), setup.path("etc/config.toml")).unwrap();
         assert!(setup.watcher.read(false).config);
         // The directory is replaced.
         fs::rename(setup.path("etc"), setup.path("old")).unwrap();

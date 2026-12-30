@@ -2,7 +2,7 @@
 # Checks which programs count as a web server or PHP, what applies to those they start, and
 # that nothing lifts it.
 #
-# Usage: services.sh TORJU_BINARY [running|threads|default|builtin]
+# Usage: services.sh TORJU_BINARY [running|threads|default|builtin|full]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -251,7 +251,7 @@ denied "container runtime that a service starts" $nginx -c "$dockerd -c 'curl --
 denied "container of a service" $nginx -c 'runtime; exit $?'
 denied "tool in another control group" $nginx -c "mkdir -p $groups/other && echo \$\$ >$groups/other/cgroup.procs && curl --version; exit \$?"
 denied "tool that pretends to be a service" $nginx -c "$(declare -f as_nginx); nginx=$nginx node=$node as_nginx; exit \$?"
-denied "systemd" $nginx -c "/usr/lib/systemd/systemd-executor --help || true; curl --version; exit \$?"
+denied "tool, after it has started systemd-executor" $nginx -c "/usr/lib/systemd/systemd-executor --help || true; curl --version; exit \$?"
 allowed "sshd that no service has started" $sshd -c 'curl --version'
 allowed "container that no service has started" runtime
 allowed "Node.js without a named unit" $node -c 'curl --version && sh -c true'
@@ -263,6 +263,46 @@ check_and_go_on="$nginx -c true; curl --version && echo job >/etc/cron.d/certbot
 allowed "the rest of the unit is not guarded" in_unit certbot $node -c "$check_and_go_on"
 # The same for units that start later, whose web server the agent has seen by then.
 allowed "neither is it the next time" in_unit certbot $node -c "$check_and_go_on"
+
+echo "== what is never guarded"
+unit user@1000 $node
+unit ssh $sshd
+printf '[service."user@1000"]\nmode = "basic"\n[service.ssh]\nmode = "enforce"\n' | configure
+reported "session of a user" '"user@1000" is never guarded'
+reported "sshd" '"ssh" is never guarded'
+allowed "program in a session" in_unit user@1000 $node -c 'curl --version'
+allowed "program below sshd" in_unit ssh $sshd -c 'curl --version'
+denied "web server in a session" in_unit user@1000 $nginx -c 'curl --version; exit $?'
+denied "web server below sshd" in_unit ssh $nginx -c 'curl --version; exit $?'
+
+echo "== a service that wants to look like sshd"
+mkdir /srv/venv
+ln -s $node /srv/venv/python
+chown -h www-data /srv/venv /srv/venv/python
+unit app /srv/venv/python
+daemon_reload
+waiting() { rm -f $work/result; in_unit app $node -c "until [ -e $work/go ]; do sleep 0.1; done; /usr/bin/id && touch $work/result" >/dev/null 2>&1 & waiting=$!; }
+rm -f $work/go
+waiting
+printf '[service.app]\nmode = "enforce"\n' | configure
+sleep 0.5
+ln -sfn $sshd /srv/venv/python
+daemon_reload
+touch /usr/local/bin/something # The agent looks everything up again.
+sleep 1.5
+denied "its link leads to sshd now" it_ran
+not_reported "it counts as sshd" '"app" is never guarded'
+
+echo "== a unit whose control group has another name"
+unit io $node
+rmdir $groups/io.service
+mkdir $groups/_io.service
+sed -i 's|^ControlGroup=.*|ControlGroup=/_io.service|' $units/io.service
+printf '[service.io]\nmode = "enforce"\n' | configure
+allowed "a web server in it" in_unit _io $nginx -c true
+denied "it is enforced" in_unit _io $nginx -c '/usr/bin/id; exit $?'
+logged "event with the name of the unit" '"action":"block","rule":"not-allowed","service":"io"'
+rm $config
 
 echo "== own program"
 allowed "after it was started" in_unit web $nginx -c "$nginx -c true"
@@ -310,6 +350,59 @@ start
 for program in "${programs[@]}"; do
     denied "$program, at the start" "$program" -c 'curl --version; exit $?'
 done
+stop
+
+fi
+if runs full; then
+
+# A small web server that only waits.
+waiter=/usr/local/sbin/caddy
+cp "$(command -v busybox)" $waiter
+start
+echo "== units that come and go"
+unit first $nginx
+rm -f $work/go $work/tried $work/escaped
+in_unit first $nginx -c "(setsid $nginx -c 'until [ -e $work/go ]; do sleep 0.1; done
+    curl --version && : >$work/escaped; : >$work/tried' &)" >/dev/null 2>&1
+for i in $(seq 700); do
+    mkdir $groups/unit-$i.service
+    in_unit unit-$i $nginx -c true
+    rmdir $groups/unit-$i.service
+done
+sleep 1.5
+touch $work/go
+for _ in $(seq 50); do [ -e $work/tried ] && break; sleep 0.1; done
+allowed "a detached process is still there" [ -e $work/tried ]
+allowed "it is still guarded" [ ! -e $work/escaped ]
+logged "its events have the name of its unit" '"action":"block","rule":"service-tools","service":"first"'
+unit later $nginx
+denied "a unit that starts later" in_unit later $nginx -c 'curl --version; exit $?'
+logged "its events have its name" '"action":"block","rule":"service-tools","service":"later"'
+
+echo "== too many units"
+for i in $(seq 1100); do
+    mkdir $groups/many-$i.service
+    (echo $BASHPID >$groups/many-$i.service/cgroup.procs; exec -a sleep $waiter 1000) &
+done
+sleep 1
+unit last $nginx
+denied "web server in one more" in_unit last $nginx -c 'curl --version; exit $?'
+reported "it says so" 'there are too many services. "(many-[0-9]*|last)" is guarded, but nothing can be allowed for it'
+logged "event without a name" '"action":"block","rule":"service-tools","service":null'
+pkill -x -f 'sleep 1000'
+sleep 4
+in_unit last $nginx -c 'curl --version'
+logged "there is room again" '"action":"block","rule":"service-tools","service":"last"'
+
+echo "== too many reports"
+allowed "no room is left" python3 $here/fill_map.py SEEN 0
+: >$work/events
+for _ in 1 2 3; do in_unit later $nginx -c /usr/bin/id >/dev/null; done
+sleep 0.5
+count=$(grep -ac '"action":"alert",.*"path":"/usr/bin/id"' $work/events)
+allowed "each start is reported" [ "$count" = 3 ]
+[ "$count" = 3 ] || { echo "$count events:"; tr -d '\0' <$work/events | cut -c1-400; }
+denied "still guarded" in_unit later $nginx -c 'curl --version; exit $?'
 stop
 
 fi

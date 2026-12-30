@@ -39,6 +39,7 @@ all=(
     "config-kills config.sh kills"
     "config-kills-again config.sh kills-again"
     "config-order config.sh order"
+    "services-full services.sh full"
     "services-builtin services.sh builtin"
     "services-running services.sh running"
     "services-threads services.sh threads"

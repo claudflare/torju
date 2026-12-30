@@ -45,7 +45,7 @@ def main():
         added.append(key)
     else:
         sys.exit("the map did not get full")
-    for key in added[-int(sys.argv[2]):]:
+    for key in added[len(added) - int(sys.argv[2]):]:
         bpf(DELETE_ELEM, struct.pack("IIQ", fd, 0, ctypes.addressof(key)))
     print(f"{len(added)} entries added: {os.strerror(ctypes.get_errno())}")
 

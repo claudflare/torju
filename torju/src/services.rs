@@ -134,7 +134,7 @@ pub struct Lists {
     /// Existing web servers and PHP.
     pub web: BTreeSet<String>,
     /// Existing programs that are never guarded.
-    exempt: BTreeSet<String>,
+    pub exempt: BTreeSet<String>,
     /// Existing programs that are never the own program of a service.
     never_own: BTreeSet<String>,
     /// The entries for them.

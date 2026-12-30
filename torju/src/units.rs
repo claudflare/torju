@@ -76,7 +76,13 @@ pub fn of_process(cgroup: &str) -> (Option<&str>, &str) {
         .find_map(|line| line.strip_prefix("0::"))
         .unwrap_or_default();
     let is_service = |name: &&str| name.len() > SUFFIX.len() && name.ends_with(SUFFIX);
-    (path.split('/').find(is_service), path)
+    // systemd adds this to names that mean something else to the kernel, such as `io.service`,
+    // and to those that start with it already.
+    let unit = path.split('/').find(is_service);
+    (
+        unit.map(|name| name.strip_prefix('_').unwrap_or(name)),
+        path,
+    )
 }
 
 /// Whether this is the name of a template. No unit has it, only those made from it, such as
@@ -131,13 +137,26 @@ fn run(arguments: &[&str]) -> Result<String> {
     command::output("systemctl", &arguments, DEFAULT_SEARCH_PATH, TIMEOUT)
 }
 
-/// Reads the answer: a block for each unit, with an empty line in between.
+/// Reads the answer: a block for each unit, with an empty line in between. The arguments of a
+/// command can contain empty lines too, but no property follows those.
 fn parse(answer: &str) -> Vec<Unit> {
-    let blocks = answer.split("\n\n").map(str::trim);
-    blocks
-        .filter(|block| !block.is_empty())
-        .map(parse_unit)
-        .collect()
+    let mut blocks: Vec<String> = Vec::new();
+    for part in answer.split("\n\n") {
+        let key = part.trim_start().split_once('=').map(|(key, _)| key);
+        match blocks.last_mut() {
+            Some(block) if !key.is_some_and(is_property) => {
+                block.push('\n');
+                block.push_str(part);
+            }
+            _ => blocks.push(part.to_owned()),
+        }
+    }
+    let blocks = blocks.iter().filter(|block| !block.trim().is_empty());
+    blocks.map(|block| parse_unit(block)).collect()
+}
+
+fn is_property(key: &str) -> bool {
+    PROPERTIES.split(',').any(|property| property == key)
 }
 
 fn parse_unit(block: &str) -> Unit {
@@ -244,6 +263,27 @@ ActiveState=inactive
         assert_eq!(ssh.has_private_pids, Some(false));
         assert!(missing.is_missing && !missing.is_active);
         assert_eq!((missing.main_pid, missing.has_private_pids), (None, None));
+    }
+
+    #[test]
+    fn arguments_can_have_several_lines() {
+        let script = "argv[]=/bin/sh -c a\n\nb x=1\n\n; ignore_errors=no";
+        let answer = ANSWER.replace("argv[]=/usr/sbin/sshd -t ; ignore_errors=no", script);
+        assert_ne!(answer, ANSWER);
+        assert_eq!(parse(&answer), parse(ANSWER));
+    }
+
+    #[test]
+    fn control_groups_can_have_another_name_than_the_unit() {
+        let unit = |name| {
+            of_process(&format!("0::/system.slice/{name}/x.service"))
+                .0
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(unit("nginx.service"), "nginx.service");
+        assert_eq!(unit("_io.service"), "io.service");
+        assert_eq!(unit("__x.service"), "_x.service");
     }
 
     #[test]

@@ -27,8 +27,8 @@ use torju_common::{
     DIR_LEADS_TO_PROTECTED, EVENT_EXEC, EVENT_IS_UNSAFE, EVENT_MOUNT, EVENT_UNIT, EVENT_WRITE,
     Event, FILE_NAME_LEN, FileName, INODE_HAS_ALLOWED, INODE_IS_LOCKED, INODE_IS_PROGRAM,
     INODE_PROTECTED, InodeAddress, KERNEL_NUMBERS, MARK_DEFAULT, MARK_FIRST, MARK_STARTING,
-    MARK_STARTING_SHIFT, MAX_DIRECTORY_DEPTH, MODE_BASIC, MODE_ENFORCE, MODE_LEARN, MODE_NONE,
-    MODE_OFF, Mark, NAME_OF_LINK, NAME_OF_PROGRAM, NO_DEVICE, NO_SERVICE, PATH_CAPACITY,
+    MARK_STARTING_SHIFT, MAX_DIRECTORY_DEPTH, MAX_SEEN, MODE_BASIC, MODE_ENFORCE, MODE_LEARN,
+    MODE_NONE, MODE_OFF, Mark, NAME_OF_LINK, NAME_OF_PROGRAM, NO_DEVICE, NO_SERVICE, PATH_CAPACITY,
     PATH_LEN_UNKNOWN, PROGRAM_IS_EXEMPT, PROGRAM_IS_WEB, RULE_MEMFD, RULE_NOT_ALLOWED,
     RULE_PATH_LEN, RULE_SERVICE_FILES, RULE_SERVICE_SHELLS, RULE_SERVICE_TOOLS,
     RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, SCAN_ADDED, SCAN_FAILED, SCAN_UNCHANGED, Seen,
@@ -164,7 +164,7 @@ static ALLOWED_FILES: HashMap<Allowed, u32> = HashMap::with_max_entries(1024, 0)
 
 /// What was reported. If there is no room left, everything else is reported each time.
 #[map]
-static SEEN: HashMap<Seen, u32> = HashMap::with_max_entries(4096, 0);
+static SEEN: HashMap<Seen, u32> = HashMap::with_max_entries(MAX_SEEN, 0);
 
 /// Files and directories that matter for what services must not change, and their
 /// `INODE_*` and `DIR_*` flags.
@@ -264,7 +264,7 @@ fn load(value: *const u32) -> u32 {
     unsafe { value.read_volatile() }
 }
 
-/// Whether systemd has created the current process, to start the command of a unit with it.
+/// Whether systemd has created the process of `task`, to start the command of a unit with it.
 ///
 /// This is only so until that command starts: until then, the process runs the program of
 /// systemd or its executor.
@@ -451,7 +451,7 @@ unsafe fn find_service(task: *const u8, file: *const u8, scratch: *mut Scratch) 
         let state = state_of(service);
         let is_named = is_launched()
             && matches!(state.mode, MODE_LEARN | MODE_BASIC | MODE_ENFORCE)
-            && load(&raw const (*found).program) != PROGRAM_IS_EXEMPT;
+            && (state.is_unknown == 0 || load(&raw const (*found).program) != PROGRAM_IS_EXEMPT);
         if state.mode == MODE_OFF || !(is_named || is_web()) {
             return;
         }
@@ -692,6 +692,7 @@ fn state_of(service: ServiceNumber) -> ServiceState {
         .unwrap_or(ServiceState {
             mode: MODE_NONE,
             policy: 0,
+            is_unknown: 0,
         })
 }
 
@@ -1410,6 +1411,7 @@ pub fn task_getpgid(ctx: LsmContext) -> i32 {
         unsafe {
             (*scan).executable = kernel::executable(task as *const u8).unwrap_or(0);
             (*scan).is_contained = is_contained(task as *const u8).into();
+            (*scan).is_launching = is_launched(task as *const u8).into();
             (*scan).previous = mark_of(task);
             (*scan).outcome = add_mark(task, (*scan).wanted);
         }

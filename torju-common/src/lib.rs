@@ -68,7 +68,8 @@ pub type TaskAddress = u64;
 
 /// A web server or PHP. The value of a program in `SERVICES`.
 pub const PROGRAM_IS_WEB: u32 = 1;
-/// `sshd` or a container runtime, which are not guarded even if their unit is named.
+/// `sshd` or a container runtime. Guarding does not start with these, except in a unit that is
+/// named although it should start something else.
 pub const PROGRAM_IS_EXEMPT: u32 = 2;
 
 /// Number of a service: a unit that is guarded, or in which something is.
@@ -113,6 +114,8 @@ pub struct ServiceState {
     pub mode: u32,
     /// Selects the entries of `ALLOWED_PROGRAMS` and `ALLOWED_FILES` that count.
     pub policy: u32,
+    /// Not zero if systemd could not say what the unit starts, which can be `sshd` then.
+    pub is_unknown: u32,
 }
 
 /// Something that a service may start or change.
@@ -126,6 +129,9 @@ pub struct Allowed {
     /// meant, which can also be a file, with everything in it.
     pub name: [u8; FILE_NAME_LEN],
 }
+
+/// Room in `SEEN`. Until it is full, no event with `ACTION_ALERT` comes twice.
+pub const MAX_SEEN: u32 = 4096;
 
 /// Something that was reported, and is not reported again.
 #[repr(C)]
@@ -201,6 +207,10 @@ pub struct TaskScan {
     pub outcome: u32,
     /// Set by the program: 1 if the thread is in a container.
     pub is_contained: u32,
+    /// Set by the program: 1 if systemd has created the process to start a command with it,
+    /// and has not done so yet.
+    pub is_launching: u32,
+    pub reserved: u32,
 }
 
 /// Nothing, or the thread had this mark before.
@@ -282,10 +292,10 @@ mod tests {
     #[test]
     fn shared_structs_have_no_padding() {
         assert_eq!(size_of::<Mark>(), 2 * 4);
-        assert_eq!(size_of::<ServiceState>(), 2 * 4);
+        assert_eq!(size_of::<ServiceState>(), 3 * 4);
         assert_eq!(size_of::<Allowed>(), 2 * 4 + 8 + FILE_NAME_LEN);
         assert_eq!(size_of::<Seen>(), 2 * 4 + 2 * 8 + 2 * 4 + FILE_NAME_LEN);
-        assert_eq!(size_of::<TaskScan>(), 8 + 2 * 8 + 2 * 4);
+        assert_eq!(size_of::<TaskScan>(), 8 + 2 * 8 + 4 * 4);
         assert_eq!(size_of::<FileName>(), 8 + FILE_NAME_LEN);
         assert_eq!(size_of::<Event>(), 12 * 4 + 2 * COMM_LEN + EVENT_PATH_LEN);
     }

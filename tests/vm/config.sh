@@ -69,6 +69,15 @@ fi
 if runs change; then
 
 echo "== a file that is rejected, on a change"
+write '[service.web]\nmode = "enforce"\nallows = []\n'
+reported "a mistake" 'unknown field `allows`'
+printf '%s\n' "$valid" | configure
+sleep 0.3
+: >$work/log
+write '[service.web]\nmode = "enforce"\nallows = []\n'
+reported "the same mistake again" 'unknown field `allows`'
+printf '%s\n' "$valid" | configure
+sleep 0.3
 for entry in "${rejected[@]}"; do
     IFS='|' read -r name pattern content <<<"$entry"
     configure < <(printf "$content")
@@ -179,7 +188,8 @@ at_start "valid file that differs from the copy" defaults ""
 fi
 if runs systemd; then
 
-asked() { grep -c show $work/asked; }
+# Every question, also the one for the names of all units.
+asked() { wc -l <$work/asked; }
 echo "== systemd cannot be asked"
 printf '%s\n' "$valid" >$config
 touch $work/systemd-is-down
@@ -196,12 +206,18 @@ allowed "the agent asks again" test -e $copy
 allowed "own program" in_web $nginx -c true
 
 echo "== systemd is asked only when something has changed"
+# An unknown name takes a second question, for a suggestion.
+configure < <(printf '%s\n[service.missing]\nmode = "basic"\n' "$valid")
+reported "unknown name" 'there is no service "missing"'
 sleep 1.5
 before=$(asked)
 allowed "programs start" in_web /usr/bin/true
-touch /etc/something-else
-sleep 3
+# The agent watches this directory, and a mount could matter too.
+for i in 1 2 3; do cp /usr/bin/true /usr/local/bin/something-$i; mount -t tmpfs tmpfs /mnt; umount /mnt; sleep 0.7; done
 allowed "not for this" [ "$(asked)" = "$before" ]
+printf '%s\n' "$valid" | configure
+sleep 0.5
+before=$(asked)
 cp /usr/bin/true /usr/local/bin/other-server
 sed -i 's|^ExecStart=.*|ExecStart={ path=/usr/local/bin/other-server ; argv[]=/usr/local/bin/other-server ; }|' $units/web.service
 denied "new own program, before systemd has read the unit file" in_web /usr/local/bin/other-server

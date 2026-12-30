@@ -7,6 +7,8 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result, ensure};
@@ -28,6 +30,11 @@ const HOOK: &str = "task_getpgid";
 /// How often to look for processes and threads that were created in the meantime. Only
 /// services that keep creating them very quickly need more than a few attempts.
 const MAX_ATTEMPTS: usize = 100;
+
+/// How long to wait for commands that systemd is just starting. It prepares each process
+/// first, which takes a few milliseconds.
+const MAX_LAUNCH: Duration = Duration::from_secs(1);
+const LAUNCH_POLL: Duration = Duration::from_millis(5);
 
 /// The kernel's `TASK_SCAN`, in which it gets questions and gives answers.
 pub type ScanMap = Array<MapData, TaskScan>;
@@ -60,21 +67,30 @@ pub fn add_running(
     named: &[Named],
     numbers: &mut Numbers,
 ) -> Result<Found> {
-    let files: Vec<File> = lists
-        .web
-        .iter()
-        .filter_map(|path| File::open(path).ok())
-        .collect();
+    let open = |paths: &BTreeSet<String>| -> Vec<File> {
+        let files = paths.iter().map(File::open);
+        files.filter_map(Result::ok).collect()
+    };
+    let files = open(&lists.web);
     let mut scanner = Scanner::attach(kernel, map, &files)?;
+    // If systemd cannot say what a unit starts, `sshd` in it shows that it is not to be
+    // guarded.
+    let exempt = if named.iter().any(|named| named.control_group.is_none()) {
+        scanner.units_with(&open(&lists.exempt))?
+    } else {
+        BTreeSet::new()
+    };
     let named: Vec<&Named> = named
         .iter()
-        .filter(|named| named.control_group.is_some() || !is_exempt(&named.unit, lists))
+        .filter(|named| named.control_group.is_some() || !exempt.contains(&named.unit))
         .collect();
     let mut search = Search {
         lists,
         named: &named,
         numbers,
         processes: HashMap::new(),
+        launching: 0,
+        waits: true,
     };
     let found = search.add_all(&mut scanner);
     scanner.detach()?;
@@ -136,18 +152,6 @@ fn is_first_of_namespace(status: &str) -> bool {
     field("NSpid:").skip(1).eq(["1"]) && field("PPid:").eq(["1"])
 }
 
-/// Whether `sshd` or a container runtime runs in a unit, which is never guarded then. This
-/// is for the case that systemd cannot say what the unit starts.
-fn is_exempt(unit: &str, lists: &Lists) -> bool {
-    let processes = processes().unwrap_or_default();
-    processes.into_iter().any(|pid| {
-        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
-        units::of_process(&cgroup).0 == Some(unit)
-            && fs::read_link(format!("/proc/{pid}/exe"))
-                .is_ok_and(|path| path.to_str().is_some_and(|path| lists.is_exempt(path)))
-    })
-}
-
 fn processes() -> Result<Vec<i32>> {
     let entries = fs::read_dir("/proc").context("cannot list processes")?;
     let names = entries.flatten().map(|entry| entry.file_name());
@@ -186,6 +190,25 @@ impl<'a> Scanner<'a> {
     fn detach(self) -> Result<()> {
         program(&mut self.kernel.ebpf)?.detach(self.link)?;
         Ok(())
+    }
+
+    /// The units in which one of these programs runs. `/proc/PID/exe` would need the
+    /// permission to debug other processes.
+    fn units_with(&mut self, programs: &[File]) -> Result<BTreeSet<String>> {
+        let programs = programs.iter().map(|file| self.kernel.inode(file));
+        let programs: BTreeSet<InodeAddress> = programs.collect::<Result<_>>()?;
+        let mut units = BTreeSet::new();
+        for pid in processes()? {
+            if programs.contains(&self.scan(pid, Mark::default())?.executable) {
+                let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup"));
+                units.extend(
+                    units::of_process(&cgroup.unwrap_or_default())
+                        .0
+                        .map(str::to_owned),
+                );
+            }
+        }
+        Ok(units)
     }
 
     /// Returns whether any thread of the process did not have this mark before.
@@ -250,6 +273,10 @@ struct Search<'a> {
     numbers: &'a mut Numbers,
     /// The processes seen so far, by ID.
     processes: HashMap<i32, Process>,
+    /// How many in the last pass were about to start the command of a named unit.
+    launching: usize,
+    /// Whether to wait for them.
+    waits: bool,
 }
 
 struct Process {
@@ -270,11 +297,22 @@ impl Search<'_> {
         // between listing and adding their parent are not, so look again until there
         // are none.
         let mut outcomes = HashMap::new();
-        let mut is_incomplete = true;
-        for pass in 0..MAX_ATTEMPTS {
-            if !self.add_new(pass, scanner, &mut outcomes)? {
-                is_incomplete = false;
+        let mut is_incomplete = false;
+        let start = Instant::now();
+        let mut attempts = 0;
+        for pass in 0.. {
+            self.launching = 0;
+            self.waits = start.elapsed() < MAX_LAUNCH;
+            if self.add_new(pass, scanner, &mut outcomes)? {
+                attempts += 1;
+                if attempts == MAX_ATTEMPTS {
+                    is_incomplete = true;
+                    break;
+                }
+            } else if self.launching == 0 {
                 break;
+            } else {
+                thread::sleep(LAUNCH_POLL);
             }
         }
         let mut found = Found {
@@ -322,7 +360,10 @@ impl Search<'_> {
             let Some((comm, parent)) = parse_stat(&stat) else {
                 continue;
             };
-            let own = self.mark_for(pid, comm, scanner)?;
+            let Some(own) = self.mark_for(pid, comm, scanner)? else {
+                self.launching += 1;
+                continue;
+            };
             // Parents are usually listed first.
             let inherited = self.processes.get(&parent).map(|parent| parent.mark);
             let mark = stricter(own, inherited.unwrap_or_default());
@@ -349,11 +390,14 @@ impl Search<'_> {
         Ok(any_added)
     }
 
-    /// The mark that a process needs because of what it is itself.
-    fn mark_for(&mut self, pid: i32, comm: &[u8], scanner: &mut Scanner) -> Result<Mark> {
+    /// The mark that a process needs because of what it is itself. `None` if systemd is about
+    /// to start a command of a named unit with it: that is always allowed, and the kernel side
+    /// guards the process from then on. With a mark, it would check the command. A service can
+    /// also look like this, so it only gets a moment.
+    fn mark_for(&mut self, pid: i32, comm: &[u8], scanner: &mut Scanner) -> Result<Option<Mark>> {
         // Everything descends from PID 1, so its name is not enough.
         if pid == 1 {
-            return Ok(Mark::default());
+            return Ok(Some(Mark::default()));
         }
         let scan = scanner.scan(pid, Mark::default())?;
         let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
@@ -363,11 +407,14 @@ impl Search<'_> {
             Some(group) => !group.is_empty() && is_in(path, group),
             None => !is_contained && unit == Some(&named.unit),
         });
+        if self.waits && named.is_some() && scan.is_launching != 0 && scan.previous.state == 0 {
+            return Ok(None);
+        }
         // A process can change its name, and a file can be replaced by an
         // upgrade. So check both.
         let is_web = !is_contained
             && (scanner.executables.contains(&scan.executable) || self.lists.is_web_name(comm));
-        Ok(match (is_web, named) {
+        Ok(Some(match (is_web, named) {
             (false, None) => Mark::default(),
             (false, Some(named)) => Mark {
                 service: named.number,
@@ -385,7 +432,7 @@ impl Search<'_> {
                     state: MODE_BASIC,
                 }
             }
-        })
+        }))
     }
 
     /// The mark that the ancestors of a process lead to.

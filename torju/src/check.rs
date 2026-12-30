@@ -5,6 +5,7 @@ use std::{collections::BTreeSet, io::Write, path::Path};
 use anyhow::Result;
 
 use crate::{
+    allow::Place,
     config::{COPY_NAME, Config, DEFAULT_PATH, STATE_DIRECTORY},
     files::FilePolicy,
     guard::ROOT,
@@ -49,7 +50,7 @@ pub fn run(path: &Path) -> Result<()> {
         .into_values()
         .map(|unit| (unit.id.clone(), unit))
         .collect();
-    warnings.extend(review::unknown_services(&config, &units));
+    warnings.extend(review::unknown_services(&config, &units, &mut None));
     let lists = Lists::look_up(ROOT);
     warnings.extend(lists.warnings.iter().cloned());
     let mut machine = Machine {
@@ -58,9 +59,18 @@ pub fn run(path: &Path) -> Result<()> {
         mounts: &mut Mounts::default(),
         trusted_uid: ROOT,
     };
+    let mut all = Vec::new();
     for (name, service) in &config.services {
         let found = review(name, Some(service), units.get(name), &mut machine);
         warnings.extend(found.warnings);
+        all.push((name, found.rules));
+    }
+    let programs = all
+        .iter()
+        .flat_map(|(_, rules)| rules.programs.iter().cloned());
+    let programs: BTreeSet<Place> = programs.collect();
+    for (name, rules) in &mut all {
+        warnings.extend(review::protect_programs(name, rules, &programs));
     }
     if path == Path::new(DEFAULT_PATH) {
         warnings.extend(review::read_problems(

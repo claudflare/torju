@@ -5,17 +5,18 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs, io,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context as _, Result};
 use aya::{Ebpf, maps::Array, programs::tp_btf::BtfTracePointLinkId};
 use torju_common::{
-    ACTION_BLOCK, Event, FILE_NAME_LEN, MODE_OFF, NO_SERVICE, RULE_PATH_LEN,
+    ACTION_BLOCK, Event, FILE_NAME_LEN, MODE_NONE, MODE_OFF, NO_DEVICE, NO_SERVICE, RULE_PATH_LEN,
     RULE_WORLD_WRITABLE_DIRS, UNKNOWN_SERVICE,
 };
 
 use crate::{
+    allow::Place,
     config::{Config, Mode},
     event::{self, Record},
     files::FilePolicy,
@@ -55,6 +56,9 @@ const FORKS_FOLLOWED: Duration = Duration::from_secs(2);
 /// choose.
 const MAX_REPORTED: usize = 1000;
 
+/// If nobody has written to the configuration for this long, it is complete.
+const SETTLED: Duration = Duration::from_secs(2);
+
 /// What has to be done.
 #[derive(Default)]
 pub struct Work {
@@ -90,19 +94,31 @@ pub struct Guard {
     copy_path: PathBuf,
     /// What the file contained when it was read the last time, or why that failed.
     text: Result<String, io::ErrorKind>,
+    /// Whether it was valid, but could not be used.
+    has_failed: bool,
     /// The configuration in use.
     config: Config,
     /// Where it comes from.
     source: Source,
     /// What systemd says about the services, by their real name.
     units: Units,
+    /// The names of all services, if they were needed since systemd was asked.
+    existing: Option<Vec<String>>,
     /// When to ask systemd again, if it did not answer.
     ask_again: Option<Instant>,
+    /// Whether running processes may be missing, because systemd did not answer.
+    is_incomplete: bool,
     /// The rules in use.
     applied: BTreeMap<String, Rules>,
     /// Directories to watch, except for those of the lists and the marks.
     directories: BTreeSet<PathBuf>,
+    /// Warnings in the log. What is no problem any more is reported again if it comes back.
     reported: HashSet<String>,
+    /// Those from before, while everything is checked again.
+    known: HashSet<String>,
+    /// Problems with services that the configuration does not name, and with running
+    /// processes, for `torju check`.
+    problems: [Vec<String>; 2],
     /// What was blocked and explained.
     explained: HashSet<String>,
 }
@@ -129,13 +145,18 @@ impl Guard {
             config_path,
             copy_path,
             text: Ok(String::new()),
+            has_failed: false,
             config: Config::default(),
             source: Source::Defaults,
             units: Units::new(),
+            existing: None,
             ask_again: None,
+            is_incomplete: false,
             applied: BTreeMap::new(),
             directories: BTreeSet::new(),
             reported: HashSet::new(),
+            known: HashSet::new(),
+            problems: Default::default(),
             explained: HashSet::new(),
             kernel: Kernel::new(ebpf, cookie),
         })
@@ -161,19 +182,13 @@ impl Guard {
         self.config = decision.config;
         self.source = decision.source;
         if let Err(error) = self.apply(output) {
+            self.has_failed = true;
             self.warn(output, format!("some rules may not apply: {error:#}"));
         }
         self.watch(watcher);
 
         loader::attach_programs(&mut self.kernel.ebpf, loader::HOOKS)?;
-        if let Err(error) = processes::add_private_namespaces(&mut self.kernel, &mut self.scan) {
-            self.warn(
-                output,
-                format!(
-                    "services with PrivatePIDs=yes that are running may not be guarded: {error:#}"
-                ),
-            );
-        }
+        self.add_private_namespaces(output);
         self.add_running(output);
         // The kernel takes a moment to verify these programs, so do this after the above.
         if let Err(error) = loader::protect_files(&mut self.kernel.ebpf) {
@@ -187,12 +202,12 @@ impl Guard {
     /// Does what is due.
     pub fn update(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
         let before = self.guarded();
-        if work.changes.files {
-            self.look_up(output);
-        }
         if work.changes.config || work.changes.units {
             self.reload(watcher, output);
         } else {
+            if work.changes.files {
+                self.look_up(output);
+            }
             let new = work.units.iter();
             let new: BTreeSet<String> = new.cloned().collect();
             if !new.is_empty()
@@ -208,15 +223,43 @@ impl Guard {
             self.apply_or_warn(output);
             self.watch(watcher);
         }
+        // Some processes could not be recognised without systemd.
+        if self.is_incomplete && self.ask_again.is_none() {
+            self.is_incomplete = false;
+            self.add_private_namespaces(output);
+            self.add_running(output);
+            return;
+        }
         let is_new = |name: &String| !before.contains(name);
         if work.scan || self.guarded().iter().any(is_new) {
             self.add_running(output);
         }
     }
 
+    fn add_private_namespaces(&mut self, output: &mut Output) {
+        if let Err(error) = processes::add_private_namespaces(&mut self.kernel, &mut self.scan) {
+            self.is_incomplete = true;
+            self.ask_again.get_or_insert(Instant::now() + ASK_AGAIN);
+            self.warn(
+                output,
+                format!(
+                    "services with PrivatePIDs=yes that are running may not be guarded: {error:#}"
+                ),
+            );
+        }
+    }
+
     /// Whether the configuration file differs from the one that was read last.
     pub fn has_new_file(&self) -> bool {
-        self.current_text() != self.text
+        self.has_failed || self.current_text() != self.text
+    }
+
+    /// Whether nobody seems to be writing the configuration file at the moment.
+    pub fn is_file_complete(&self) -> bool {
+        let modified = fs::metadata(&self.config_path).and_then(|metadata| metadata.modified());
+        let age = modified.map(|time| SystemTime::now().duration_since(time));
+        // It can be missing, or have a time in the future.
+        !matches!(age, Ok(Ok(age)) if age < SETTLED)
     }
 
     fn current_text(&self) -> Result<String, io::ErrorKind> {
@@ -296,6 +339,7 @@ impl Guard {
         if event.action == ACTION_BLOCK {
             let explained = format!("{} {} {}", event.rule, event.service, record.path);
             if self.is_first(explained) {
+                let is_visible = event.device == NO_DEVICE || self.mounts.is_visible(event.device);
                 let programs = service.as_ref().and_then(|name| self.applied.get(name));
                 let programs = programs.map(|rules| rules.programs.clone());
                 let section = service
@@ -304,6 +348,7 @@ impl Guard {
                 let text = review::explain(
                     event,
                     &record.path,
+                    is_visible,
                     service.as_deref().map(|name| (name, section)),
                     &programs.unwrap_or_default(),
                     ROOT,
@@ -317,7 +362,17 @@ impl Guard {
 
     /// Reads the configuration again, and asks systemd about everything.
     fn reload(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) {
+        // Everything is checked again now. A problem that is still there was reported before.
+        // One that is gone is forgotten, so that it is reported if it comes back.
+        self.known = std::mem::take(&mut self.reported);
+        self.look_up(output);
+        self.read_and_apply(watcher, output);
+        self.known.clear();
+    }
+
+    fn read_and_apply(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) {
         self.text = self.current_text();
+        self.has_failed = false;
         let file = state::read(&self.config_path);
         let mut names = state::names(file.as_ref().ok(), Some(&self.config));
         self.numbers.update();
@@ -341,6 +396,7 @@ impl Guard {
                         self.write_copy(output);
                     }
                     Err(error) => {
+                        self.has_failed = true;
                         self.config = old;
                         let text = format!("{error:#}. The rules stay as they were");
                         self.warn(output, text);
@@ -363,7 +419,7 @@ impl Guard {
     /// Keeps the configuration for the case that a later one cannot be used. This needs the
     /// real names of its services.
     fn write_copy(&mut self, output: &mut Output) {
-        if self.source != Source::File || self.ask_again.is_some() {
+        if self.source != Source::File || self.ask_again.is_some() || self.has_failed {
             return;
         }
         if let Err(error) = state::write_copy(&self.copy_path, &self.config) {
@@ -384,6 +440,7 @@ impl Guard {
             watcher.set_asked();
         }
         self.units = by_real_name(units.clone());
+        self.existing = None;
         Some(units)
     }
 
@@ -395,6 +452,7 @@ impl Guard {
             }
             Err(error) => {
                 self.ask_again = Some(Instant::now() + ASK_AGAIN);
+                self.is_incomplete = true;
                 self.warn(
                     output,
                     format!("the names and programs of services could not be checked: {error:#}"),
@@ -466,6 +524,7 @@ impl Guard {
         };
         let mut applied = BTreeMap::new();
         let mut warnings = Vec::new();
+        let mut unnamed = Vec::new();
         self.directories.clear();
         for (name, number) in known {
             let section = self.config.services.get(&name);
@@ -475,12 +534,31 @@ impl Guard {
                 warnings: found,
                 directories,
             } = review::review(&name, section, unit, &mut machine);
+            if section.is_none() {
+                unnamed.extend(found.iter().cloned());
+            }
             warnings.extend(found);
             self.directories.extend(directories);
-            wanted.insert(number, rules.clone());
-            applied.insert(name, rules);
+            applied.insert(name, (number, rules));
         }
-        warnings.extend(review::unknown_services(&self.config, &self.units));
+        let programs = applied
+            .values()
+            .flat_map(|(_, rules)| rules.programs.iter().cloned());
+        let programs: BTreeSet<Place> = programs.collect();
+        let applied: BTreeMap<String, Rules> = applied
+            .into_iter()
+            .map(|(name, (number, mut rules))| {
+                warnings.extend(review::protect_programs(&name, &mut rules, &programs));
+                wanted.insert(number, rules.clone());
+                (name, rules)
+            })
+            .collect();
+        warnings.extend(review::unknown_services(
+            &self.config,
+            &self.units,
+            &mut self.existing,
+        ));
+        self.set_problems(0, unnamed, output);
         for warning in warnings {
             self.warn(output, warning);
         }
@@ -542,8 +620,8 @@ impl Guard {
         let mut named = Vec::new();
         for (unit, rules) in &self.applied {
             let section = self.config.services.get(unit);
-            // One that is never guarded has `off` in its rules only.
-            if section.is_some() && rules.mode != MODE_OFF {
+            // One that is never guarded has no mode in its rules.
+            if section.is_some() && !matches!(rules.mode, MODE_NONE | MODE_OFF) {
                 let known = self.units.get(unit);
                 named.push(Named {
                     number: self.numbers.get(unit)?,
@@ -595,19 +673,30 @@ impl Guard {
                     .to_owned(),
             );
         }
-        // `torju check` shows these too, but cannot find them out itself.
-        let path = self.copy_path.with_file_name(review::PROBLEMS_FILE);
-        if let Err(error) = review::write_problems(&path, &problems) {
-            self.warn(output, format!("cannot write {}: {error}", path.display()));
+        for problem in &problems {
+            self.warn(output, problem.clone());
         }
-        for problem in problems {
-            self.warn(output, problem);
+        self.set_problems(1, problems, output);
+    }
+
+    /// Keeps problems that `torju check` shows too, but cannot find out itself.
+    fn set_problems(&mut self, kind: usize, problems: Vec<String>, output: &mut Output) {
+        if self.problems[kind] == problems && kind == 0 {
+            return;
+        }
+        self.problems[kind] = problems;
+        let path = self.copy_path.with_file_name(review::PROBLEMS_FILE);
+        if let Err(error) = review::write_problems(&path, &self.problems.concat()) {
+            self.warn(output, format!("cannot write {}: {error}", path.display()));
         }
     }
 
     /// Writes a warning to the log, unless that was done before.
     pub fn warn(&mut self, output: &mut Output, text: String) {
-        if self.reported.len() < MAX_REPORTED && self.reported.insert(text.clone()) {
+        if self.reported.len() < MAX_REPORTED
+            && self.reported.insert(text.clone())
+            && !self.known.contains(&text)
+        {
             output.log(format_args!("warning: {text}"));
         }
     }

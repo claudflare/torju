@@ -16,13 +16,13 @@ use crate::{
     allow::{Place, inspect},
     config::{Config, DEFAULT_PATH, DIRECTORY, Mode, STATE_DIRECTORY, Service, is_in},
     event::rule_name,
-    files::FilePolicy,
+    files::{FilePolicy, Writable},
     mounts::Mounts,
     output::printable,
     policy::Rules,
     services::Lists,
     state::{self, Units, suggestion},
-    units::{Unit, existing, is_template, short_name},
+    units::{self, Unit, is_template, short_name},
 };
 
 /// What the machine looks like at the moment.
@@ -35,24 +35,33 @@ pub struct Machine<'a> {
     pub trusted_uid: u32,
 }
 
-/// Why a service can never be guarded.
-fn never_guarded(name: &str, unit: Option<&Unit>, lists: &Lists) -> Option<&'static str> {
-    if name.starts_with("user@") {
+/// Why a service can never be guarded. A web server or PHP in it is guarded nevertheless, by
+/// default.
+fn never_guarded(name: &str, unit: Option<&Unit>, machine: &mut Machine) -> Option<&'static str> {
+    if is_user_session(name) {
         return Some("it contains the sessions of a user");
     }
-    // The path can lead through a link.
-    let real = |path: &String| {
-        std::fs::canonicalize(path)
-            .ok()?
-            .into_os_string()
-            .into_string()
-            .ok()
-    };
-    let mut programs = unit?.start.iter().filter_map(real);
-    programs.any(|path| lists.is_exempt(&path)).then_some(
+    // The path can lead through a link. A service could replace one of its own, so that does
+    // not count.
+    let unit = unit?;
+    let mut programs = unit.start.iter().filter_map(|path| {
+        let found = inspect(
+            &unit.root_directory,
+            path,
+            machine.trusted_uid,
+            machine.mounts,
+        );
+        found.place
+    });
+    let lists = machine.lists;
+    programs.any(|place| lists.is_exempt(&place.to_string())).then_some(
         "Torju does not guard sshd or container runtimes, because administrators and containers \
          must be able to do anything",
     )
+}
+
+fn is_user_session(name: &str) -> bool {
+    name.starts_with("user@")
 }
 
 /// What applies to a service.
@@ -77,14 +86,15 @@ pub fn review(
     let mut review = Review::default();
     let mode = section.map_or(MODE_NONE, |section| section.mode.for_kernel());
     review.rules.mode = mode;
+    review.rules.is_unknown = unit.is_none();
     if mode == MODE_OFF {
         return review;
     }
-    if let Some(reason) = never_guarded(name, unit, machine.lists) {
+    if let Some(reason) = never_guarded(name, unit, machine) {
         if section.is_some() {
             let text = format!("{short:?} is never guarded: {reason}");
             review.warnings.push(text);
-            review.rules.mode = MODE_OFF;
+            review.rules.mode = MODE_NONE;
         }
         return review;
     }
@@ -128,10 +138,9 @@ pub fn review(
         }
     }
     for path in &section.allow_write {
-        if !machine.files.covers(path) {
-            review.warnings.push(format!(
-                "{short:?}: allow-write has no effect for {path}, because Torju does not protect it"
-            ));
+        if let Some(reason) = machine.files.no_effect(path) {
+            let text = format!("{short:?}: allow-write has no effect for {path}: {reason}");
+            review.warnings.push(text);
         }
         match machine.files.writable(path) {
             Ok(writable) => review.rules.writable.extend(writable),
@@ -142,6 +151,27 @@ pub fn review(
         }
     }
     review
+}
+
+/// Takes back what `allow-write` says about programs that a service may start: whoever could
+/// change one could start anything. `programs` are those of all services. Returns warnings.
+pub fn protect_programs(name: &str, rules: &mut Rules, programs: &BTreeSet<Place>) -> Vec<String> {
+    let mut warnings = BTreeSet::new();
+    rules.writable.retain(|writable| {
+        let program = programs.iter().find(|&program| match writable {
+            Writable::Whole(path) => *path == program.to_string(),
+            Writable::Named(place) => place == program,
+        });
+        if let Some(program) = program {
+            warnings.insert(format!(
+                "{:?} may not change {program}, although allow-write says so: a service may start \
+                 it, and an attacker could replace it",
+                short_name(name)
+            ));
+        }
+        program.is_none()
+    });
+    warnings.into_iter().collect()
 }
 
 /// Name of the file with the problems that only the agent can find, next to the last valid
@@ -166,8 +196,13 @@ pub fn read_problems(path: &Path) -> Vec<String> {
     text.lines().map(str::to_owned).collect()
 }
 
-/// Warnings for all names that no unit has.
-pub fn unknown_services(config: &Config, units: &Units) -> Vec<String> {
+/// Warnings for all names that no unit has. `existing` keeps the names of all units between
+/// calls, so that systemd is only asked once.
+pub fn unknown_services(
+    config: &Config,
+    units: &Units,
+    existing: &mut Option<Vec<String>>,
+) -> Vec<String> {
     let guarded = config.services.iter().filter(|(_, s)| s.mode != Mode::Off);
     let unknown: Vec<&String> = guarded
         .map(|(name, _)| name)
@@ -177,10 +212,10 @@ pub fn unknown_services(config: &Config, units: &Units) -> Vec<String> {
         return Vec::new();
     }
     // Without it, there is only no suggestion.
-    let existing = existing().unwrap_or_default();
+    let existing = existing.get_or_insert_with(|| units::existing().unwrap_or_default());
     let warnings = unknown
         .into_iter()
-        .map(|name| self::unknown(name, &existing));
+        .map(|name| self::unknown(name, existing));
     warnings.collect()
 }
 
@@ -199,10 +234,11 @@ fn unknown(name: &str, existing: &[String]) -> String {
 }
 
 /// Says why something was blocked, and what to do if it is legitimate. `path` is the one in
-/// the event, and `service` the name of the unit.
+/// the event, `is_visible` whether the host sees it, and `service` the name of the unit.
 pub fn explain(
     event: &Event,
     path: &str,
+    is_visible: bool,
     service: Option<(&str, Option<&Service>)>,
     programs: &BTreeSet<Place>,
     trusted_uid: u32,
@@ -224,6 +260,12 @@ pub fn explain(
         return format!("{what}. It is in no unit, so nothing can be allowed for it");
     };
     let short = short_name(name);
+    if is_user_session(name) {
+        return format!("{what}. It is in a user session, so nothing can be allowed for it");
+    }
+    if !is_visible {
+        return format!("{what}. The host does not see this file, so it cannot be allowed");
+    }
     let only_modes = || {
         format!(
             "{what}. This cannot be allowed. If it is legitimate, only mode = \"learn\" or \"off\" \
@@ -233,8 +275,8 @@ pub fn explain(
     let entry = |key: &str| match section {
         Some(_) => format!("add {path:?} to {key} in [service.{short:?}] in {DEFAULT_PATH}"),
         None => format!(
-            "add this to {DEFAULT_PATH}, which guards all of {short} from its start: \
-             [service.{short:?}] mode = \"basic\" {key} = [{path:?}]"
+            "add a section [service.{short:?}] to {DEFAULT_PATH}, with the lines mode = \"basic\" \
+             and {key} = [{path:?}]. This guards all of {short} from its start"
         ),
     };
 
@@ -328,7 +370,8 @@ mod tests {
     fn user_sessions_are_never_guarded() {
         let unit = Unit::default();
         let (rules, warnings) = review("user@1000.service", Some("mode = \"enforce\""), &unit);
-        assert_eq!((rules.mode, warnings.len()), (MODE_OFF, 1));
+        // A web server in it still has its default.
+        assert_eq!((rules.mode, warnings.len()), (MODE_NONE, 1));
         // `off` is a choice.
         let (rules, warnings) = review("user@1000.service", Some("mode = \"off\""), &unit);
         assert_eq!((rules.mode, warnings.len()), (MODE_OFF, 0));
@@ -341,6 +384,42 @@ mod tests {
         assert!(rules.writable.len() >= 3, "{:?}", rules.writable);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("/srv/x"));
+    }
+
+    #[test]
+    fn sshd_is_never_guarded_but_only_root_can_say_that_it_is_sshd() {
+        let machine = crate::paths::tests::Machine::new("exempt");
+        let link = machine.0.join("python");
+        std::os::unix::fs::symlink("/usr/sbin/sshd", &link).unwrap();
+        let mut lists = Lists::default();
+        lists.exempt.insert("/usr/sbin/sshd".to_owned());
+        let section: Service = toml::from_str("mode = \"enforce\"").unwrap();
+        for (path, expected) in [
+            ("/usr/sbin/sshd", MODE_NONE),
+            // The tests do not run as root, so this link belongs to a user.
+            (link.to_str().unwrap(), MODE_ENFORCE),
+        ] {
+            let mut machine = Machine {
+                lists: &lists,
+                files: &FilePolicy::new(0),
+                mounts: &mut Mounts::default(),
+                trusted_uid: 0,
+            };
+            let unit = starts(path);
+            let found = super::review("x.service", Some(&section), Some(&unit), &mut machine);
+            assert_eq!(found.rules.mode, expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn allowed_programs_cannot_be_writable() {
+        let section = "mode = \"basic\"\nallow-write = [\"/usr/bin/env\", \"/etc/cron.d/\"]";
+        let (mut rules, _) = review("x.service", Some(section), &Unit::default());
+        let count = rules.writable.len();
+        let (own, _) = review("y.service", None, &starts("/usr/bin/env"));
+        let warnings = protect_programs("x.service", &mut rules, &own.programs);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert_eq!(rules.writable.len(), count - 2, "{:?}", rules.writable);
     }
 
     #[test]
@@ -361,6 +440,7 @@ mod tests {
             super::explain(
                 &event,
                 path,
+                true,
                 service,
                 &BTreeSet::new(),
                 0,
@@ -379,7 +459,7 @@ mod tests {
             &env,
             Some(("x.service", None)),
         );
-        assert!(text.contains("mode = \"basic\" allow = ["), "{text}");
+        assert!(text.contains("mode = \"basic\" and allow = ["), "{text}");
         let text = explain(EVENT_EXEC, RULE_WORLD_WRITABLE_DIRS, "/tmp/x", named);
         assert!(text.contains("cannot be allowed"), "{text}");
         for (kind, rule) in [(EVENT_EXEC, RULE_MEMFD), (EVENT_MOUNT, RULE_SERVICE_FILES)] {

@@ -29,6 +29,8 @@ const OLD_RULES_KEPT: Duration = Duration::from_secs(1);
 pub struct Rules {
     /// `MODE_*`.
     pub mode: u32,
+    /// Whether systemd could not say what the unit starts.
+    pub is_unknown: bool,
     /// What it may start.
     pub programs: BTreeSet<Place>,
     /// What it may change.
@@ -132,8 +134,13 @@ impl Policies {
             }
             entries.sort_by(|a, b| a.target.cmp(&b.target));
             entries.dedup_by(|a, b| a.target == b.target);
-            if !self.is_current(service, rules.mode, &entries) {
-                changed.insert(service, (rules.mode, entries));
+            let state = ServiceState {
+                mode: rules.mode,
+                is_unknown: rules.is_unknown.into(),
+                policy: 0,
+            };
+            if !self.is_current(service, state, &entries) {
+                changed.insert(service, (state, entries));
             }
         }
         if changed.is_empty() {
@@ -143,11 +150,12 @@ impl Policies {
     }
 
     /// Whether the service has these rules already.
-    fn is_current(&self, service: ServiceNumber, mode: u32, entries: &[Entry]) -> bool {
+    fn is_current(&self, service: ServiceNumber, state: ServiceState, entries: &[Entry]) -> bool {
         let Some(applied) = self.current.get(&service) else {
-            return mode == MODE_NONE && entries.is_empty();
+            return state.mode == MODE_NONE && entries.is_empty();
         };
-        applied.state.mode == mode
+        let policy = applied.state.policy;
+        applied.state == ServiceState { policy, ..state }
             && applied.entries.len() == entries.len()
             && applied.entries.iter().zip(entries).all(|(old, new)| {
                 // A directory on btrfs can have the ID of a deleted one.
@@ -155,13 +163,16 @@ impl Policies {
             })
     }
 
-    fn switch(&mut self, changed: BTreeMap<ServiceNumber, (u32, Vec<Entry>)>) -> Result<()> {
+    fn switch(
+        &mut self,
+        changed: BTreeMap<ServiceNumber, (ServiceState, Vec<Entry>)>,
+    ) -> Result<()> {
         self.last_policy += 1;
         let policy = self.last_policy;
         let mut prepared: BTreeMap<ServiceNumber, Applied> = BTreeMap::new();
         let mut result = Ok(());
-        'prepare: for (service, (mode, entries)) in changed {
-            let state = ServiceState { mode, policy };
+        'prepare: for (service, (state, entries)) in changed {
+            let state = ServiceState { policy, ..state };
             let applied = prepared.entry(service).or_insert(Applied {
                 state,
                 entries: Vec::new(),

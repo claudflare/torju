@@ -19,6 +19,7 @@ use rustix::{
     process::{Resource, Rlimit, getrlimit, setrlimit},
 };
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+use torju_common::ACTION_ALERT;
 
 use crate::{
     config::{COPY_NAME, STATE_DIRECTORY},
@@ -162,7 +163,8 @@ pub fn run(config: &Path) -> Result<()> {
             work.changes.add(Changes {
                 files: true,
                 units: watcher.as_ref().is_some_and(Watcher::has_reloaded),
-                config: true,
+                // Without an event, someone may still be writing it.
+                config: guard.is_file_complete(),
             });
         }
         // Only the time has changed if the text is the same.
@@ -255,7 +257,12 @@ fn forward_events(
             output.log(format_args!("ignored a malformed event"));
             continue;
         };
-        let is_shown = event::is_internal(&event) || limiter.allows(event.rule, event.uid);
+        let is_shown = event::is_internal(&event)
+            || if event.action == ACTION_ALERT {
+                limiter.allows_report(event.rule, event.uid)
+            } else {
+                limiter.allows(event.rule, event.uid)
+            };
         if is_shown && let Some(json) = guard.receive(&event, work, output) {
             output.event(json);
         }

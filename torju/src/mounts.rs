@@ -41,6 +41,12 @@ impl Mounts {
         if path.is_empty() { b"/".to_vec() } else { path }
     }
 
+    /// Whether the agent can see this filesystem.
+    pub fn is_visible(&mut self, device: u32) -> bool {
+        self.update(MAX_AGE);
+        self.list.iter().any(|mount| mount.device == device)
+    }
+
     /// The first FUSE filesystem on the way to a path that does not belong to root: where it
     /// is mounted, and the user.
     pub fn fuse_of_others(&mut self, path: &str) -> Option<(String, u32)> {

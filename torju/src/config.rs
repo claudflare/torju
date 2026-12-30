@@ -30,10 +30,11 @@ const MAX_NAME: usize = 255;
 /// Services with a section. Half of what the kernel's `UNITS` has room for.
 const MAX_SERVICES: usize = 512;
 
-/// Programs and files that are allowed, for all services. Half of what the kernel's
-/// `ALLOWED_PROGRAMS` and `ALLOWED_FILES` have room for, because a change needs it twice.
-/// Some of it is for the own programs.
-const MAX_PROGRAMS: usize = 3000;
+/// Programs and files that are allowed, for all services. The kernel's `ALLOWED_PROGRAMS` and
+/// `ALLOWED_FILES` have room for more than twice as many, because a change needs it twice, and
+/// for the own programs. Each program is protected too, with the directories above it, which
+/// takes several entries of `PROTECTED_INODES`.
+const MAX_PROGRAMS: usize = 1000;
 const MAX_FILES: usize = 250;
 
 /// The top level of files for version 0.3 and older.

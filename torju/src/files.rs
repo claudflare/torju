@@ -192,6 +192,10 @@ impl FilePolicy {
     /// What an entry of `allow-write` stands for at the moment.
     pub fn writable(&self, path: &str) -> Result<BTreeSet<Writable>> {
         let target = resolve(path.trim_end_matches('/'), self.trusted_uid)?;
+        let is_own = |own: &&str| {
+            resolve(own, self.trusted_uid).is_ok_and(|own| is_in(&target.path, &own.path))
+        };
+        ensure!(!LOCKED.iter().any(is_own), "it belongs to Torju");
         let (directory, name) = split(&target.path);
         ensure!(
             name.len() <= MAX_NAME,
@@ -208,18 +212,35 @@ impl FilePolicy {
         Ok(result)
     }
 
-    /// Whether anything at this path is protected, so that allowing it has an effect.
-    pub fn covers(&self, path: &str) -> bool {
+    /// Why allowing a change of this path has no effect, if that is so.
+    pub fn no_effect(&self, path: &str) -> Option<String> {
         let real = |path: &str| {
             let path = path.trim_end_matches('/');
             resolve(path, self.trusted_uid).map_or_else(|_| path.to_owned(), |found| found.path)
         };
         let path = real(path);
-        NAMES.contains(&split(&path).1)
-            || self.paths.iter().any(|(protected, _)| {
-                let protected = real(protected);
-                is_in(&path, &protected) || is_in(&protected, &path)
-            })
+        if NAMES.contains(&split(&path).1) {
+            return None;
+        }
+        let mut below = None;
+        for (listed, _) in &self.paths {
+            let protected = real(listed);
+            if is_in(&path, &protected) {
+                return None;
+            }
+            if is_in(&protected, &path) {
+                below.get_or_insert(listed);
+            }
+        }
+        // What is closest to a file decides, and that is the entry for the other one.
+        Some(below.map_or_else(
+            || "Torju does not protect it".to_owned(),
+            |below| {
+                format!(
+                    "Torju protects only some of what is in it, such as {below}. Name that instead"
+                )
+            },
+        ))
     }
 }
 
@@ -526,12 +547,20 @@ mod tests {
         );
         for (path, expected) in [
             ("cron", true),
-            ("etc", true),
+            ("etc", false),
             ("etc/cron.d/x", true),
             ("etc/cron", false),
             ("home/.ssh/authorized_keys", true),
         ] {
-            assert_eq!(policy.covers(&machine.path(path)), expected, "{path}");
+            assert_eq!(
+                policy.no_effect(&machine.path(path)).is_none(),
+                expected,
+                "{path}"
+            );
         }
+        // The files of Torju, also through a link.
+        let own = FilePolicy::new(0);
+        assert!(own.writable("/etc/torju/config.toml").is_err());
+        assert!(own.writable("/etc/../etc/torju").is_err());
     }
 }

@@ -15,7 +15,7 @@ unit app $nginx
 app() { in_unit app $nginx -c '"$@"; exit $?' nginx "$@"; }
 export here work
 # What the service needs for some of the attacks below.
-helpers='"/usr/bin/unshare", "/usr/bin/mount", "/usr/bin/umount", "/usr/bin/python3", "/usr/sbin/chroot"'
+helpers='"/usr/bin/unshare", "/usr/bin/mount", "/usr/bin/umount", "/usr/bin/python3", "/usr/bin/cp", "/usr/sbin/chroot"'
 # Usage: allow PATH...
 allow() {
     local list=$helpers path
@@ -178,21 +178,24 @@ allowed "control: chroot" chroot /srv/root $tool --version
 denied "chroot" app /usr/sbin/chroot /srv/root $tool --version
 allowed "control: mounted over it" in_root
 denied "mounted over it" app /usr/bin/unshare -rm $nginx -c "/usr/bin/mount --bind /srv/other ${tool%/*} && $tool --version; exit \$?"
-denied "tmpfs in a user namespace" app /usr/bin/unshare -rm $nginx -c "/usr/bin/mount -t tmpfs tmpfs ${tool%/*} && echo >$tool; [ -s $tool ] && $tool; exit \$?"
+# The program that is put there is one that the service may start, under its own name.
+on_tmpfs="/usr/bin/mount -t tmpfs tmpfs ${tool%/*} && /usr/bin/cp $static $tool || exit 124; $tool --version; exit \$?"
+allowed "control: tmpfs in a user namespace" unshare -rm $nginx -c "$on_tmpfs"
+denied "tmpfs in a user namespace" app /usr/bin/unshare -rm $nginx -c "$on_tmpfs"
 denied "same name in another directory" app /srv/other/convert --version
 ln $tool /opt/tools/bin/other-name
 denied "hard link with another name" app /opt/tools/bin/other-name
 
 echo "== a forged /proc/PID/exe"
-cat >$work/forge.py <<'EOF'
-import ctypes, os, subprocess, sys
-libc = ctypes.CDLL(None, use_errno=True)
-fd = os.open("/usr/bin/id", os.O_RDONLY)
-libc.prctl(35, 13, fd, 0, 0)  # PR_SET_MM, PR_SET_MM_EXE_FILE
-sys.exit(subprocess.run(["/usr/bin/id"]).returncode)
-EOF
-allowed "control" unshare -r python3 $work/forge.py
-denied "it does not make a program the own one" app /usr/bin/unshare -r /usr/bin/python3 $work/forge.py
+forge=/opt/tools/bin/forge-exe
+cc -O1 -o $forge $here/forge_exe.c
+allow $forge
+allowed "control: it can be forged" unshare -r $forge /usr/bin/id
+app /usr/bin/unshare -r $forge /usr/bin/id >/dev/null 2>&1
+status=$?
+# Any other status means that the forgery failed, not that the program was denied.
+allowed "it does not make a program the own one" [ $status = 126 ]
+logged "event for the program" '"rule":"not-allowed","service":"app","mode":"enforce","path":"/usr/bin/id"'
 
 echo "== only for the service that has it"
 unit other $nginx
@@ -229,8 +232,16 @@ allowed "after 0.2 s with another target" app /opt/current/run
 denied "its old target" app /opt/release-1/run
 # The same as root does it with a directory.
 mv /opt/release-2 /opt/release-3; mkdir /opt/release-2; cp /usr/bin/true /opt/release-2/run
-sleep 0.2
-allowed "directory that was replaced" app /opt/current/run
+# These are several changes, and the agent makes a pause between them. In this VM, it takes
+# much longer than on a disk to look up the built-in lists.
+since=$(date +%s%N)
+until app /opt/current/run 2>/dev/null; do
+    [ $(($(date +%s%N) - since)) -lt 5000000000 ] || break
+    sleep 0.01
+done
+took=$((($(date +%s%N) - since) / 1000000))
+echo "      blocked for $took ms"
+allowed "directory that was replaced, within a second" [ $took -lt 1000 ]
 
 echo "== replaced all the time, while a service starts it"
 allow $tool
