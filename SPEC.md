@@ -668,15 +668,17 @@ same run.
 
 | Limit | What is measured | 0.3.1 | Prototype | 0.4 |
 | --- | --- | --- | --- | --- |
-| [ ] **Start of a program that is not guarded: 2.5 µs** | All hooks together, those for files included, from `fork` to the end of a minimal static program, 1,500 times | 2.7 to 3.1 µs | 1.9 to 2.0 µs | 1.6 to 2.2 µs |
-| [ ] **PHP request: 7 µs** | All hooks together, for a page that loads 100 files without opcache, then writes and deletes a file | 4.4 to 5.7 µs | no file hooks | 4.9 to 6.5 µs |
-| Of that, reading | A page that only loads the 100 files | 2.9 to 3.4 µs | | 2.6 to 3.3 µs |
-| Of that, writing | A page that only writes and deletes a file | 2.1 to 2.9 µs | | 2.3 to 3.7 µs |
-| [ ] **PHP request with opcache: 4 µs** | The same page as for 7 µs. PHP then opens none of the 100 files, so all of it is for writing | 2.1 to 2.9 µs | no file hooks | 2.1 to 3.4 µs |
-| [ ] **Memory of the process: 12 MB** | `VmRSS`, once the agent is ready | 25 to 34 MB; 7.5 MB if it returns what it no longer needs | 4 to 6 MB, in the same way | 8.5 to 9.1 MB |
+| [ ] **Start of a program that is not guarded: 2.5 µs** | All hooks together, those for files included, from `fork` to the end of a minimal static program, 1,500 times | 2.6 to 3.2 µs | 1.9 to 2.0 µs | 1.4 to 2.1 µs |
+| [ ] **PHP request: 7 µs** | All hooks together, for a page that loads 100 files without opcache, then writes and deletes a file | 4.8 to 6.1 µs | no file hooks | 4.9 to 6.9 µs |
+| Of that, reading | A page that only loads the 100 files | 2.7 to 3.4 µs | | 2.7 to 3.4 µs |
+| Of that, writing | A page that only writes and deletes a file | 1.9 to 3.0 µs | | 2.2 to 3.7 µs, once 4.7 µs |
+| [ ] **PHP request with opcache: 4 µs** | The same page as for 7 µs. PHP then opens none of the 100 files, so all of it is for writing | 1.7 to 2.8 µs | no file hooks | 2.0 to 3.7 µs |
+| [ ] **Memory of the process: 12 MB** | `VmRSS`, once the agent is ready | 25 to 34 MB; 7.5 MB if it returns what it no longer needs | 4 to 6 MB, in the same way | 8.4 to 9.3 MB |
 | [ ] **Maps in the kernel: 10 MB, plus 80 bytes for each thread that the kernel permits** | `memlock` of all maps. Not a part of the process | 5 to 7 MB in a small VM, 7 to 16 MB with the 128,000 threads of a machine with 16 GB | 7 to 12 MB, with room for 65,536 threads | 5 to 8 MB, without the 80 bytes |
 
-- The ranges are the medians on the different kernels. For 0.4, they include PHP with its defaults and enforced.
+- The ranges are the medians on the seven kernels, from two measurements of 0.4.0-rc1 with nothing else running. For
+  0.4, they include PHP with its defaults and enforced. The highest values for PHP are from 6.8. The memory is from the
+  second measurement, after the change for huge pages below.
 - **Reading a file costs no more than in 0.3.1. Writing and deleting one costs about 0.5 µs more:** 0.4 also checks
   whether a service truncates or deletes an allowed program or a file of Torju.
 - `systemctl status` shows both kinds of memory together: about 32 MB at these limits, on a machine with 16 GB.
