@@ -170,9 +170,11 @@ A guarded process stays guarded for as long as it runs, with everything it start
   - **What happens to a real start that is slower,** for example because PAM waits for another machine: its next command
     is checked like any other. The own program and everything in `allow` still start. In `enforce`, another command, such
     as a shell in `ExecStartPre=`, is blocked, and that start of the unit fails. `basic` only blocks it if it is a
-    download tool or in `/tmp`, for example. The log names the program. Starting the unit again works, because the
-    kernel then sees the start from the beginning. 90 seconds is also how long systemd waits by default
-    (`DefaultTimeoutStartSec=`), so only units with a longer limit, or without one like `Type=oneshot`, can get there.
+    download tool or in `/tmp`, for example. The log names the program and says that the slow start is the
+    reason. Starting the unit again works after a few seconds, because the kernel then sees the start from the
+    beginning. Before that, the agent still takes the unit for one that has been starting for too long. 90 seconds
+    is also how long systemd waits by default (`DefaultTimeoutStartSec=`), so only units with a longer limit, or
+    without one like `Type=oneshot`, can get there.
 - `sshd` and container runtimes are recognised by their program. If a guarded process starts one, it stays
   guarded, with everything below it: a hacked PHP gains nothing from an `sshd` of its own.
 - PID 1 and processes in a container are never guarded, also if systemd runs in the container. A unit with
@@ -550,6 +552,8 @@ shell must now **run**.
 | Own program: nginx upgraded by signal, reload of PHP-FPM, processes of Node.js, before and after an update | Works | 0.4 |
 | `ExecStart=` with `apachectl`, `env`, `npm` or `sh -c`, enforced | The real program is denied until it is allowed | 0.4 |
 | `Type=oneshot` with two `ExecStart=` lines, which start each other's program | Works | 0.4 |
+| systemd takes more than 90 seconds to start a command, while the agent starts | Checked like any other, and the log says why. Works when it is started again | 0.4 |
+| Service that hides while the agent starts: imitates systemd, or has processes and threads that only start the next one | Guarded, after 90 seconds at most for the imitation | 0.4 |
 | Process with a forged `/proc/PID/exe` starts that program | Denied | 0.4 |
 | Allowed program replaced hundreds of times, and by `dpkg` and `rpm`, while a service starts it all the time | No start fails | 0.4 |
 | Replacement that belongs to the service, or that others can write to, through the group, an ACL or a directory above | Denied, with a reason. Works again once fixed | 0.4 |
@@ -610,17 +614,22 @@ Tests that need systemd as PID 1 boot their own systems. All others stay as they
 
 Time is measured inside the hooks: the kernel adds up how long each eBPF program runs (`kernel.bpf_stats_enabled`).
 The time that a page or a start takes varies by more than Torju costs. Each limit applies to the median of five runs,
-on 6.12 and 5.15.227, in a VM with 2 processors. The numbers depend on the machine, so 0.3.1 is measured in the same
-run.
+on every supported kernel, in a VM with 2 processors. The numbers depend on the machine, so 0.3.1 is measured in the
+same run.
 
-| Limit | What is measured | 0.3.1 | Prototype |
-| --- | --- | --- | --- |
-| [ ] **Start of a program that is not guarded: 2.5 µs** | All hooks together, those for files included, from `fork` to the end of a minimal static program, 1,500 times | 3.0 to 3.1 µs | 1.9 to 2.0 µs |
-| [ ] **PHP request: 6 µs** | All hooks together, for a page that loads 100 files without opcache, then writes and deletes a file | 4.6 to 5.4 µs | no file hooks |
-| [ ] **PHP request with opcache: 3 µs** | The same page | 2.3 to 2.5 µs | no file hooks |
-| [ ] **Memory of the process: 12 MB** | `VmRSS`, once the agent is ready | 25 to 29 MB; 7.5 MB if it returns what it no longer needs | 4 to 6 MB, in the same way |
-| [ ] **Maps in the kernel: 10 MB, plus 80 bytes for each thread that the kernel permits** | `memlock` of all maps. Not a part of the process | 6 to 7 MB in a small VM, 7 to 16 MB with the 128,000 threads of a machine with 16 GB | 7 to 12 MB, with room for 65,536 threads |
+| Limit | What is measured | 0.3.1 | Prototype | 0.4 |
+| --- | --- | --- | --- | --- |
+| [ ] **Start of a program that is not guarded: 2.5 µs** | All hooks together, those for files included, from `fork` to the end of a minimal static program, 1,500 times | 2.7 to 3.1 µs | 1.9 to 2.0 µs | 1.6 to 2.2 µs |
+| [ ] **PHP request: 7 µs** | All hooks together, for a page that loads 100 files without opcache, then writes and deletes a file | 4.4 to 5.7 µs | no file hooks | 4.9 to 6.5 µs |
+| Of that, reading | A page that only loads the 100 files | 2.9 to 3.4 µs | | 2.6 to 3.3 µs |
+| Of that, writing | A page that only writes and deletes a file | 2.1 to 2.9 µs | | 2.3 to 3.7 µs |
+| [ ] **PHP request with opcache: 4 µs** | The same page as for 7 µs. PHP then opens none of the 100 files, so all of it is for writing | 2.1 to 2.9 µs | no file hooks | 2.1 to 3.4 µs |
+| [ ] **Memory of the process: 12 MB** | `VmRSS`, once the agent is ready | 25 to 34 MB; 7.5 MB if it returns what it no longer needs | 4 to 6 MB, in the same way | 8.5 to 9.1 MB |
+| [ ] **Maps in the kernel: 10 MB, plus 80 bytes for each thread that the kernel permits** | `memlock` of all maps. Not a part of the process | 5 to 7 MB in a small VM, 7 to 16 MB with the 128,000 threads of a machine with 16 GB | 7 to 12 MB, with room for 65,536 threads | 5 to 8 MB, without the 80 bytes |
 
+- The ranges are the medians on the different kernels. For 0.4, they include PHP with its defaults and enforced.
+- **Reading a file costs no more than in 0.3.1. Writing and deleting one costs about 0.5 µs more:** 0.4 also checks
+  whether a service truncates or deletes an allowed program or a file of Torju.
 - `systemctl status` shows both kinds of memory together: about 32 MB at these limits, on a machine with 16 GB.
 - While it starts, the agent needs more for under a second: about 32 MB in the process, to read the types of the
   kernel. Afterwards, it must return that memory (`malloc_trim`), and must not keep the types.
@@ -694,8 +703,10 @@ Not tried: RHEL 10, Podman on RHEL, and loading the eBPF programs in the sandbox
 - **An update of systemd without `daemon-reexec`**: with systemd 255, named units that start after that are not
   guarded if Torju has been restarted too. The agent could look at the program that PID 1 runs, and warn.
 - **Processes that hide while the agent starts.** The agent reads `/proc`, and repeats this if a process has ended
-  before it was read. In theory, a chain of processes that only start the next one can be missed each time. In a
-  named unit, the kernel side could mark each new process while the agent looks.
+  before it was read. A chain of processes that only start the next one can still be missed each time, without a
+  warning, because processes end all the time on a busy machine. In a named unit, the kernel side could mark each new
+  process while the agent looks.
+- **What the agent could not find completely** is reported, but not looked for again until something else causes a scan.
 
 RHEL 9 and 10 are installed from the archive today. An RPM would fit "simple" better, but
 is not planned here.
