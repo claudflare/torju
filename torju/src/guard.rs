@@ -684,8 +684,9 @@ impl Guard {
             is_first,
         )?;
         for unit in &found.launching {
+            // systemd can take longer to answer than it takes to forget the unit.
             let times = self.launching.entry(unit.clone());
-            times.or_insert((start, start)).1 = start;
+            times.or_insert((start, start)).1 = Instant::now();
         }
         // A scan can miss a process that is replaced by another one all the time.
         self.launching

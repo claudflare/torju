@@ -98,7 +98,8 @@ stop
 if [ $version -ge 257 ]; then
     mkdir /out
     cp /bin/bash /usr/local/sbin/nginx
-    printf '[Service]\nPrivatePIDs=yes\nExecStart=%s private\n' $tests/loop.sh | service loop
+    # Its name is not valid UTF-8.
+    printf '[Service]\nPrivatePIDs=yes\nEnvironment=ODD_NAME=yes\nExecStart=%s private\n' $tests/loop.sh | service loop
     systemctl daemon-reload
     systemctl start loop
     # The status of the next attempt.

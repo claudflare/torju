@@ -90,6 +90,12 @@ waiting /usr/local/sbin/webserver 'curl --version'; start
 denied "tool, service started by another name" it_ran
 stop
 
+# A name that is not valid UTF-8.
+mkdir -p $groups/$'odd-\xff'
+waiting $nginx 'curl --version'; echo $waiting >$groups/$'odd-\xff'/cgroup.procs; start
+denied "tool, control group with an odd name" it_ran
+stop
+
 # Every process descends from PID 1.
 cp /usr/bin/true /tmp/x 2>/dev/null
 waiting $nginx 'curl --version'; start
@@ -122,12 +128,17 @@ in_unit app $node -c "
 (setsid $node -c 'until [ -e $work/go ]; do sleep 0.1; done; sh -c true && touch $work/result2' &)
 until [ -e $work/go ]; do sleep 0.1; done; sh -c true && touch $work/result" >/dev/null 2>&1 &
 waiting=$!
+mkdir -p $groups/app.service/$'odd-\xff'
+rm -f $work/result3
+(echo $BASHPID >$groups/app.service/$'odd-\xff'/cgroup.procs
+exec $node -c "until [ -e $work/go ]; do sleep 0.1; done; sh -c true && touch $work/result3") >/dev/null 2>&1 &
 start
 configure <<<"$(printf '[service.app]\nmode = "enforce"')"
-allowed "both processes are found" said '[2-9] running processes of 1 services'
+allowed "the processes are found" said '[3-9] running processes of 1 services'
 denied "shell" it_ran
 sleep 0.3
 denied "shell, detached process" test -e $work/result2
+denied "shell, control group with an odd name" test -e $work/result3
 stop
 
 # As the systemd service runs it, on a server that hides processes.

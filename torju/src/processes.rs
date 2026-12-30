@@ -7,7 +7,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs::{self, File},
-    thread,
+    io, thread,
     time::{Duration, Instant},
 };
 
@@ -143,11 +143,11 @@ pub fn add_private_namespaces(kernel: &mut Kernel, map: &mut ScanMap) -> Result<
     // another process, or the unit does not have this setting.
     let mut candidates: Vec<(i32, String)> = Vec::new();
     for pid in processes()? {
-        let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        let Ok(status) = read(format!("/proc/{pid}/status")) else {
             continue;
         };
         if is_first_of_namespace(&status)
-            && let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+            && let Ok(cgroup) = read(format!("/proc/{pid}/cgroup"))
             && let (Some(unit), _) = units::of_process(&cgroup)
         {
             candidates.push((pid, unit.to_owned()));
@@ -187,6 +187,12 @@ fn is_first_of_namespace(status: &str) -> bool {
         line.unwrap_or_default().split_whitespace()
     };
     field("NSpid:").skip(1).eq(["1"]) && field("PPid:").eq(["1"])
+}
+
+/// A file in `/proc`. A process can choose its name and that of its control group, and neither has to
+/// be valid UTF-8.
+fn read(path: String) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
 }
 
 fn processes() -> Result<Vec<i32>> {
@@ -237,7 +243,7 @@ impl<'a> Scanner<'a> {
         let mut units = BTreeSet::new();
         for pid in processes()? {
             if programs.contains(&self.scan(pid, Mark::default())?.executable) {
-                let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup"));
+                let cgroup = read(format!("/proc/{pid}/cgroup"));
                 units.extend(
                     units::of_process(&cgroup.unwrap_or_default())
                         .0
@@ -350,13 +356,11 @@ impl Search<'_> {
         let mut is_incomplete = false;
         let start = Instant::now();
         let mut attempts = 0;
-        let mut has_new = false;
         let mut repeated = 0;
         for pass in 0.. {
             self.launching.clear();
             self.has_missed = false;
             if self.add_new(pass, scanner, &mut outcomes)? {
-                has_new = true;
                 attempts += 1;
                 if attempts == MAX_ATTEMPTS {
                     is_incomplete = true;
@@ -373,9 +377,10 @@ impl Search<'_> {
                 self.launches = Some(ask_about(&self.launching));
             }
         }
+        let is_new = |(_, outcome): &(ServiceNumber, Added)| *outcome == Added::Some;
         let mut found = Found {
             is_incomplete,
-            has_new,
+            has_new: outcomes.values().any(is_new),
             launching: self.launching.drain(..).map(|launch| launch.unit).collect(),
             ..Found::default()
         };
@@ -454,9 +459,9 @@ impl Search<'_> {
         Ok(any_added)
     }
 
-    /// The mark that a process needs because of what it is itself. `None` if it has ended, or if
-    /// systemd is about to start a command of a named unit with it: that is always allowed, and
-    /// the kernel side guards the process from then on. With a mark, it would check the command.
+    /// The mark that a process needs because of what it is itself. `None` if systemd is about
+    /// to start a command of a named unit with it: that is always allowed, and the kernel side
+    /// guards the process from then on. With a mark, it would check the command.
     fn mark_for(
         &mut self,
         pid: i32,
@@ -468,10 +473,11 @@ impl Search<'_> {
             return Ok(Some(Mark::default()));
         }
         let scan = scanner.scan(pid, Mark::default())?;
-        let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        // If it has ended, its name can still say what it was.
+        let cgroup = read(format!("/proc/{pid}/cgroup")).unwrap_or_else(|_| {
             self.has_missed = true;
-            return Ok(None);
-        };
+            String::new()
+        });
         let (unit, path) = units::of_process(&cgroup);
         let is_contained = scan.is_contained != 0;
         let named = self.named.iter().find(|named| {
@@ -654,6 +660,15 @@ mod tests {
         assert!(age < Duration::from_secs(60), "{age:?}");
         let stat = fs::read("/proc/1/stat").unwrap();
         assert!(parse_stat(&stat, uptime()).unwrap().age >= age);
+    }
+
+    #[test]
+    fn a_name_can_be_anything() {
+        let path = std::env::temp_dir().join(format!("torju-read-{}", std::process::id()));
+        fs::write(&path, b"Name:\t\xff\nPPid:\t1\nNSpid:\t812\t1\n").unwrap();
+        let status = read(path.to_str().unwrap().to_owned()).unwrap();
+        fs::remove_file(&path).unwrap();
+        assert!(is_first_of_namespace(&status));
     }
 
     #[test]
