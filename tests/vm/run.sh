@@ -42,6 +42,7 @@ all=(
     "config-kills-again config.sh kills-again"
     "config-order config.sh order"
     "config-open config.sh open"
+    "config-leases config.sh leases"
     "config-asking config.sh asking"
     "services-full services.sh full"
     "services-builtin services.sh builtin"

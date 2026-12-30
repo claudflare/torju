@@ -538,11 +538,9 @@ pub fn dentry_device(dentry: *const u8) -> u32 {
 #[inline(always)]
 pub unsafe fn names(mut dentry: *const u8, buf: *mut [u8; EVENT_PATH_LEN]) -> Option<u32> {
     let mut len = 0_usize;
-    let mut complete = false;
     for _ in 0..MAX_NAMES {
         let parent = pointer(dentry, &OFF_DENTRY_PARENT);
         if parent == dentry {
-            complete = true;
             break;
         }
         // One more name and the last NUL must fit.
@@ -568,7 +566,9 @@ pub unsafe fn names(mut dentry: *const u8, buf: *mut [u8; EVENT_PATH_LEN]) -> Op
         // SAFETY: just checked.
         unsafe { *buf.cast::<u8>().add(len) = 0 };
     }
-    complete.then_some(len as u32)
+    // Only the root is its own parent.
+    let is_complete = pointer(dentry, &OFF_DENTRY_PARENT) == dentry;
+    is_complete.then_some(len as u32)
 }
 
 /// Inode of the file that the process of a `struct task_struct` was started from.

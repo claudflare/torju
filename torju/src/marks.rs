@@ -22,7 +22,7 @@ use torju_common::{
 
 use crate::{
     allow::Place,
-    files::{FilePolicy, Protected, Writable},
+    files::{FilePolicy, Places, Protected},
     kernel::Kernel,
     output::Output,
     tries::is_missing,
@@ -315,24 +315,31 @@ impl AllMarks {
         Ok(())
     }
 
-    /// Updates the marks on what services must not change. `programs` are those that they
-    /// may start, and `writable` is what some of them may change.
+    /// Updates the marks on what services must not change. `in_use` is what they may start and
+    /// change now, and `new` is what they may after this. If there is no room for both, some of the
+    /// new ones are left out, and `is_last` is false if that is tried again without the old ones.
     pub fn refresh_files(
         &mut self,
         kernel: &mut Kernel,
         files: &FilePolicy,
-        programs: &BTreeSet<Place>,
-        writable: &BTreeSet<Writable>,
+        in_use: &Places,
+        new: &Places,
+        is_last: bool,
         output: &mut Output,
     ) -> Result<()> {
+        let started: HashSet<String> = in_use.programs.iter().map(Place::to_string).collect();
         let mut wanted: Wanted<u32> = HashMap::new();
         let mut names = Vec::new();
         let mut current = HashMap::new();
         self.directories.clear();
-        for (path, protected) in files.locate(programs, writable) {
-            for (path, problem) in &protected.problems {
-                let text = format!("is not protected: {problem}");
+        let mut report = |path: &str, text: String| {
+            if is_last {
                 report(&mut self.reported, output, path, &text);
+            }
+        };
+        for (path, protected) in files.locate(&[in_use, new]) {
+            for (path, problem) in &protected.problems {
+                report(path, format!("is not protected: {problem}"));
             }
             let problem = protected.problems.values().next().cloned();
             let directories = protected.entries.keys().map(|place| &place.directory);
@@ -347,8 +354,18 @@ impl AllMarks {
                 // A service can cause this, for example with a filesystem that only it
                 // can read. That must not remove a protection.
                 let text = format!("cannot be looked up, its protection stays the same: {failure}");
-                report(&mut self.reported, output, &path, &text);
+                report(&path, text);
                 located = previous.unwrap_or(located);
+            } else if located.problem.is_some()
+                && started.contains(&path)
+                && let Some(previous) = previous
+            {
+                // Services may still start it until the next rules apply. The kernel's maps have
+                // room for twice as many.
+                located = Located {
+                    problem: located.problem,
+                    ..previous
+                };
             }
             for &(id, flags) in &located.inodes {
                 wanted.entry(id).or_insert((None, 0)).1 |= flags;
@@ -360,6 +377,12 @@ impl AllMarks {
         // Files that were opened, but not used after a failure.
         wanted.retain(|_, (_, flags)| *flags != 0);
         self.files.set(wanted, &names, files.names(), kernel)
+    }
+
+    /// Whether [`Self::refresh_files`] has left something out.
+    pub fn is_incomplete(&self) -> bool {
+        let mut located = self.files.located.values();
+        located.any(|located| located.problem.is_some())
     }
 
     /// Which of these programs a service could change or replace after

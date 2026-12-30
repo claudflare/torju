@@ -319,6 +319,7 @@ denied "changing it" app $nginx -c "echo x >>$late; exit \$?"
 below=$(printf '/d%.0s' $(seq 80))
 for i in $(seq 60); do mkdir -p /opt/many/$i$below; many+=(/opt/many/$i$below/x); done
 for i in $(seq 100); do mkdir /opt/many/last-$i; many+=(/opt/many/last-$i/x); done
+allow # What is in use would keep its place.
 allow "${many[@]}" $late
 denied "one that is not protected" app $late
 why="\"app\" may not start $late, although this is allowed: Torju cannot protect it.*too many files"
@@ -331,6 +332,41 @@ denied "changing it" app $nginx -c "echo x >>$late; exit \$?"
 sleep 0.5
 "$torju" check 2>$work/check >/dev/null
 denied "torju check has nothing to say about it" grep -q "$late" $work/check
+
+echo "== two configurations that fit, but not together"
+# `late` comes last, and is in both. The service tries all the time to start and to change it.
+for i in $(seq 200 270); do mkdir -p /opt/many/$i$below; done
+# The small ones take the last places.
+half() {
+    local i list=()
+    for i in $(seq $1 $2); do list+=(/opt/many/$i$below/x); done
+    for i in $(seq 100); do list+=(/opt/many/last-$i/x); done
+    allow "${list[@]}" $late
+}
+half 1 30
+allowed "control: the first one" app $late
+half 200 230
+allowed "control: the second one" app $late
+rm -f $work/stop
+app $nginx -c "
+failed=0; count=0; changed=0
+until [ -e $work/stop ]; do
+    $late || failed=\$((failed + 1)); count=\$((count + 1))
+    { : >>$late; } 2>/dev/null && changed=\$((changed + 1))
+done
+echo \$failed \$count \$changed >$work/tried" 2>/dev/null &
+trying=$!
+for _ in 1 2 3 4 5; do half 1 30; half 200 230; done
+touch $work/stop; wait $trying
+read -r failed count changed <$work/tried
+echo "      $failed of $count starts failed, $changed changes were possible"
+allowed "it was tried often" [ $count -gt 100 ]
+allowed "each start works" [ $failed = 0 ]
+allowed "no change works" [ $changed = 0 ]
+allowed "both fit" check_says_nothing 'Torju cannot protect'
+allow $late
+# What is not allowed any more loses its protection the next time that the agent looks at the files.
+touch ${late%/*}/other; sleep 1.5
 
 echo "== the kernel side has no room left for names"
 allowed "no room is left" python3 $here/fill_map.py PROTECTED_NAMES 0

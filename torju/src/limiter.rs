@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use torju_common::MAX_SEEN;
+use torju_common::{EVENT_IS_ONCE, Event, MAX_SEEN};
 
 const WINDOW: Duration = Duration::from_secs(30);
 
@@ -25,7 +25,7 @@ type Source = Option<(u32, u32)>;
 pub struct Limiter {
     started: Instant,
     counts: HashMap<Source, u32>,
-    /// Reports of something that is not blocked, up to `MAX_SEEN`.
+    /// Reports with `EVENT_IS_ONCE`, up to `MAX_SEEN`.
     reports: u32,
 }
 
@@ -38,15 +38,15 @@ impl Limiter {
         }
     }
 
-    /// Whether to write a report of something that is not blocked. The kernel side sends each
-    /// one once and then remembers it, until it has no room left. So none of those may be
+    /// Whether to write a report of something that is not blocked. The kernel side sends most
+    /// of them once and then remembers them, until it has no room left. So none of those may be
     /// lost, and there are not many.
-    pub fn allows_report(&mut self, rule: u32, uid: u32) -> bool {
-        if self.reports < MAX_SEEN {
+    pub fn allows_report(&mut self, event: &Event) -> bool {
+        if event.flags & EVENT_IS_ONCE != 0 && self.reports < MAX_SEEN {
             self.reports += 1;
             return true;
         }
-        self.allows(rule, uid)
+        self.allows(event.rule, event.uid)
     }
 
     /// Counts an event, and returns whether to write it.
@@ -83,6 +83,7 @@ impl Limiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::event;
 
     #[test]
     fn a_flood_does_not_hide_the_events_of_others() {
@@ -100,9 +101,15 @@ mod tests {
     #[test]
     fn reports_that_come_once_are_not_held_back() {
         let mut limiter = Limiter::new();
-        assert!((0..MAX_SEEN).all(|_| limiter.allows_report(1, 33)));
-        let written = (0..MAX_EVENTS + 5).filter(|_| limiter.allows_report(1, 33));
+        let report = |flags| Event {
+            flags,
+            ..event::tests::event(b"x\0")
+        };
+        // Those with a long name come every time, and must not take the place of the others.
+        let written = (0..MAX_SEEN * 2).filter(|_| limiter.allows_report(&report(0)));
         assert_eq!(written.count(), MAX_EVENTS as usize);
+        assert!((0..MAX_SEEN).all(|_| limiter.allows_report(&report(EVENT_IS_ONCE))));
+        assert!(!limiter.allows_report(&report(EVENT_IS_ONCE)));
     }
 
     #[test]

@@ -96,6 +96,19 @@ pub struct Protected {
     pub failure: Option<String>,
 }
 
+/// What services may start and change.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Places {
+    pub programs: BTreeSet<Place>,
+    pub writable: BTreeSet<Writable>,
+}
+
+impl Places {
+    pub fn is_subset(&self, other: &Self) -> bool {
+        self.programs.is_subset(&other.programs) && self.writable.is_subset(&other.writable)
+    }
+}
+
 /// Something that a service may change.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Writable {
@@ -129,13 +142,9 @@ impl FilePolicy {
     }
 
     /// Looks up the paths, by which the results are named. Links are followed each time,
-    /// because they may have changed. `programs` are those that services may start, and
-    /// `writable` is what they may change.
-    pub fn locate(
-        &self,
-        programs: &BTreeSet<Place>,
-        writable: &BTreeSet<Writable>,
-    ) -> Vec<(String, Protected)> {
+    /// because they may have changed. `groups` is what services may start and change. If there is
+    /// not enough room, the last ones are left out.
+    pub fn locate(&self, groups: &[&Places]) -> Vec<(String, Protected)> {
         let mut limit = Limit::default();
         let mut located = Vec::new();
         for (path, flags) in &self.paths {
@@ -144,19 +153,27 @@ impl FilePolicy {
                 limit.apply(path, self.locate_path(path, *flags)),
             ));
         }
-        for program in programs {
+        // In several groups, the first counts.
+        let mut seen = HashSet::new();
+        for program in groups.iter().flat_map(|places| &places.programs) {
             let name = program.to_string();
+            if !seen.insert(name.clone()) {
+                continue;
+            }
             let mut protected = Protected::default();
             protected.add_entry(program.clone(), NAME_PROTECTED | NAME_OF_PROGRAM);
             protected.add_existing(&name, INODE_PROTECTED | INODE_IS_PROGRAM);
             located.push((name.clone(), limit.apply(&name, protected)));
         }
-        for writable in writable {
+        for writable in groups.iter().flat_map(|places| &places.writable) {
             let mut protected = Protected::default();
             let (label, path) = match writable {
                 Writable::Whole(path) => (format!("allow-write {path}"), path),
                 Writable::Named(place) => (format!("allow-write in {place}"), &place.directory),
             };
+            if !seen.insert(label.clone()) {
+                continue;
+            }
             protected.existing.insert(path.clone(), INODE_HAS_ALLOWED);
             located.push((label, limit.apply(path, protected)));
         }
@@ -164,18 +181,13 @@ impl FilePolicy {
     }
 
     /// Which of these programs [`Self::locate`] leaves out, and why.
-    pub fn left_out(
-        &self,
-        programs: &BTreeSet<Place>,
-        writable: &BTreeSet<Writable>,
-    ) -> BTreeMap<Place, Option<String>> {
-        let located: BTreeMap<String, Protected> =
-            self.locate(programs, writable).into_iter().collect();
+    pub fn left_out(&self, places: &Places) -> BTreeMap<Place, Option<String>> {
+        let located: BTreeMap<String, Protected> = self.locate(&[places]).into_iter().collect();
         let problem = |program: &Place| {
             let problems = &located.get(&program.to_string())?.problems;
             problems.values().next().cloned()
         };
-        let programs = programs.iter();
+        let programs = places.programs.iter();
         programs
             .filter_map(|program| Some((program.clone(), Some(problem(program)?))))
             .collect()
@@ -376,7 +388,7 @@ mod tests {
     }
 
     fn locate(policy: &FilePolicy) -> Vec<(String, Protected)> {
-        policy.locate(&BTreeSet::new(), &BTreeSet::new())
+        policy.locate(&[])
     }
 
     fn merged(policy: &FilePolicy) -> Protected {
@@ -486,6 +498,34 @@ mod tests {
     }
 
     #[test]
+    fn what_is_in_use_comes_first() {
+        let machine = Machine::new("files-in-use");
+        let places = |first: usize, last: &str| {
+            let deep = |i| machine.path(&format!("{i:03}/{}", "d/".repeat(40)));
+            let programs = (first..first + 60).map(|i| place(deep(i), "x"));
+            let last = place(machine.path(""), last);
+            let programs: BTreeSet<Place> = programs.chain([last]).collect();
+            for program in &programs {
+                fs::create_dir_all(&program.directory).unwrap();
+            }
+            let writable = [Writable::Named(place(deep(first), "x"))].into();
+            Places { programs, writable }
+        };
+        let policy = policy(&machine, &[]);
+        let (old, new) = (places(100, "z"), places(0, "z"));
+        assert!(policy.left_out(&old).is_empty() && policy.left_out(&new).is_empty());
+        let located = policy.locate(&[&old, &new]);
+        let left_out: Vec<&String> = located
+            .iter()
+            .filter(|(_, found)| !found.problems.is_empty())
+            .map(|(name, _)| name)
+            .collect();
+        assert!(!left_out.is_empty());
+        let is_old = |name: &str| old.programs.iter().any(|old| old.to_string() == name);
+        assert!(!left_out.iter().any(|name| is_old(name)), "{left_out:?}");
+    }
+
+    #[test]
     fn a_failed_lookup_is_not_a_missing_file() {
         use std::os::unix::fs::PermissionsExt as _;
         let machine = Machine::new("files-failure");
@@ -534,7 +574,11 @@ mod tests {
         let program = machine.file("bin/app");
         let place = place(machine.path("bin/"), "app");
         let policy = policy(&machine, &[]);
-        let located = policy.locate(&[place.clone()].into(), &BTreeSet::new());
+        let places = Places {
+            programs: [place.clone()].into(),
+            ..Places::default()
+        };
+        let located = policy.locate(&[&places, &places]);
         let [(name, found)] = &located[..] else {
             panic!("one entry");
         };

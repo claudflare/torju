@@ -51,6 +51,7 @@ check_says() {
     for _ in $(seq 25); do "$torju" check 2>&1 >/dev/null | grep -E -- "$1" >/dev/null && return; sleep 0.2; done
     return 1
 }
+check_says_nothing() { ! "$torju" check 2>&1 >/dev/null | grep -E -- "$1"; }
 reactions() { cat $work/log 2>/dev/null | grep -cE 'the configuration was changed|Still using|stay as they were'; }
 
 nothing_logged() {

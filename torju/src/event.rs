@@ -150,12 +150,12 @@ fn lossy(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use torju_common::{COMM_LEN, EVENT_PATH_LEN, EVENT_WRITE};
 
     use super::*;
 
-    fn event(names: &[u8]) -> Event {
+    pub fn event(names: &[u8]) -> Event {
         let mut event = Event {
             kind: EVENT_EXEC,
             pid: 1,

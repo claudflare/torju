@@ -44,7 +44,9 @@ pub struct Rules {
 /// The rules that the kernel side uses.
 ///
 /// The rules of a service are under a new number before the service is switched to it, with
-/// one change of a map. So each check uses either all of the old rules or all of the new.
+/// one change of a map. So the start of a program is checked with either all of the old rules or all of
+/// the new. A change of a file is not: the kernel side reads the mode again for the answer, so it can
+/// apply the new one to what it has found with the old rules.
 pub struct Policies {
     states: KernelMap<MapData, ServiceNumber, ServiceState>,
     programs: KernelMap<MapData, Allowed, u32>,

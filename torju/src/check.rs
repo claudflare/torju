@@ -7,7 +7,7 @@ use anyhow::Result;
 use crate::{
     allow::Place,
     config::{COPY_NAME, Config, DEFAULT_PATH, STATE_DIRECTORY},
-    files::FilePolicy,
+    files::{FilePolicy, Places},
     guard::ROOT,
     loader,
     mounts::Mounts,
@@ -75,7 +75,8 @@ pub fn run(path: &Path) -> Result<()> {
     let writable = all
         .iter()
         .flat_map(|(_, rules)| rules.writable.iter().cloned());
-    let refused = machine.files.left_out(&programs, &writable.collect());
+    let writable = writable.collect();
+    let refused = machine.files.left_out(&Places { programs, writable });
     for (name, rules) in &mut all {
         warnings.extend(review::refuse_programs(name, rules, &refused));
     }

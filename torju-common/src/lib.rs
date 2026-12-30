@@ -241,11 +241,15 @@ pub const NO_DEVICE: u32 = u32::MAX;
 /// The program is on the allowlist, but others than root can change it.
 pub const EVENT_IS_UNSAFE: u32 = 1;
 
+/// The kernel side remembers this report, and does not send it again. There is one exception: if it
+/// has remembered `MAX_SEEN` of them, it has no room left.
+pub const EVENT_IS_ONCE: u32 = 2;
+
 /// Reported to userspace for each action that is blocked or reported.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct Event {
-    /// `EVENT_*`, without `EVENT_IS_UNSAFE`.
+    /// `EVENT_*`, without `EVENT_IS_*`.
     pub kind: u32,
     pub pid: u32,
     pub ppid: u32,
@@ -258,7 +262,7 @@ pub struct Event {
     pub rule: u32,
     /// `ACTION_*`.
     pub action: u32,
-    /// `EVENT_IS_UNSAFE` or zero.
+    /// `EVENT_IS_*`.
     pub flags: u32,
     /// Length of the full path, without the terminating NUL. It can be more than
     /// what `path` holds.

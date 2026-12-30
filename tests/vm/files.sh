@@ -271,7 +271,11 @@ logged "event for it" '"event":"mount","action":"alert","rule":"service-files","
 long=/etc/cron.d/$(printf 'n%.0s' $(seq 70))
 for name in a b; do as_other "echo job >$long-$name"; done
 for name in a b; do logged "event for a long name, $name" "\"action\":\"alert\",\"rule\":\"service-files\".*n-$name\""; done
-rm $long-*
+# They are reported every time, but must not use up the room for those that are only reported once.
+as_other "for i in {1..5200}; do echo job >$long-a; [ \$((i % 100)) != 0 ] || read -rt 0.1 <> <(:); done"
+as_other "echo job >/etc/cron.d/short"
+logged "event for a short name after many long ones" '"action":"alert","rule":"service-files".*/etc/cron.d/short"'
+rm $long-* /etc/cron.d/short
 denied "cron job without a named service" as_service "echo job >/etc/cron.d/evil"
 
 echo "== the files of Torju"

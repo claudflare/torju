@@ -1,12 +1,15 @@
 /* Makes the kernel seem to refuse some eBPF calls of the agent, when it is preloaded:
  *   REFUSE_PROGRAM  to load the programs whose name starts with this
  *   REFUSE_MAP      to change the map with this name, for as long as the file REFUSE_WHILE exists
+ * and the filesystem to have no leases:
+ *   REFUSE_LEASE    if it is set
  * and makes the disk slow:
  *   SLOW_FSYNC      how many microseconds each fsync takes longer
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +21,32 @@ enum { MAP_CREATE = 0, MAP_UPDATE = 2, PROG_LOAD = 5 };
 enum { MAP_NAME = 28, PROG_NAME = 48, NAME_LEN = 15 };
 
 static int refused_map = -1;
+
+static int control(const char *name, int fd, int command, void *argument) {
+    if (command == F_SETLEASE && getenv("REFUSE_LEASE")) {
+        errno = EINVAL;
+        return -1;
+    }
+    int (*real)(int, int, ...) = dlsym(RTLD_NEXT, name);
+    return real(fd, command, argument);
+}
+
+/* All arguments that exist fit into a pointer. */
+int fcntl(int fd, int command, ...) {
+    va_list list;
+    va_start(list, command);
+    void *argument = va_arg(list, void *);
+    va_end(list);
+    return control("fcntl", fd, command, argument);
+}
+
+int fcntl64(int fd, int command, ...) {
+    va_list list;
+    va_start(list, command);
+    void *argument = va_arg(list, void *);
+    va_end(list);
+    return control("fcntl64", fd, command, argument);
+}
 
 int fsync(int fd) {
     const char *slow = getenv("SLOW_FSYNC");

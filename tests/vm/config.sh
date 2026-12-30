@@ -2,7 +2,7 @@
 # Checks that a mistake in the configuration never silently weakens the protection: each case
 # in the table of SPEC.md, on a change and at the start.
 #
-# Usage: config.sh TORJU_BINARY [change|writing|unreadable|rejected|missing|systemd|warnings|kills|kills-again|order|open|asking]
+# Usage: config.sh TORJU_BINARY [change|writing|unreadable|rejected|missing|systemd|warnings|kills|kills-again|order|leases|open|asking]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -398,6 +398,26 @@ write_the_rest() {
     exec 4>&-
 }
 not_yet() { enforced && cmp -s $copy $work/copy; }
+if runs leases; then
+
+echo "== a filesystem without leases"
+printf '%s\n' "$valid" | configure
+start
+stop
+allowed "there is a copy" copied /usr/bin/true
+sleep 3
+start_refused REFUSE_LEASE=1
+not_reported "an old file is used at once" 'still being written'
+stop
+printf '[service.web]\nmode = "enforce"\nallow = ["/usr/bin/true", "/usr/bin/env"]\n' >$config
+start_refused REFUSE_LEASE=1
+reported "one that was just written is not" 'config.toml is still being written. Using the last valid configuration'
+sleep 3
+reported "it applies after two seconds" 'the configuration was changed'
+allowed "its new program" in_web /usr/bin/env true
+stop
+
+fi
 if runs open; then
 
 echo "== a file that stays open"

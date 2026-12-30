@@ -262,6 +262,16 @@ denied "path longer than PATH_MAX below /tmp as a user" guarded as_user python3 
 logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs",.*"path_truncated":true.*"uid":65534'
 denied "path longer than PATH_MAX below /opt" guarded payload long_path /opt
 logged "event for /opt" '"action":"block","rule":"unresolvable-path",.*"path_truncated":true,.*"comm":"python3".*"uid":0'
+# An event has room for 32 names, counted from the root of the filesystem.
+mkdir -p /opt/names && mount -t tmpfs tmpfs /opt/names
+for names in 32 33; do
+    path=/opt/names$(printf '/n%.0s' $(seq $((names - 1))))/names-$names
+    mkdir -p ${path%/*} && cp /usr/bin/true $path
+    allowed "$names names" guarded $path
+done
+logged "all of 32 names" '"path":"/opt/names/n/.*/names-32","path_truncated":false'
+logged "not all of 33 names" '/names-33","path_truncated":true'
+umount /opt/names
 echo "== programs that are too deep for an event"
 # Their whole path is not in it, but they can be allowed.
 deeper=$(printf '/d%.0s' $(seq 40))/deep

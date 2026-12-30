@@ -136,6 +136,7 @@ start
 configure <<<"$(printf '[service.app]\nmode = "enforce"')"
 allowed "the processes are found" said '[3-9] running processes of 1 services'
 denied "shell" it_ran
+logged "event for the shell" '"action":"block","rule":"service-shells","service":"app"'
 sleep 0.3
 denied "shell, detached process" test -e $work/result2
 denied "shell, control group with an odd name" test -e $work/result3
@@ -201,7 +202,25 @@ reported "a later file can be applied" 'the configuration was changed'
 reported "it is found" '[1-9][0-9]* running process.* guarded'
 denied "it does not wait for the disk" test -e $state/config.toml
 denied "shell, service that was running" it_ran
+# `touch` is not allowed either, so this alone would not say that the shell was blocked.
+logged "event for the shell" '"action":"block","rule":"service-shells","service":"app"'
 allowed "the copy is written then" copied /usr/bin/env
+stop
+rm $config
+
+echo "== the search for running processes fails"
+printf '[service.app]\nmode = "enforce"\n' >$config
+waiting in_app 'sh -c true'
+touch $work/refuse
+start_refused REFUSE_MAP=TASK_SCAN REFUSE_WHILE=$work/refuse
+reported "it is reported" 'services that are already running are not guarded'
+allowed "torju check says so" check_says 'services that are already running are not guarded'
+rm $work/refuse
+for _ in $(seq 15); do grep -qE '[1-9][0-9]* running process.* guarded' $work/log && break; sleep 1; done
+reported "it is repeated" '[1-9][0-9]* running process.* guarded'
+denied "shell, service that was running" it_ran
+logged "event for the shell" '"action":"block","rule":"service-shells","service":"app"'
+denied "torju check has nothing to say any more" sh -c "sleep 0.5; $torju check 2>&1 | grep 'already running'"
 stop
 rm $config
 

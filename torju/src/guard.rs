@@ -18,7 +18,7 @@ use crate::{
     allow::Place,
     config::Config,
     event::{self, Record},
-    files::{FilePolicy, Writable},
+    files::{FilePolicy, Places},
     kernel::Kernel,
     loader,
     marks::AllMarks,
@@ -64,10 +64,8 @@ const FORKS_FOLLOWED: Duration = Duration::from_secs(2);
 /// choose.
 const MAX_REPORTED: usize = 1000;
 
-/// If nobody has written to the configuration for this long, it is complete. This is only for
-/// filesystems that cannot tell whether someone has it open. It is also how long to wait before
-/// trying again to read a file that someone is still writing.
-const SETTLED: Duration = Duration::from_secs(2);
+/// How long to wait before trying again to find what is already running.
+const SEARCH_AGAIN: Duration = Duration::from_secs(10);
 
 /// After this time, the log says that someone is still writing it.
 const MAX_WRITING: Duration = Duration::from_secs(60);
@@ -155,6 +153,8 @@ pub struct Guard {
     ask_again: Option<Instant>,
     /// When to look again at processes that systemd seemed to be starting.
     scan_again: Option<Instant>,
+    /// When to look again for processes that are running, if that has failed.
+    retry_scan: Option<Instant>,
     /// Their units, with the first time that each had any, and how many scans in a row have found
     /// none since.
     launching: BTreeMap<String, (Instant, u32)>,
@@ -214,6 +214,7 @@ impl Guard {
             existing: None,
             ask_again: None,
             scan_again: None,
+            retry_scan: None,
             launching: BTreeMap::new(),
             slow: BTreeSet::new(),
             is_incomplete: false,
@@ -238,8 +239,7 @@ impl Guard {
     /// Starts guarding. The rules are complete before the kernel side uses them.
     pub fn start(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) -> Result<()> {
         self.look_up(output);
-        // If nothing can tell whether it is complete, this must not wait for it.
-        self.text = self.read_file(Duration::ZERO, output);
+        self.text = self.read_file(output);
         let file = state::parse(&self.config_path, &self.text);
         let copy = state::read_copy(&self.copy_path);
         let copied = copy.as_ref().ok().and_then(Option::as_ref);
@@ -287,7 +287,7 @@ impl Guard {
     fn update_kernel(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
         if work.changes.config || work.changes.units {
             // systemd can read the unit files again while someone writes this file.
-            let text = self.read_file(SETTLED, output);
+            let text = self.read_file(output);
             if text != Err(state::INCOMPLETE) {
                 self.text = text;
             }
@@ -351,21 +351,21 @@ impl Guard {
 
     /// Whether the configuration file is complete, and differs from the one that was read last.
     pub fn has_new_file(&mut self, output: &mut Output) -> bool {
-        let text = self.read_file(SETTLED, output);
+        let text = self.read_file(output);
         text != Err(state::INCOMPLETE) && (self.has_failed || text != self.text)
     }
 
     /// Reads the configuration file, unless someone is still writing it. See
     /// [`state::complete_text`].
-    fn read_file(&mut self, settled: Duration, output: &mut Output) -> Text {
-        let text = state::complete_text(&self.config_path, settled);
+    fn read_file(&mut self, output: &mut Output) -> Text {
+        let text = state::complete_text(&self.config_path);
         if text != Err(state::INCOMPLETE) {
             self.writing = None;
             return text;
         }
         let now = Instant::now();
         let since = self.writing.map_or(now, |(since, _)| since);
-        self.writing = Some((since, now + SETTLED));
+        self.writing = Some((since, now + state::SETTLED));
         if since.elapsed() >= MAX_WRITING {
             let shown = self.config_path.display();
             let text = format!(
@@ -392,9 +392,13 @@ impl Guard {
                 self.warn(output, format!("a program stays attached: {error:#}"));
             }
         }
-        if self.scan_again.is_some_and(|at| at <= Instant::now()) {
+        let is_due = |at: Option<Instant>| at.is_some_and(|at| at <= Instant::now());
+        if is_due(self.retry_scan) {
+            self.scan(true, output);
+        } else if is_due(self.scan_again) {
             self.scan(false, output);
         }
+        self.write_files(output);
         let named = self.config.services.keys().cloned().collect();
         match self.numbers.remove_unused(&named) {
             Ok(gone) => {
@@ -411,7 +415,7 @@ impl Guard {
             || self.forks.is_some()
             || self.numbers.is_removing();
         let read_again = self.writing.map(|(_, at)| at);
-        let again = [self.ask_again, self.scan_again, read_again];
+        let again = [self.ask_again, self.scan_again, self.retry_scan, read_again];
         let again = again.into_iter().flatten();
         let again = again.map(|at| at.saturating_duration_since(Instant::now()));
         let soon = is_waiting.then_some(Duration::from_secs(1));
@@ -706,19 +710,22 @@ impl Guard {
         self.set_problems(PROBLEMS_UNNAMED, unnamed);
 
         // What a service may start must be protected before it may, and as long as it may.
-        let (mut programs, mut writable) = places(&applied);
-        let (old_programs, old_writable) = places(&self.applied);
-        let has_old = !(old_programs.is_subset(&programs) && old_writable.is_subset(&writable));
-        programs.extend(old_programs);
-        writable.extend(old_writable);
-        let files =
-            self.marks
-                .refresh_files(&mut self.kernel, &self.files, &programs, &writable, output);
+        let new = places(&applied);
+        let in_use = places(&self.applied);
+        let has_old = !in_use.is_subset(&new);
+        let files = self.marks.refresh_files(
+            &mut self.kernel,
+            &self.files,
+            &in_use,
+            &new,
+            !has_old,
+            output,
+        );
         let failure = files.err().map(|error| format!("{error:#}"));
         if let Some(error) = &failure {
             self.warn(output, format!("some files may not be protected: {error}"));
         }
-        let refused = self.marks.unprotected(&programs, failure.as_deref());
+        let refused = self.marks.unprotected(&new.programs, failure.as_deref());
         let mut problems = Vec::new();
         for (name, rules) in &mut applied {
             problems.extend(review::refuse_programs(name, rules, &refused));
@@ -728,8 +735,8 @@ impl Guard {
         let result = self.policies.set(&mut self.kernel, &wanted.collect());
         if result.is_ok() {
             self.applied = applied;
-            if has_old && !problems.is_empty() {
-                // There can be room for these programs without those of the old rules.
+            if has_old && self.marks.is_incomplete() {
+                // There can be room for the rest without the old rules.
                 return self.apply(output);
             }
         }
@@ -769,11 +776,15 @@ impl Guard {
         // If systemd does not answer, leave time for everything else.
         self.scan_again =
             (!self.launching.is_empty()).then(|| Instant::now() + SCAN_AGAIN.max(start.elapsed()));
-        if let Err(error) = result {
-            self.warn(
-                output,
-                format!("services that are already running are not guarded: {error:#}"),
-            );
+        match result {
+            Ok(()) if is_first => self.retry_scan = None,
+            Ok(()) => {}
+            Err(error) => {
+                self.retry_scan = Some(Instant::now() + SEARCH_AGAIN);
+                let text = format!("services that are already running are not guarded: {error:#}");
+                self.warn(output, text.clone());
+                self.set_problems(PROBLEMS_RUNNING, vec![text]);
+            }
         }
     }
 
@@ -902,11 +913,14 @@ impl Guard {
 }
 
 /// The programs that services may start, and the protected files that they may change.
-fn places(applied: &BTreeMap<String, Rules>) -> (BTreeSet<Place>, BTreeSet<Writable>) {
+fn places(applied: &BTreeMap<String, Rules>) -> Places {
     let rules = applied.values();
     let writable = rules.clone().flat_map(|rules| &rules.writable);
     let programs = rules.flat_map(|rules| &rules.programs);
-    (programs.cloned().collect(), writable.cloned().collect())
+    Places {
+        programs: programs.cloned().collect(),
+        writable: writable.cloned().collect(),
+    }
 }
 
 /// What systemd said, with the real names as keys instead of those that were asked for.

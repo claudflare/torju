@@ -55,12 +55,17 @@ pub fn text(path: &Path) -> Text {
     fs::read_to_string(path).map_err(|error| error.kind())
 }
 
+/// If nobody has written to a file for this long, it is complete. This is only for filesystems that
+/// cannot tell whether someone has it open. It is also how long to wait before trying again to read
+/// a file that someone is still writing.
+pub const SETTLED: Duration = Duration::from_secs(2);
+
 /// The error of [`complete_text`] for a file that someone is still writing.
 pub const INCOMPLETE: io::ErrorKind = io::ErrorKind::ResourceBusy;
 
 /// The same as [`text`], but [`INCOMPLETE`] for as long as someone has the file open for writing.
-/// If the filesystem cannot tell, that is so until nobody has written to it for `settled`.
-pub fn complete_text(path: &Path, settled: Duration) -> Text {
+/// If the filesystem cannot tell, that is so until nobody has written to it for [`SETTLED`].
+pub fn complete_text(path: &Path) -> Text {
     let read = || {
         let mut file = File::open(path)?;
         // The lease ends with the file. Until then, whoever wants to write to it has to wait.
@@ -74,7 +79,7 @@ pub fn complete_text(path: &Path, settled: Duration) -> Text {
                 let metadata = file.metadata()?;
                 let age = SystemTime::now().duration_since(metadata.modified()?);
                 // The time can be in the future.
-                if metadata.is_file() && age.is_ok_and(|age| age < settled) {
+                if metadata.is_file() && age.is_ok_and(|age| age < SETTLED) {
                     return Err(INCOMPLETE.into());
                 }
             }
@@ -549,8 +554,7 @@ mod tests {
     fn a_file_is_not_read_while_someone_can_write_to_it() {
         let machine = Machine::new("state-writing");
         let path = machine.0.join("config.toml");
-        let settled = Duration::from_secs(60);
-        let found = || complete_text(&path, settled);
+        let found = || complete_text(&path);
         assert_eq!(found(), Err(io::ErrorKind::NotFound));
         let mut first = File::create(&path).unwrap();
         first.write_all(b"a").unwrap();
@@ -570,10 +574,7 @@ mod tests {
         let error = parse(&path, &Err(INCOMPLETE)).unwrap_err();
         assert!(error.to_string().ends_with("is still being written"));
         // A directory cannot be read, and nobody writes to it.
-        assert_eq!(
-            complete_text(&machine.0, settled),
-            Err(io::ErrorKind::IsADirectory)
-        );
+        assert_eq!(complete_text(&machine.0), Err(io::ErrorKind::IsADirectory));
     }
 
     #[test]
@@ -591,7 +592,7 @@ mod tests {
             });
             // A signal for a broken lease would end this process.
             while !end.load(std::sync::atomic::Ordering::Relaxed) {
-                let text = complete_text(&path, Duration::ZERO);
+                let text = complete_text(&path);
                 assert!(
                     matches!(text.as_deref(), Ok("x") | Err(&INCOMPLETE)),
                     "{text:?}"
