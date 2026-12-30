@@ -229,7 +229,8 @@ torju: not allowed: user "app" can change /srv/app/node_modules
   above all allowed programs. The log and `torju check` say why. The exception is a kernel that
   [refuses the programs for files](#persistence-files).
 - **If there is not enough room, what is in use comes first.** While a policy changes, the programs and `allow-write` of
-  the old and the new one are looked up together. What both allow keeps its protection and can always start or be changed.
+  the old and the new one are looked up together. A program that both allow keeps its protection and can always start.
+  What both let a service change is not left out either, but [one check can refuse it](#persistence-files).
 
 ### Persistence files
 
