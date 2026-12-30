@@ -28,7 +28,7 @@ use crate::{
     limiter::Limiter,
     loader,
     output::Output,
-    preemption,
+    preemption, units,
     watch::{Changes, Watcher},
 };
 
@@ -59,6 +59,9 @@ pub fn run(config: &Path) -> Result<()> {
     loader::check_bpf_lsm_is_active(&mut output)?;
     if preemption::can_skip_checks() {
         output.log(format_args!("warning: {}", loader::SKIPPED_CHECKS));
+    }
+    if units::has_old_control_groups() {
+        output.log(format_args!("warning: {}", units::OLD_CONTROL_GROUPS));
     }
 
     let stop = Arc::new(AtomicBool::new(false));

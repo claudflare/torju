@@ -5,6 +5,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs,
     time::Duration,
 };
 
@@ -93,6 +94,24 @@ pub fn is_of_system(cgroup: &str) -> bool {
         .filter(|name| !name.is_empty())
         .take_while(|name| !name.ends_with(SUFFIX));
     above.all(|name| name.ends_with(".slice"))
+}
+
+pub const OLD_CONTROL_GROUPS: &str = "systemd uses the old version of control groups (cgroup v1), \
+     so services cannot be recognised by their name: their sections in the configuration have no \
+     effect. Web servers and PHP are still guarded, by default. Start the kernel with \
+     systemd.unified_cgroup_hierarchy=1";
+
+/// Whether the kernel side cannot tell units apart, because systemd does not use version 2 of
+/// control groups at all. In its hybrid mode, it uses both.
+pub fn has_old_control_groups() -> bool {
+    fs::read_to_string("/proc/1/cgroup").is_ok_and(|cgroup| is_old(&cgroup))
+}
+
+fn is_old(cgroup: &str) -> bool {
+    let is_used = cgroup
+        .lines()
+        .any(|line| line.contains(":name=systemd:/") && !line.ends_with(":/"));
+    is_used && matches!(of_process(cgroup).1, "" | "/")
 }
 
 /// Whether this is the name of a template. No unit has it, only those made from it, such as
@@ -254,6 +273,19 @@ Names=ngnix.service
 LoadState=not-found
 ActiveState=inactive
 ";
+
+    #[test]
+    fn old_control_groups_are_recognised() {
+        assert!(is_old(
+            "4:memory:/init.scope\n1:name=systemd:/init.scope\n0::/\n"
+        ));
+        assert!(is_old("1:name=systemd:/init.scope\n"));
+        assert!(!is_old("1:name=systemd:/init.scope\n0::/init.scope\n"));
+        assert!(!is_old("0::/init.scope\n"));
+        // Another init system.
+        assert!(!is_old("1:name=systemd:/\n0::/\n"));
+        assert!(!is_old(""));
+    }
 
     #[test]
     fn an_answer_is_read() {

@@ -9,7 +9,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../.."
 all_versions=(249 252 255 257)
-all_parts=(updates containers nspawn namespaces starting apps php apache abuse asking boot)
+all_parts=(updates containers nspawn namespaces starting apps php apache abuse asking boot cgroups)
 versions=()
 parts=()
 for argument in "$@"; do
@@ -101,11 +101,13 @@ jobs=${JOBS:-$jobs}
 
 # Usage: run_vm VERSION PART
 run_vm() {
-    local name=$1-$2 result=FAILED
+    local name=$1-$2 result=FAILED more=
+    # The old version of control groups, without the new one next to it.
+    [ $2 != cgroups ] || more="systemd.unified_cgroup_hierarchy=0 systemd.legacy_systemd_cgroup_controller=1"
     SECONDS=0
     TMPDIR=$directory timeout -k 5 400 qemu-system-x86_64 "${accelerate[@]}" -smp 2 -m 1200 \
         -nodefaults -no-reboot -display none -kernel "$kernel" -initrd "$work/initramfs" \
-        -append "console=ttyS0 lsm=$lsm systemd.show_status=0 loglevel=4 panic=-1 torju.part=$2" \
+        -append "console=ttyS0 lsm=$lsm systemd.show_status=0 loglevel=4 panic=-1 $more torju.part=$2" \
         -drive "file=${images[$1]},format=raw,if=virtio,snapshot=on" \
         -serial "file:$work/$name.console" -serial "file:$work/$name.out" </dev/null >&2 || true
     if grep -q '^ALL SCENARIOS PASSED' "$work/$name.out"; then
@@ -121,6 +123,8 @@ for part in "${parts[@]}"; do
         # Units have PID namespaces of their own since systemd 257.
         if [ "$part" = namespaces ] && [ "$version" -lt 257 ]; then
             echo "skip $part with systemd $version: it does not have PrivatePIDs="
+        elif [ "$part" = cgroups ] && [ "$version" -ge 257 ]; then
+            echo "skip $part with systemd $version: it refuses to use the old control groups"
         else
             tests+=("$version $part")
         fi

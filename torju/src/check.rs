@@ -80,6 +80,9 @@ pub fn run(path: &Path) -> Result<()> {
     if preemption::can_skip_checks() {
         warnings.push(loader::SKIPPED_CHECKS.to_owned());
     }
+    if units::has_old_control_groups() {
+        warnings.push(units::OLD_CONTROL_GROUPS.to_owned());
+    }
 
     print(&config, &lists.web, &mut std::io::stdout().lock())?;
     let mut shown = BTreeSet::new();
