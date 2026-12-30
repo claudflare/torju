@@ -265,7 +265,7 @@ threads is full.
 
 **A mistake in the configuration never weakens the protection without a word.** A file with an error
 is rejected as a whole, and the last valid one stays in use. A copy of it is in `/var/lib/torju`,
-written once the kernel side uses it. The agent compares new files with this copy: if
+written once the kernel side uses it and running processes are guarded, because a disk can be slow. The agent compares new files with this copy: if
 the section of an enforced service is gone and an unknown name is new, that is probably a typo,
 and the file is rejected.
 

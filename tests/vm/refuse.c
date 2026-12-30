@@ -1,6 +1,8 @@
 /* Makes the kernel seem to refuse some eBPF calls of the agent, when it is preloaded:
  *   REFUSE_PROGRAM  to load the programs whose name starts with this
  *   REFUSE_MAP      to change the map with this name, for as long as the file REFUSE_WHILE exists
+ * and makes the disk slow:
+ *   SLOW_FSYNC      how many microseconds each fsync takes longer
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -16,6 +18,12 @@ enum { MAP_CREATE = 0, MAP_UPDATE = 2, PROG_LOAD = 5 };
 enum { MAP_NAME = 28, PROG_NAME = 48, NAME_LEN = 15 };
 
 static int refused_map = -1;
+
+int fsync(int fd) {
+    const char *slow = getenv("SLOW_FSYNC");
+    if (slow) usleep(atoi(slow));
+    return syscall(SYS_fsync, fd);
+}
 
 long syscall(long number, ...) {
     static long (*real)(long, ...);

@@ -180,6 +180,8 @@ allowed "control: tool, while it is off" it_ran
 waiting in_web 'curl --version'
 sleep 0.5
 configure <<<"# Nothing."
+# The agent looks for running processes after it has said that the configuration was changed.
+reported "it is found" '[1-9][0-9]* running process.* guarded'
 denied "tool, web server that was running" it_ran
 allowed "administrator" curl --version
 stop
@@ -188,12 +190,19 @@ echo "== the rules cannot be applied when the agent starts"
 printf '[service.app]\nmode = "enforce"\nallow = ["/usr/bin/true"]\n' >$config
 waiting in_app 'sh -c true'
 touch $work/refuse
-start_refused REFUSE_MAP=ALLOWED_PROGRAMS REFUSE_WHILE=$work/refuse
+rm -f $state/config.toml
+start_refused REFUSE_MAP=ALLOWED_PROGRAMS REFUSE_WHILE=$work/refuse SLOW_FSYNC=1000000
 reported "it is reported" 'some rules may not apply: cannot add an allowed program'
-rm $work/refuse
-configure <<<"$(printf '[service.app]\nmode = "enforce"\nallow = ["/usr/bin/env"]')"
+printf '[service.app]\nmode = "enforce"\nallow = ["/usr/bin/env"]\n' >$config.new
+sleep 1
+# At once, or the agent could still apply the first file.
+rm $work/refuse && mv $config.new $config
 reported "a later file can be applied" 'the configuration was changed'
+reported "it is found" '[1-9][0-9]* running process.* guarded'
+denied "it does not wait for the disk" test -e $state/config.toml
 denied "shell, service that was running" it_ran
+sleep 2.5
+allowed "the copy is written then" test -e $state/config.toml
 stop
 rm $config
 

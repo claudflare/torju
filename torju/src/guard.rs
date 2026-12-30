@@ -176,6 +176,10 @@ pub struct Guard {
     known: HashSet<String>,
     /// `PROBLEMS_*`, for `torju check`.
     problems: [Vec<String>; 4],
+    /// Whether these files have to be written. A disk can be slow, so running processes are
+    /// guarded first.
+    unwritten_copy: bool,
+    unwritten_problems: bool,
     /// What was blocked and explained.
     explained: HashSet<String>,
 }
@@ -219,6 +223,8 @@ impl Guard {
             reported: HashSet::new(),
             known: HashSet::new(),
             problems: Default::default(),
+            unwritten_copy: false,
+            unwritten_problems: false,
             explained: HashSet::new(),
             kernel: Kernel::new(ebpf, cookie),
         })
@@ -263,16 +269,22 @@ impl Guard {
                  their user can, also programs that they may start, and mount filesystems: {error:#}"
             );
             self.warn(output, text.clone());
-            self.set_problems(PROBLEMS_KERNEL, vec![text], output);
+            self.set_problems(PROBLEMS_KERNEL, vec![text]);
         }
         // Another file can be left over from the last time.
-        self.write_problems(output);
-        self.write_copy(output);
+        self.unwritten_problems = true;
+        self.unwritten_copy = true;
+        self.write_files(output);
         Ok(())
     }
 
     /// Does what is due.
     pub fn update(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
+        self.update_kernel(work, watcher, output);
+        self.write_files(output);
+    }
+
+    fn update_kernel(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
         if work.changes.config || work.changes.units {
             // systemd can read the unit files again while someone writes this file.
             let text = self.read_file(SETTLED, output);
@@ -517,7 +529,7 @@ impl Guard {
                         for note in notes {
                             output.log(format_args!("warning: {note}"));
                         }
-                        self.write_copy(output);
+                        self.unwritten_copy = true;
                     }
                     Err(error) => {
                         self.has_failed = true;
@@ -542,6 +554,16 @@ impl Guard {
 
     /// Keeps the configuration for the case that a later one cannot be used. This needs the
     /// real names of its services.
+    /// Writes what has changed for the next start and for `torju check`.
+    fn write_files(&mut self, output: &mut Output) {
+        if std::mem::take(&mut self.unwritten_problems) {
+            self.write_problems(output);
+        }
+        if std::mem::take(&mut self.unwritten_copy) {
+            self.write_copy(output);
+        }
+    }
+
     fn write_copy(&mut self, output: &mut Output) {
         if self.source != Source::File || self.ask_again.is_some() || self.has_failed {
             return;
@@ -681,7 +703,7 @@ impl Guard {
             &self.units,
             &mut self.existing,
         ));
-        self.set_problems(PROBLEMS_UNNAMED, unnamed, output);
+        self.set_problems(PROBLEMS_UNNAMED, unnamed);
 
         // What a service may start must be protected before it may, and as long as it may.
         let (mut programs, mut writable) = places(&applied);
@@ -712,7 +734,7 @@ impl Guard {
             }
         }
         warnings.extend(problems.iter().cloned());
-        self.set_problems(PROBLEMS_PROGRAMS, problems, output);
+        self.set_problems(PROBLEMS_PROGRAMS, problems);
         for warning in warnings {
             self.warn(output, warning);
         }
@@ -841,14 +863,14 @@ impl Guard {
         for problem in &problems {
             self.warn(output, problem.clone());
         }
-        self.set_problems(PROBLEMS_RUNNING, problems, output);
+        self.set_problems(PROBLEMS_RUNNING, problems);
     }
 
     /// Keeps problems that `torju check` shows too, but cannot find out itself.
-    fn set_problems(&mut self, kind: usize, problems: Vec<String>, output: &mut Output) {
+    fn set_problems(&mut self, kind: usize, problems: Vec<String>) {
         if self.problems[kind] != problems {
             self.problems[kind] = problems;
-            self.write_problems(output);
+            self.unwritten_problems = true;
         }
     }
 
