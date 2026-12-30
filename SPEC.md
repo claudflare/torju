@@ -122,6 +122,10 @@ the same modes and commands.
   upgrade, PHP-FPM for a reload, and Node.js to use several processors. It must meet the same conditions as
   an allowed program. It is never a shell, a download tool or the interpreter of a script:
   `ExecStart=/bin/sh -c ...` must not let a service start shells. Those have to be allowed.
+- **An interpreter that `ExecStart=` names directly is the own program**, unless it is a shell: `node server.js` or
+  `python3 app.py`. systemd reports it as the program, and Node.js needs it to start its own processes. So such a
+  service can start its interpreter with any script or code, also in `enforce`. That of a script, which its first line
+  names, is not the own program and has to be allowed.
 - **Torju does not look through wrappers.** With `apachectl`, `env`, `npm` or `sh -c` in `ExecStart=`, the real
   program, such as `apache2` or `node`, is not the own program. It must be allowed like any other, and so must
   what the wrapper starts on the way.
@@ -156,6 +160,19 @@ A guarded process stays guarded for as long as it runs, with everything it start
   `ExecReload=`, `systemd-executor` and so on. What those programs start is checked. The exemption only
   applies to processes that are not guarded yet and that the PID 1 of the host launched, itself or
   through `systemd-executor`. It ends once the command of the unit has started.
+- **While Torju itself starts, that exemption lasts 90 seconds at most.** The agent then finds processes that were
+  running before it. One that systemd is still starting looks the same as a main process that has replaced itself with
+  systemd, so the agent leaves both alone at first and asks systemd. It guards a process that is older than 90 seconds in
+  any case, and so it does all of a unit that has seemed to be starting for that long.
+  - **What an attacker gains:** if they control the main process of a named service before Torju starts, or before the
+    service is named, they can stay unguarded for up to 90 seconds, or a little longer if systemd does not answer.
+    Without a limit, they could stay so forever. A service that starts while Torju runs has no such gap.
+  - **What happens to a real start that is slower,** for example because PAM waits for another machine: its next command
+    is checked like any other. The own program and everything in `allow` still start. In `enforce`, another command, such
+    as a shell in `ExecStartPre=`, is blocked, and that start of the unit fails. `basic` only blocks it if it is a
+    download tool or in `/tmp`, for example. The log names the program. Starting the unit again works, because the
+    kernel then sees the start from the beginning. 90 seconds is also how long systemd waits by default
+    (`DefaultTimeoutStartSec=`), so only units with a longer limit, or without one like `Type=oneshot`, can get there.
 - `sshd` and container runtimes are recognised by their program. If a guarded process starts one, it stays
   guarded, with everything below it: a hacked PHP gains nothing from an `sshd` of its own.
 - PID 1 and processes in a container are never guarded, also if systemd runs in the container. A unit with
