@@ -13,7 +13,11 @@ we can agree on the approach. Please report vulnerabilities
 3. **Fail closed, visibly.** When a check cannot be made, block and report it.
 4. **Be honest about gaps.** Document known bypasses in the
    [threat model](docs/threat-model.md) and test them.
-5. **Stay light.** Every dependency and every instruction in the hook has a
+5. **A configuration error must never silently weaken protection.** Reject the file, go
+   on with the last valid one, and say so.
+6. **A better default before a new option.** Three keys are all there is. A new one needs a
+   strong case.
+7. **Stay light.** Every dependency and every instruction in the hook has a
    cost. Justify both.
 
 ## Setup
@@ -30,8 +34,11 @@ The end-to-end tests also need KVM and
 `python3`, `wget` and `curl`. On Debian 13 or newer:
 
 ```sh
-sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3 wget curl
+sudo apt install virtme-ng qemu-system-x86 virtiofsd busybox-static runc python3 wget curl \
+    libarchive-tools mmdebstrap debian-archive-keyring ubuntu-keyring
 ```
+
+The last four are for the kernel of AlmaLinux 9 and for the systems with their own systemd.
 
 The first run downloads PHP, Apache and the tools for btrfs with `apt-get` into
 `target/`, without installing them. On distributions without `apt`, set `SKIP_PHP=1` to
@@ -45,17 +52,23 @@ cargo clippy --all-targets -- -D warnings
 .github/clippy-ebpf.sh
 cargo test
 tests/vm/run.sh              # KERNEL=v6.1 tests another kernel version
+tests/systemd/run.sh         # systems with systemd 249, 252, 255 and 257
 ```
 
 While you work on something, run only the tests that concern it, by the start of their
-names: `tests/vm/run.sh scenarios` or `tests/vm/run.sh files-own services`. The list is in
-[run.sh](tests/vm/run.sh). Your user must be able to use `/dev/kvm`, or the tests take many
+names: `tests/vm/run.sh scenarios` or `tests/vm/run.sh files-allowed services`. The list is in
+[run.sh](tests/vm/run.sh). For systemd, name parts and versions: `tests/systemd/run.sh php 249`.
+Each VM takes about 1 GB of memory, and `JOBS=2` limits how many run at once. Your user must be able to use `/dev/kvm`, or the tests take many
 times longer: `sudo usermod -aG kvm $USER`, then log in again.
 
 The VM tests boot a disposable machine, so that a faulty rule cannot affect
 yours. Please do not test blocking rules directly on a machine you depend on.
 
-For each pull request, CI runs them on the first release of a few kernel versions. The
+Tests that need systemd as PID 1 are in `tests/systemd`. The first run builds one system for
+each version, which takes a few minutes and 3 GB in `target/`.
+
+For each pull request, CI runs them on Linux 5.14 (the kernel of AlmaLinux 9), 5.15.227, 6.1,
+6.8, 6.12, 6.18 and 7.4, with one version of systemd on each of four kernels. The
 workflow "Kernel updates" runs them each week on the newest updates of 6.1, 6.12 and 6.18
 and on the latest stable kernel, and can also be started by hand. To do the same:
 

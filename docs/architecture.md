@@ -3,10 +3,11 @@
 ```text
               userspace                    │               kernel
                                            │
- config.toml ─► policy ─► rule table ──────┼─► RULES (LPM trie)
-                 ├► open files ────────────┼─► MARKED (hash map)
-                 ├► services ──────────────┼─► SERVICE_* (tries and hash maps)
-                 └► protected files ───────┼─► PROTECTED_* (hash maps)
+ config.toml ─► rules ─► each service ─────┼─► UNITS, STATES, ALLOWED_* (hash maps)
+ systemctl ────►─┘                         │
+ built-in lists ─► programs ───────────────┼─► SERVICES, SERVICE_* (tries and hash maps)
+                └► protected files ────────┼─► PROTECTED_* (hash maps)
+ /proc ─► what runs already ───────────────┼─► SERVICE_TASKS (hash map of threads)
  kernel BTF ─► field offsets ──────────────┼─► read-only globals
                                            │        ▼
                                            │   bprm_check_security ─► allow / EACCES
@@ -18,7 +19,7 @@
 | Crate | Role |
 | --- | --- |
 | `torju-ebpf` | The eBPF programs. They decide whether a program may run, or a file may change. |
-| `torju` | The agent. Compiles the policy, loads the program, prints events. |
+| `torju` | The agent. Compiles the rules, loads the programs, prints events. |
 | `torju-common` | Data layouts shared by the two. |
 
 The kernel side decides alone. If the agent is slow or its output is stuck,
@@ -37,44 +38,20 @@ that another thread can change after the check.
 The hook also runs for each interpreter in a `#!` chain, so scripts are covered
 when they are executed directly.
 
-### Match with a longest-prefix trie
+Everything fails with `EACCES`, as with SELinux and AppArmor. Node.js throws `EPERM` as an
+exception where no application expects one.
 
-Rules are stored in an LPM trie whose keys are paths. A lookup takes one map
-access whatever the number of rules, and "the longest path wins" gives simple
-semantics for exceptions. Directory rules end with `/`. Program rules include
-the terminating NUL byte, which makes them exact matches.
+### Only guarded processes are restricted
 
-### Check the real directories too
+For most programs that start, the hook looks at three things and returns: whether the thread has a
+mark, whether systemd has just created the process, and whether the file has the name of a web
+server or PHP. It builds the path only if that name fits, because this takes longer than
+everything else.
 
-A path is relative to the root directory and mounts of the calling process, and
-any user can change those in a user namespace. After `unshare -r chroot /tmp`,
-the kernel calls `/tmp/x` just `/x`. So the program also walks up from the file
-through the directories that really contain it, and from each filesystem to the
-directory it is mounted on, until it finds one that has a rule. The strictest of
-the two results applies: a misleading path cannot benefit from an allow rule,
-and avoids a block rule only in the cases listed as
-[known gaps](threat-model.md#known-gaps). The path is still needed for
-containers, whose `/tmp` is a different directory.
-
-Files and directories are recognised by the address of their inode in the kernel. Device
-and inode numbers would not work, because on overlayfs and btrfs those returned
-by `stat` are not the ones used internally. The agent learns the address through
-a second program, `file_fcntl`, attached only for that purpose. It then keeps the
-file open, so that the kernel cannot reuse the address. Every two seconds, it
-checks whether the path of the rule leads to another file, and updates the trie if a
-link on the way has changed.
-
-This check compares device and inode numbers, because all of them come from `stat`. The
-inode number of an open file is not used again, so a new file at the same path has another
-one, and only then does the agent open it. btrfs can give the device number of a deleted
-subvolume to a new one, so the agent also checks that the file it holds open still has
-the numbers from before. Opening every file each time would be simpler, but tools
-such as Falco report whenever `/etc/shadow` is opened, even if only with `O_PATH`, which
-cannot read it. The directories above a file are still opened each time. This way, none
-of them can be swapped for a symbolic link during the check.
-
-BPF inode storage would be a more natural fit, but recent kernels do not let a
-program use it on inodes reached by walking up directories.
+Containers are not guarded. A process in a PID namespace other than that of the host is in a
+container, unless systemd has made this namespace for a unit with `PrivatePIDs=yes`. So when systemd starts a
+command in a new namespace, a flag is set on the mark of that first process. It goes away with the
+process, and so does the namespace. No address of a namespace has to be stored.
 
 ### Follow what a service starts
 
@@ -89,36 +66,111 @@ their processes in this way. Torju keeps a table of marked threads instead:
   creates. Nothing a process does removes its own mark.
 - `sched_process_exit` removes the mark. `task_free` would be too late: an open
   io_uring keeps threads in memory after they end, so any user could fill the
-  table. It is still used for threads whose creation fails.
+  table. It is still used for threads whose creation fails, and for the first process of a
+  namespace.
 
-Each mark has a class. Web servers and PHP are in the stricter one. For
-applications on Node.js or Java, `service-apps` limits what the rules can do, by
-default to reporting. A thread can only move to a stricter class: a web server
-started by an application is restricted like any other, and an application started
-by PHP stays restricted like PHP. An application may start its own program again
-without a report, because Node.js does this to use several processors.
+A mark holds the number of the service, and the default of this process: `basic` for a web server
+or PHP and what it starts, `learn` for the rest of a named unit. The default can only become
+stricter, and the service never changes. The mode in the configuration wins over the default.
 
 The table has room for as many threads as the kernel allows, which `threads-max` and
 `pid_max` limit. If it is full
 anyway, because that limit was raised later, creating a thread fails, as it does
 when any other limit on processes is reached. A service that starts then cannot be
-followed. `unresolvable-path` decides whether it is blocked, and it is always reported.
+followed. A web server is blocked, and what systemd starts is only reported.
 
-Services that are already running when the agent starts are found in `/proc`, by
-their program or their name, with their descendants. The agent calls `getpgid` on
-each of their threads while a program is attached to the `task_getpgid` hook,
+### Recognise services by their unit
+
+The kernel side reads the name of the unit from the control group of the process, when it becomes
+guarded. It takes the outermost group that ends with `.service`, because a user can create groups
+below `user@1000.service`. Asking the agent instead would be a race: after a restart, the
+control group is a new one.
+
+`UNITS` gives each name a number. The agent adds the named units first, and the kernel side adds
+those in which it finds a web server. A number is never used twice while the agent runs.
+
+**What systemd starts for a named unit always runs**, and is guarded from then on. This applies if the
+process still runs the program of PID 1, or `systemd-executor` since version 255, and PID 1
+is its parent. A service that runs systemd itself gains nothing, because its processes are marked already.
+
+### Ask systemd, but rarely
+
+The agent runs `systemctl show` for the real names of units, their commands and their control
+groups. This needs no library, and as root it uses the private socket of systemd, which works before
+the bus does. It asks when it reads the configuration, when the kernel side reports a unit for
+the first time, and after a `daemon-reload`. For that, it watches the directories of the generators in
+`/run/systemd`, which systemd replaces each time.
+
+If systemd does not answer, the names are used as they are written, with a warning, and the agent
+asks again.
+
+### Services that are already running
+
+They are found in `/proc`, by their program, their name or their control group, with their descendants. The
+agent calls `getpgid` on each of their threads while a program is attached to the `task_getpgid` hook,
 which receives the thread and marks it. The agent has no direct way to learn the
 address of a thread in the kernel. A process can create another one before it is marked
 itself, so the agent repeats this until it finds no more. If it marks a process that is
 just creating another one, `sched_process_fork` passes the mark on. That program is
 removed again after the start.
 
-The tools and shells are matched by path, and by inode like the rules, so that
-another root directory does not hide them. The agent looks the lists up again
-every two seconds, because packages and `update-alternatives` change what a name
-leads to. One file can have several roles: on systems based on BusyBox, `wget`
-and `sh` are the same program. Your own rules come first, then shells, then
-tools, so that a rule for a tool never blocks every shell.
+Systemd may be about to start a command at that moment. Marking that process would check the
+command, which must always run. So the agent leaves it to the kernel side, and looks again. A service can
+make a process look like this, so the agent waits for one second at most, and then marks it.
+
+### Recognise allowed programs by directory and name
+
+An entry consists of the service, the number of its policy, the inode of the directory and the file name.
+The kernel side takes the last two from the file itself. So `chroot`, a mount or a link cannot
+make another program look like an allowed one, and an update that renames a new file into place
+does not block anything.
+
+The kernel side also checks at every start that root owns the file and the directories above
+it, and that nobody else can write to them. A directory on which something is mounted does not count, because
+it is hidden, except with FUSE: there, a user can choose what the filesystem says about owners.
+
+The program in `ExecStart=` is an entry too. Asking the process for its program would not be safe:
+`prctl(PR_SET_MM)` can change what `/proc/PID/exe` says.
+
+**A change applies as a whole.** The agent adds the entries of all services under new policy numbers.
+Then it switches each service with one update of `STATES`. If something fails, all keep
+their old policy. The old entries are removed when no check can still use them.
+
+### Check the real directories too
+
+A path is relative to the root directory and mounts of the calling process, and
+any user can change those in a user namespace. After `unshare -r chroot /tmp`,
+the kernel calls `/tmp/x` just `/x`. So for `/tmp` and the other writable directories, the program also walks up from
+the file through the directories that really contain it, and from each filesystem to the
+directory it is mounted on. The strictest of the two results applies.
+
+Files and directories are recognised by the address of their inode in the kernel. Device
+and inode numbers would not work, because on overlayfs and btrfs those returned
+by `stat` are not the ones used internally. The agent learns the address through
+a second program, `file_fcntl`, attached only for that purpose. It then keeps the
+file open, so that the kernel cannot reuse the address.
+
+inotify tells the agent when a file, a directory or a link on the way changes, and it looks
+everything up again. If inotify does not work, it does this every two seconds instead. It
+compares device and inode numbers, because all of them come from `stat`. The
+inode number of an open file is not used again, so a new file at the same path has another
+one, and only then does the agent open it. btrfs can give the device number of a deleted
+subvolume to a new one, so the agent also checks that the file it holds open still has
+the numbers from before. Opening every file each time would be simpler, but tools
+such as Falco report whenever `/etc/shadow` is opened, even if only with `O_PATH`, which
+cannot read it. The directories above a file are still opened each time. This way, none
+of them can be swapped for a symbolic link during the check.
+
+BPF inode storage would be a more natural fit, but recent kernels do not let a
+program use it on inodes reached by walking up directories.
+
+### Know tools and shells by name
+
+In `basic`, download tools are blocked and shells are reported. The lists are in the code, and
+matched by path in an LPM trie, and by inode, so that
+another root directory does not hide them. The agent looks them up again when packages or
+`update-alternatives` change what a name leads to. One file can have several roles: on systems based on BusyBox, `wget`
+and `sh` are the same program. It then counts as a shell.
 
 The kernel's tables are limited, and others can create directories that an entry with
 `/*/` matches. If everything does not fit, each entry gets an equal share, and what an
@@ -151,6 +203,11 @@ the host, the mount is refused too.
 If the agent cannot look up a path, it keeps what it found before. A service that
 owns a directory on the way can cause such errors, and must not gain from them.
 
+`allow-write` lets a service change some of these files, in the same way as `allow` for programs. It
+never allows mounting. Nothing can lift the protection of `/etc/torju` and `/var/lib/torju`, where not even
+deleting is possible: a service that runs as root could remove its own restrictions. Services
+also cannot change the programs that they may start.
+
 `authorized_keys` is protected by its name alone, in any directory. Home directories
 can be anywhere, and that of `www-data` is often one that the site can write to.
 Protecting `.ssh` instead would break sites that use SSH as a client, for example to
@@ -158,7 +215,7 @@ deploy with git, and would not stop an attacker from renaming a directory to `.s
 
 `file_open` runs for every file that any program opens. It first checks whether the
 file is new or opened for writing, then whether a service does it, and only then looks at
-the names. With `service-files = "off"`, these programs are not loaded at all. If a
+the names. If a
 kernel refuses them, the agent reports this and the other protections still work.
 
 Most of these hooks do not receive a path. The program sends the names it finds up
@@ -188,30 +245,29 @@ file, and it comes first. The verifier does not accept a position that is only k
 run time, so these programs exist twice, and the agent loads the one that fits the number
 of arguments in the BTF.
 
-### Trusted container runtimes
-
-`runc` protects itself from CVE-2019-5736 by running a copy of itself, from a
-memfd or, in recent versions, from a filesystem that is not mounted anywhere.
-The `memfd` and `unresolvable-path` protections would block these. The exemption applies when the caller is root in the initial user namespace *and*
-runs a trusted executable, recognised by its inode address as above.
-Root is required because any user can start a trusted executable and influence
-it, for example with `LD_PRELOAD`.
-
 ### Fail closed in the kernel, keep going in the agent
 
-If the location of a program cannot be determined, the `unresolvable-path`
-protection applies, which blocks by default. This covers paths and directory
-trees that are too long to check, and filesystems that were unmounted while in
-use, whose files have no real path any more.
+If the place of a program cannot be determined, a guarded process may not start it, except in
+`learn`. This covers paths and directory trees that are too long to check, and filesystems that
+were unmounted while in use, whose files have no real path any more. A process that is not guarded is
+never blocked, whatever fails.
 
-Paths and directory trees that are too long are blocked whatever the setting is. Anyone
-can create them, and they would hide a program from the other rules. The setting still
-matters for unmounted filesystems, which some container runtimes need, and if the table
-of path buffers is full. Without a path, the rules that are known by inode still apply.
+**A mistake in the configuration never weakens the protection without a word.** A file with an error
+is rejected as a whole, and the last valid one stays in use. A copy of it is in `/var/lib/torju`,
+written once the kernel side uses it. The agent compares new files with this copy: if
+the section of an enforced service is gone and an unknown name is new, that is probably a typo,
+and the file is rejected.
 
-The agent does the opposite: a rule it cannot use is reported and skipped, and
-the others still apply. What a path refers to can change at any time, so
-otherwise replacing one directory could disable all protection at the next start.
+A program that cannot be allowed, or a protected file that cannot be looked up, is reported,
+and everything else applies.
+
+### Events
+
+What is only reported is reported once for each service and program, or a busy site would fill the log.
+The kernel side remembers this in `SEEN`, and only if the event could be sent.
+
 A separate thread writes the output, so that a stalled log reader cannot block
-the agent. Anyone can cause events, so there is a limit for each rule and user, and the
+the agent. The agent handles events and asks systemd in the same thread. If more than about 900 events arrive
+during such a question, the others are lost, counted and logged. Anyone can cause events, so
+there is also a limit for each rule and user, and the
 agent logs how many it has left out.

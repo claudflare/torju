@@ -16,7 +16,7 @@ loader in `/usr/lib`, which is allowed. The loader then opens `/tmp/x` and maps 
 memory as executable code, and Torju has no hook there. The same works for a memfd,
 with `ld-linux-x86-64.so.2 /proc/self/fd/N`.
 
-The [threat model](docs/threat-model.md#known-gaps) lists this as a known gap. It is
+The [threat model](../threat-model.md#known-gaps) lists this as a known gap. It is
 already closed for web servers and PHP by default, because `service-tools` includes the
 loader.
 
