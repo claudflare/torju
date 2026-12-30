@@ -34,15 +34,20 @@ const HOOK: &str = "task_getpgid";
 /// services that keep creating them very quickly need more than a few attempts.
 const MAX_ATTEMPTS: usize = 100;
 
+/// How often to look again only because a process has ended before it was read. It can have left
+/// others behind that were not listed yet. On a busy machine, there is always one.
+const MAX_REPEATED: usize = 30;
+
 /// How long to wait for commands that systemd is just starting. It prepares each process
 /// first, which usually takes a few milliseconds. After that, systemd is asked about them.
 const MAX_LAUNCH: Duration = Duration::from_secs(1);
 const LAUNCH_POLL: Duration = Duration::from_millis(5);
 
 /// After this time, a process does not count as being started any more. A service can run
-/// systemd itself, and then looks the same, but it cannot change the age of its process. This is
+/// systemd itself, and then looks the same, but it cannot change the age of its process. It could
+/// only replace it with a new one, so the same limit applies to how long a unit has any. This is
 /// the time that systemd gives a service to start, unless its unit says otherwise.
-const MAX_LAUNCH_AGE: Duration = Duration::from_secs(90);
+pub const MAX_LAUNCH_AGE: Duration = Duration::from_secs(90);
 
 /// The unit of times in `/proc/PID/stat`, on all architectures that Rust supports eBPF for.
 const TICKS_PER_SECOND: u64 = 100;
@@ -58,6 +63,8 @@ pub struct Named {
     /// if systemd could not say. Then the name decides, as in the kernel: it can have started
     /// since.
     pub control_group: Option<String>,
+    /// Whether systemd may be starting it. False if it has seemed so for too long.
+    pub can_launch: bool,
 }
 
 impl Named {
@@ -81,9 +88,9 @@ pub struct Found {
     pub is_incomplete: bool,
     /// Whether the kernel side did not know some of them.
     pub has_new: bool,
-    /// Whether systemd is still starting some, so that they are not guarded yet. A service can
-    /// imitate this for a while, so they have to be looked at again.
-    pub is_launching: bool,
+    /// Units of which systemd is still starting some, so that these are not guarded yet. A service
+    /// can imitate this for a while, so they have to be looked at again.
+    pub launching: BTreeSet<String>,
 }
 
 /// Lets the kernel side guard the running web servers, PHP and named units, with everything
@@ -120,6 +127,7 @@ pub fn add_running(
         processes: HashMap::new(),
         launching: Vec::new(),
         launches: None,
+        has_missed: false,
     };
     let found = search.add_all(&mut scanner, waits);
     scanner.detach()?;
@@ -306,6 +314,8 @@ struct Search<'a> {
     launching: Vec<Launch>,
     /// The ones that really are, once systemd was asked.
     launches: Option<Launches>,
+    /// Whether a process had ended in the last pass before it was read.
+    has_missed: bool,
 }
 
 struct Launch {
@@ -341,8 +351,10 @@ impl Search<'_> {
         let start = Instant::now();
         let mut attempts = 0;
         let mut has_new = false;
+        let mut repeated = 0;
         for pass in 0.. {
             self.launching.clear();
+            self.has_missed = false;
             if self.add_new(pass, scanner, &mut outcomes)? {
                 has_new = true;
                 attempts += 1;
@@ -350,6 +362,8 @@ impl Search<'_> {
                     is_incomplete = true;
                     break;
                 }
+            } else if self.has_missed && repeated < MAX_REPEATED {
+                repeated += 1;
             } else if self.launching.is_empty() || self.launches.is_some() {
                 break;
             } else if waits && start.elapsed() < MAX_LAUNCH {
@@ -362,7 +376,7 @@ impl Search<'_> {
         let mut found = Found {
             is_incomplete,
             has_new,
-            is_launching: !self.launching.is_empty(),
+            launching: self.launching.drain(..).map(|launch| launch.unit).collect(),
             ..Found::default()
         };
         for (service, outcome) in outcomes.into_values() {
@@ -390,7 +404,10 @@ impl Search<'_> {
         let mut any_added = false;
         let mut add = |pid, mark: Mark, scanner: &mut Scanner| -> Result<()> {
             let outcome = scanner.add_threads(pid, mark)?;
-            any_added |= outcome == Added::Some;
+            // If it has ended before it got the mark, what it started has none either.
+            let is_gone =
+                outcome == Added::Nothing && fs::read(format!("/proc/{pid}/cgroup")).is_err();
+            any_added |= outcome == Added::Some || is_gone;
             outcomes.insert(pid, (mark.service, outcome));
             Ok(())
         };
@@ -401,6 +418,7 @@ impl Search<'_> {
                 continue;
             }
             let Ok(stat) = fs::read(format!("/proc/{pid}/stat")) else {
+                self.has_missed = true;
                 continue;
             };
             let Some(stat) = parse_stat(&stat, uptime()) else {
@@ -436,9 +454,9 @@ impl Search<'_> {
         Ok(any_added)
     }
 
-    /// The mark that a process needs because of what it is itself. `None` if systemd is about
-    /// to start a command of a named unit with it: that is always allowed, and the kernel side
-    /// guards the process from then on. With a mark, it would check the command.
+    /// The mark that a process needs because of what it is itself. `None` if it has ended, or if
+    /// systemd is about to start a command of a named unit with it: that is always allowed, and
+    /// the kernel side guards the process from then on. With a mark, it would check the command.
     fn mark_for(
         &mut self,
         pid: i32,
@@ -450,7 +468,10 @@ impl Search<'_> {
             return Ok(Some(Mark::default()));
         }
         let scan = scanner.scan(pid, Mark::default())?;
-        let cgroup = fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap_or_default();
+        let Ok(cgroup) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+            self.has_missed = true;
+            return Ok(None);
+        };
         let (unit, path) = units::of_process(&cgroup);
         let is_contained = scan.is_contained != 0;
         let named = self.named.iter().find(|named| {
@@ -464,7 +485,10 @@ impl Search<'_> {
         if let Some(named) = named
             && scan.is_launching != 0
             && !is_guarded
+            && named.can_launch
             && age < MAX_LAUNCH_AGE
+            // With `PrivatePIDs=yes`, the parent is also about to start it.
+            && !self.processes.get(&parent).is_some_and(|parent| parent.mark.state != 0)
             && !self.is_imitation(pid)
         {
             self.launching.push(Launch {

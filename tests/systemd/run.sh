@@ -78,6 +78,7 @@ mkdir -p "$files"/usr/local/sbin "$files"/etc/systemd/system "$files"/opt/torju-
 install -m 755 "$torju" "$files/usr/local/sbin/torju"
 install -m 644 dist/torju.service "$files/etc/systemd/system/"
 cp tests/systemd/guest/* tests/vm/{checks.sh,fastcgi.py} "$files/opt/torju-test/"
+cc -shared -fPIC -O1 -o "$files/opt/torju-test/renew.so" tests/systemd/guest/renew.c
 # Torju does not trust what others can change, and the VM gets these directories too.
 find "$files" -type d -exec chmod 755 {} +
 chmod -R go-w "$files"

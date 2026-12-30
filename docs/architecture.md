@@ -119,7 +119,8 @@ command, which must always run. So the agent leaves it to the kernel side, and l
 second. This can take longer, for example with `Type=idle`, and a service can also leave a process
 behind that looks the same. So after that second, the agent asks systemd whether the process is its own. Even that can be an
 imitation: the main process of a service can replace itself with systemd. So the agent looks again
-every second, and guards what is older than 90 seconds in any case. A process cannot change its age.
+every second. It guards a process that is older than 90 seconds in any case, which is something that
+the process cannot change. A unit that always has a new one is guarded after 90 seconds too.
 
 ### Recognise allowed programs by directory and name
 

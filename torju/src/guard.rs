@@ -54,6 +54,9 @@ const ASK_AGAIN: Duration = Duration::from_secs(10);
 /// How long to wait before looking again at processes that systemd seemed to be starting.
 const SCAN_AGAIN: Duration = Duration::from_secs(1);
 
+/// How long to go on with that after there were none.
+const LAUNCH_FORGOTTEN: Duration = Duration::from_secs(5);
+
 /// By then, every process that a service was creating before [`loader::attach_fork`]
 /// exists.
 const FORKS_FOLLOWED: Duration = Duration::from_secs(2);
@@ -114,6 +117,8 @@ pub struct Guard {
     ask_again: Option<Instant>,
     /// When to look again at processes that systemd seemed to be starting.
     scan_again: Option<Instant>,
+    /// Their units, with the first and the last time that each had any.
+    launching: BTreeMap<String, (Instant, Instant)>,
     /// Whether running processes may be missing, because systemd did not answer.
     is_incomplete: bool,
     /// The rules in use.
@@ -160,6 +165,7 @@ impl Guard {
             existing: None,
             ask_again: None,
             scan_again: None,
+            launching: BTreeMap::new(),
             is_incomplete: false,
             applied: BTreeMap::new(),
             directories: BTreeSet::new(),
@@ -629,8 +635,12 @@ impl Guard {
 
     /// `is_first` is false if this only looks again at what systemd seemed to be starting.
     fn scan(&mut self, is_first: bool, output: &mut Output) {
-        self.scan_again = None;
-        if let Err(error) = self.try_add_running(is_first, output) {
+        let start = Instant::now();
+        let result = self.try_add_running(is_first, output);
+        // If systemd does not answer, leave time for everything else.
+        self.scan_again =
+            (!self.launching.is_empty()).then(|| Instant::now() + SCAN_AGAIN.max(start.elapsed()));
+        if let Err(error) = result {
             self.warn(
                 output,
                 format!("services that are already running are not guarded: {error:#}"),
@@ -656,6 +666,10 @@ impl Guard {
                 named.push(Named {
                     number: self.numbers.get(unit)?,
                     control_group: known.map(|unit| unit.control_group.clone()),
+                    can_launch: self
+                        .launching
+                        .get(unit)
+                        .is_none_or(|(first, _)| first.elapsed() < processes::MAX_LAUNCH_AGE),
                     unit: unit.clone(),
                 });
             }
@@ -669,10 +683,13 @@ impl Guard {
             &mut self.numbers,
             is_first,
         )?;
-        if found.is_launching {
-            // If systemd does not answer, leave time for everything else.
-            self.scan_again = Some(Instant::now() + SCAN_AGAIN.max(start.elapsed()));
+        for unit in &found.launching {
+            let times = self.launching.entry(unit.clone());
+            times.or_insert((start, start)).1 = start;
         }
+        // A scan can miss a process that is replaced by another one all the time.
+        self.launching
+            .retain(|_, (_, last)| last.elapsed() < LAUNCH_FORGOTTEN);
         if is_first || found.has_new || !found.failed.is_empty() {
             self.report_running(&found, output);
         }
