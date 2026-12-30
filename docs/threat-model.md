@@ -59,7 +59,7 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   still lead to a web server.
 - Other services than web servers and PHP are not guarded until their unit is named. This
   includes applications on Node.js, Java, Python, Ruby or Go, sockets that systemd opens for
-  a service, also with `Accept=yes`, and services that only listen on a unix socket.
+  a service, and services that only listen on a unix socket.
 - A web server or PHP does not guard the rest of its unit, unless that is named. Package updates
   and certbot run `nginx -t`, for example, and must go on working.
 - If `/proc` is mounted with `hidepid=` and `gid=`, services that are already
@@ -68,7 +68,10 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   `[Service]`, then `SupplementaryGroups=` with its name on the next line.
 - A web server in an unusual directory is not recognised. `torju check` shows those that were
   found. Naming its unit guards it.
-- Instances of a template, such as `app@NAME.service`, have to be named one by one.
+- Instances of a template, such as `app@NAME.service`, have to be named one by one. If their names are
+  not known in advance, as with `Accept=yes` in a socket, they cannot be guarded.
+- A web server that was just installed is guarded once the agent has noticed it, usually within
+  milliseconds. One that starts before that is found afterwards.
 - A web server in a container that shares the PID namespace of the host (`--pid=host`) cannot be
   told apart from one on the host, and is guarded.
 - Named services are recognised by their control group. This needs version 2 of control groups, which
@@ -86,22 +89,25 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   it belonged to them, before `chown root`, can still change it. Install programs as root
   instead.
 - After a link or directory on the way to an allowed program has changed, the new program is blocked
-  until the agent has noticed, which takes a few milliseconds.
+  until the agent has noticed. This usually takes a few milliseconds, and longer while many files
+  change, for example during an upgrade of the system.
 - A program is allowed by its place on the host. If a service has another root directory
   (`RootDirectory=`) and its own program comes from elsewhere through `BindPaths=`, the
   agent does not find it, so allow it with its path on the host.
 - An interpreter that `ExecStart=` names directly, such as `node` or `python3`, is the program of
   the service, so the service can start it again with any script.
-- After an update of systemd that did not make PID 1 start its new version, commands of named
-  services can be checked like any other program. `systemctl daemon-reexec`, which packages of
-  systemd run by themselves, prevents this.
+- If systemd was updated, but PID 1 still runs the old version when Torju starts, named services
+  are not recognised when they start, or their commands are checked like any other program. The
+  packages of systemd run `systemctl daemon-reexec`, which prevents this.
 
 ### Protected files
 
 - A service that has the permission can still delete or empty protected files, or change who
-  may write to them. It cannot do this to the files of Torju. It can delete an allowed program,
-  or give others access to it with an ACL, but then that is blocked, and nothing else can take its
-  place.
+  may write to them. It cannot delete or empty the files of Torju, or change their owner or mode. It can
+  delete an allowed program, but not put something else in its place.
+- ACLs are not covered. A service that runs as root can use one to let another user change a protected
+  file, also those of Torju, and then needs a process of that user that is not guarded. An
+  allowed program with such an ACL is blocked.
 - At most 128 directories above a file are looked at. What is deeper below a
   protected directory is not protected.
 - Mounting is refused in the mount namespace of the host, and where the result also

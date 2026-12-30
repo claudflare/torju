@@ -119,6 +119,9 @@ sudo systemctl daemon-reload
 sudo systemctl restart torju
 ```
 
+**From 0.3 or older**, also replace `/etc/torju/config.toml` with the new `config.toml`, or with
+a [configuration](#configuration) of your own. The old one is not used any more.
+
 ### Check that it works
 
 This copy of `bash` has a name that counts as PHP. Without Torju, it can start `curl`:

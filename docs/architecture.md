@@ -115,8 +115,9 @@ just creating another one, `sched_process_fork` passes the mark on. That program
 removed again after the start.
 
 Systemd may be about to start a command at that moment. Marking that process would check the
-command, which must always run. So the agent leaves it to the kernel side, and looks again. A service can
-make a process look like this, so the agent waits for one second at most, and then marks it.
+command, which must always run. So the agent leaves it to the kernel side, and looks again for up to a
+second. This can take longer, for example with `Type=idle`, and a service can also leave a process
+behind that looks the same. So after that second, the agent asks systemd whether the process is its own.
 
 ### Recognise allowed programs by directory and name
 
@@ -151,7 +152,7 @@ a second program, `file_fcntl`, attached only for that purpose. It then keeps th
 file open, so that the kernel cannot reuse the address.
 
 inotify tells the agent when a file, a directory or a link on the way changes, and it looks
-everything up again. If inotify does not work, it does this every two seconds instead. It
+everything up again. For a directory that does not exist yet, it watches the closest one above. If inotify does not work, it does this every two seconds instead. It
 compares device and inode numbers, because all of them come from `stat`. The
 inode number of an open file is not used again, so a new file at the same path has another
 one, and only then does the agent open it. btrfs can give the device number of a deleted
@@ -250,7 +251,8 @@ of arguments in the BTF.
 If the place of a program cannot be determined, a guarded process may not start it, except in
 `learn`. This covers paths and directory trees that are too long to check, and filesystems that
 were unmounted while in use, whose files have no real path any more. A process that is not guarded is
-never blocked, whatever fails.
+never blocked, with one exception: a web server that cannot be followed, because the table of
+threads is full.
 
 **A mistake in the configuration never weakens the protection without a word.** A file with an error
 is rejected as a whole, and the last valid one stays in use. A copy of it is in `/var/lib/torju`,

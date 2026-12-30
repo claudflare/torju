@@ -672,5 +672,11 @@ Not tried: RHEL 10, Podman on RHEL, and loading the eBPF programs in the sandbox
 - Which common services bind a UDP port without being exposed. If they fill `torju status`, UDP needs a
   narrower rule.
 
+- **ACLs.** A guarded service that runs as root can give another user access to an allowed program, which is
+  blocked from then on, or to the files of Torju. This needs hooks for ACLs (`inode_set_acl` since Linux 6.2, and
+  `inode_setxattr`).
+- **An update of systemd without `daemon-reexec`**: with systemd 255, named units that start after that are not
+  guarded if Torju has been restarted too. The agent could look at the program that PID 1 runs, and warn.
+
 RHEL 9 and 10 are installed from the archive today. An RPM would fit "simple" better, but
 is not planned here.
