@@ -2,14 +2,14 @@
 //! the kernel side. Also finds what needs attention, and explains what was blocked.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
 };
 
 use torju_common::{
-    EVENT_EXEC, EVENT_IS_UNSAFE, EVENT_MOUNT, Event, MODE_NONE, MODE_OFF, RULE_MEMFD,
-    RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RULE_WORLD_WRITABLE_DIRS,
+    EVENT_EXEC, EVENT_IS_UNSAFE, EVENT_MOUNT, Event, MODE_NONE, MODE_OFF, PATH_LEN_UNKNOWN,
+    RULE_MEMFD, RULE_TOO_MANY_THREADS, RULE_UNRESOLVABLE_PATH, RULE_WORLD_WRITABLE_DIRS,
 };
 
 use crate::{
@@ -176,6 +176,29 @@ pub fn protect_programs(name: &str, rules: &mut Rules, programs: &BTreeSet<Place
     warnings.into_iter().collect()
 }
 
+/// Takes back what a service may start if a service could change or replace it. `refused` has the
+/// reasons, where a warning is needed. Returns the warnings.
+pub fn refuse_programs(
+    name: &str,
+    rules: &mut Rules,
+    refused: &BTreeMap<Place, Option<String>>,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (program, reason) in refused {
+        if rules.programs.remove(program) {
+            rules.unprotected.insert(program.clone());
+            warnings.extend(reason.as_ref().map(|reason| {
+                format!(
+                    "{:?} may not start {program}, although this is allowed: Torju cannot protect \
+                     it, so an attacker could replace it: {reason}",
+                    short_name(name)
+                )
+            }));
+        }
+    }
+    warnings
+}
+
 /// Name of the file with the problems that only the agent can find, next to the last valid
 /// configuration.
 pub const PROBLEMS_FILE: &str = "problems";
@@ -248,13 +271,20 @@ pub fn explain(
 ) -> String {
     let programs = &rules.programs;
     let rule = rule_name(event.rule);
+    // Only the end of the path is known then, which can look like that of another file.
+    let is_cut = event.path_len == PATH_LEN_UNKNOWN;
+    let shown = if is_cut {
+        &format!("[...]{path}")
+    } else {
+        path
+    };
     let who = service.map_or("a web server or PHP".to_owned(), |(name, _)| {
         short_name(name).to_owned()
     });
     let what = match event.kind {
-        EVENT_EXEC => format!("{who} was not allowed to start {path} ({rule})"),
-        EVENT_MOUNT => format!("{who} was not allowed to mount something on {path} ({rule})"),
-        _ => format!("{who} was not allowed to change {path} ({rule})"),
+        EVENT_EXEC => format!("{who} was not allowed to start {shown} ({rule})"),
+        EVENT_MOUNT => format!("{who} was not allowed to mount something on {shown} ({rule})"),
+        _ => format!("{who} was not allowed to change {shown} ({rule})"),
     };
     if event.rule == RULE_TOO_MANY_THREADS {
         return format!("{what}: there are too many threads to follow it");
@@ -291,12 +321,18 @@ pub fn explain(
     if event.kind == EVENT_MOUNT || matches!(event.rule, RULE_MEMFD | RULE_UNRESOLVABLE_PATH) {
         return only_modes();
     }
+    if is_cut {
+        return format!(
+            "{what}. The beginning of this path is missing, because it is too long for an event, so \
+             Torju cannot say how to allow it. The full path is needed for that"
+        );
+    }
     if event.kind == EVENT_EXEC {
         let found = inspect("", path, trusted_uid, mounts);
-        let is_listed = found
-            .place
-            .as_ref()
-            .is_some_and(|place| programs.contains(place));
+        let is_in = |programs: &BTreeSet<Place>| {
+            let place = found.place.as_ref();
+            place.is_some_and(|place| programs.contains(place))
+        };
         return match found.refusal {
             Some(refusal) => format!("{what}. It cannot be allowed as it is: {refusal}"),
             None if event.rule == RULE_WORLD_WRITABLE_DIRS => only_modes(),
@@ -304,7 +340,11 @@ pub fn explain(
                 "{what}. It is on the allowlist, but others than root could change it, or a \
                  directory that something is mounted on"
             ),
-            None if is_listed => format!("{what}. It is allowed now"),
+            None if is_in(&rules.unprotected) => format!(
+                "{what}. It is on the allowlist, but Torju cannot protect it, so an attacker could \
+                 replace it. The reason is in the output of torju check"
+            ),
+            None if is_in(programs) => format!("{what}. It is allowed now"),
             None => format!("{what}. If this is legitimate, {}", entry("allow")),
         };
     }
@@ -445,6 +485,43 @@ mod tests {
     }
 
     #[test]
+    fn programs_that_cannot_be_protected_are_not_allowed() {
+        let section =
+            "mode = \"enforce\"\nallow = [\"/usr/bin/env\", \"/usr/bin/id\", \"/usr/bin/tr\"]";
+        let (mut rules, _) = review("x.service", Some(section), &Unit::default());
+        let place = |path| inspect("", path, 0, &mut Mounts::default()).place.unwrap();
+        let [env, id, tr] = ["/usr/bin/env", "/usr/bin/id", "/usr/bin/tr"].map(place);
+        let reason = Some("too many".to_owned());
+        let refused = BTreeMap::from([
+            (env.clone(), reason.clone()),
+            (id.clone(), reason.clone()),
+            // Of another service, and one whose directory is missing.
+            (place("/usr/bin/none"), reason),
+            (tr.clone(), None),
+        ]);
+        let warnings = refuse_programs("x.service", &mut rules, &refused);
+        assert!(rules.programs.is_empty());
+        assert_eq!(rules.unprotected, [env, id, tr].into());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(warnings[0].ends_with("too many"), "{warnings:?}");
+        // SAFETY: any bit pattern is a valid event.
+        let mut event: Event = unsafe { std::mem::zeroed() };
+        (event.kind, event.rule) = (EVENT_EXEC, RULE_NOT_ALLOWED);
+        let service = Some(("x.service", None));
+        let path = real("/usr/bin/env");
+        let text = explain(
+            &event,
+            &path,
+            true,
+            service,
+            &rules,
+            0,
+            &mut Mounts::default(),
+        );
+        assert!(text.contains("cannot protect it"), "{text}");
+    }
+
+    #[test]
     fn unknown_names_get_a_suggestion() {
         let existing = ["nginx.service".to_owned()];
         assert!(unknown("ngnix.service", &existing).ends_with("did you mean \"nginx\"?"));
@@ -500,6 +577,27 @@ mod tests {
         assert!(!text.contains("allow-write"), "{text}");
         let text = explain(EVENT_EXEC, RULE_SERVICE_TOOLS, &env, None);
         assert!(text.contains("in no unit"), "{text}");
+        // This is only the end of a path. Files with this one exist, but are others.
+        event.path_len = PATH_LEN_UNKNOWN;
+        for (kind, rule, path) in [
+            (EVENT_EXEC, RULE_NOT_ALLOWED, env.as_str()),
+            (EVENT_WRITE, RULE_SERVICE_FILES, "/etc/cron.d/x"),
+            (EVENT_WRITE, RULE_SERVICE_FILES, "/etc/torju/config.toml"),
+        ] {
+            (event.kind, event.rule) = (kind, rule);
+            let mounts = &mut Mounts::default();
+            let text = super::explain(&event, path, true, named, &rules, 0, mounts);
+            assert!(text.contains(&format!(" [...]{path} (")), "{text}");
+            assert!(
+                text.contains("The beginning of this path is missing"),
+                "{text}"
+            );
+            assert!(
+                !text.contains("add ") && !text.contains("files of Torju"),
+                "{text}"
+            );
+        }
+        event.path_len = 1;
         rules.never_guarded = Some("it runs sshd");
         let text = super::explain(
             &event,

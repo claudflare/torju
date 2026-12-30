@@ -1,7 +1,7 @@
 //! Tells the kernel side which files and directories have a special role.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     os::fd::OwnedFd,
     path::PathBuf,
 };
@@ -159,6 +159,8 @@ struct Located {
     inodes: Vec<(FileId, u32)>,
     /// The directory that contains it, the name in there, and its `NAME_*` flags.
     names: Vec<(FileId, String, u32)>,
+    /// Why this is incomplete, if it is.
+    problem: Option<String>,
 }
 
 impl FileMarks {
@@ -208,6 +210,22 @@ impl FileMarks {
             }
         }
         result
+    }
+
+    /// Whether the kernel side has everything that belongs to an entry.
+    fn has_all(&self, located: &Located) -> bool {
+        let mark = |id: FileId| {
+            let mark = self.inodes.marked.get(&id);
+            mark.filter(|mark| mark.is_current(&id))
+        };
+        let has_inode =
+            |&(id, flags): &(FileId, u32)| mark(id).is_some_and(|mark| mark.value & flags == flags);
+        let has_name = |(directory, name, flags): &(FileId, String, u32)| {
+            let value = mark(*directory)
+                .and_then(|directory| self.names.get(&file_name(directory.inode, name)));
+            value.is_some_and(|value| value & flags == *flags)
+        };
+        located.inodes.iter().all(has_inode) && located.names.iter().all(has_name)
     }
 }
 
@@ -316,6 +334,7 @@ impl AllMarks {
                 let text = format!("is not protected: {problem}");
                 report(&mut self.reported, output, path, &text);
             }
+            let problem = protected.problems.values().next().cloned();
             let directories = protected.entries.keys().map(|place| &place.directory);
             let directories = directories.chain(&protected.leading);
             self.directories.extend(directories.map(PathBuf::from));
@@ -323,6 +342,7 @@ impl AllMarks {
             let is_marked = |id: &FileId| self.files.inodes.has(id);
             let (mut located, failure) =
                 open_protected(protected, previous.as_ref(), is_marked, &mut wanted);
+            located.problem = problem.or_else(|| failure.clone());
             if let Some(failure) = failure {
                 // A service can cause this, for example with a filesystem that only it
                 // can read. That must not remove a protection.
@@ -340,6 +360,34 @@ impl AllMarks {
         // Files that were opened, but not used after a failure.
         wanted.retain(|_, (_, flags)| *flags != 0);
         self.files.set(wanted, &names, files.names(), kernel)
+    }
+
+    /// Which of these programs a service could change or replace after
+    /// [`Self::refresh_files`], and why. There is no reason if the directory does not exist.
+    /// `failure` is what the call has returned.
+    pub fn unprotected(
+        &self,
+        programs: &BTreeSet<Place>,
+        failure: Option<&str>,
+    ) -> BTreeMap<Place, Option<String>> {
+        let reason = |program: &Place| {
+            let located = self.files.located.get(&program.to_string());
+            let Some(located) = located else {
+                return Some(None);
+            };
+            if let Some(problem) = &located.problem {
+                return Some(Some(problem.clone()));
+            }
+            if !self.files.has_all(located) {
+                let failure = failure.unwrap_or("the kernel side does not have it");
+                return Some(Some(failure.to_owned()));
+            }
+            located.names.is_empty().then_some(None)
+        };
+        let programs = programs.iter();
+        programs
+            .filter_map(|program| Some((program.clone(), reason(program)?)))
+            .collect()
     }
 }
 

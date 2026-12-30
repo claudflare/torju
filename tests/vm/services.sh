@@ -2,7 +2,7 @@
 # Checks which programs count as a web server or PHP, what applies to those they start, and
 # that nothing lifts it.
 #
-# Usage: services.sh TORJU_BINARY [running|threads|default|builtin|full]
+# Usage: services.sh TORJU_BINARY [running|threads|later|default|builtin|full]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -164,6 +164,62 @@ denied "tool, agent in the group that sees all processes" it_ran
 stop
 mount -o remount,hidepid=0,gid=0 /proc
 torju=$unlimited
+
+fi
+if runs later; then
+
+in_web() { in_unit web $nginx "$@"; }
+in_app() { in_unit app $node "$@"; }
+unit app $node
+
+echo "== a web server whose unit is no longer off"
+printf '[service.web]\nmode = "off"\n' >$config
+start
+waiting in_web 'curl --version'
+allowed "control: tool, while it is off" it_ran
+waiting in_web 'curl --version'
+sleep 0.5
+configure <<<"# Nothing."
+denied "tool, web server that was running" it_ran
+allowed "administrator" curl --version
+stop
+
+echo "== the rules cannot be applied when the agent starts"
+printf '[service.app]\nmode = "enforce"\nallow = ["/usr/bin/true"]\n' >$config
+waiting in_app 'sh -c true'
+touch $work/refuse
+start_refused REFUSE_MAP=ALLOWED_PROGRAMS REFUSE_WHILE=$work/refuse
+reported "it is reported" 'some rules may not apply: cannot add an allowed program'
+rm $work/refuse
+configure <<<"$(printf '[service.app]\nmode = "enforce"\nallow = ["/usr/bin/env"]')"
+reported "a later file can be applied" 'the configuration was changed'
+denied "shell, service that was running" it_ran
+stop
+rm $config
+
+echo "== events are lost"
+start
+rm -f $work/flood
+$nginx -c "exec /usr/bin/python3 -c '
+import os, time
+while not os.path.exists(\"$work/flood\"): time.sleep(0.1)
+for _ in range(1500):
+    try: os.execv(\"/usr/bin/curl\", [\"curl\"])
+    except PermissionError: pass'" &
+flood=$!
+sleep 1
+# Without room for a path, only the agent can find a web server that starts, once it is told.
+allowed "no room is left to resolve paths" python3 $work/payload.py fill_scratch
+kill -STOP $agent
+touch $work/flood
+wait $flood
+waiting $nginx 'curl --version'
+sleep 0.5
+kill -CONT $agent
+reported "they are reported" 'events were lost'
+sleep 1.5
+denied "tool, web server that has started meanwhile" it_ran
+stop
 
 fi
 if runs threads; then

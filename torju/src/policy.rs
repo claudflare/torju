@@ -35,6 +35,8 @@ pub struct Rules {
     pub never_guarded: Option<&'static str>,
     /// What it may start.
     pub programs: BTreeSet<Place>,
+    /// What the configuration or `ExecStart=` lets it start, but Torju cannot protect from changes.
+    pub unprotected: BTreeSet<Place>,
     /// What it may change.
     pub writable: BTreeSet<Writable>,
 }

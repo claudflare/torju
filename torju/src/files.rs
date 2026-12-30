@@ -163,6 +163,24 @@ impl FilePolicy {
         located
     }
 
+    /// Which of these programs [`Self::locate`] leaves out, and why.
+    pub fn left_out(
+        &self,
+        programs: &BTreeSet<Place>,
+        writable: &BTreeSet<Writable>,
+    ) -> BTreeMap<Place, Option<String>> {
+        let located: BTreeMap<String, Protected> =
+            self.locate(programs, writable).into_iter().collect();
+        let problem = |program: &Place| {
+            let problems = &located.get(&program.to_string())?.problems;
+            problems.values().next().cloned()
+        };
+        let programs = programs.iter();
+        programs
+            .filter_map(|program| Some((program.clone(), Some(problem(program)?))))
+            .collect()
+    }
+
     fn locate_path(&self, path: &str, flags: u32) -> Protected {
         let mut result = Protected::default();
         // The name itself, which could be a link that a service replaces.

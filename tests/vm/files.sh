@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks which files a service can change.
 #
-# Usage: files.sh TORJU_BINARY [default|allowed|unchanged] [BTRFS_TOOLS]
+# Usage: files.sh TORJU_BINARY [default|allowed|unchanged|unsupported] [BTRFS_TOOLS]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -267,6 +267,11 @@ allowed "cron job of another service, which only learns" as_other "echo job >/et
 logged "event for it" '"event":"write","action":"alert","rule":"service-files","service":"other","mode":"learn","path":"/etc/cron.d/evil"'
 allowed "mount of that service" as_other "mount -t tmpfs tmpfs /mnt && umount /mnt"
 logged "event for it" '"event":"mount","action":"alert","rule":"service-files","service":"other"'
+# Names of 63 bytes or more are cut, so these look the same.
+long=/etc/cron.d/$(printf 'n%.0s' $(seq 70))
+for name in a b; do as_other "echo job >$long-$name"; done
+for name in a b; do logged "event for a long name, $name" "\"action\":\"alert\",\"rule\":\"service-files\".*n-$name\""; done
+rm $long-*
 denied "cron job without a named service" as_service "echo job >/etc/cron.d/evil"
 
 echo "== the files of Torju"
@@ -405,6 +410,24 @@ else
     stop
     umount /srv/btrfs
 fi
+
+fi
+if runs unsupported; then
+
+echo "== a kernel that does not accept the programs for files"
+reset
+echo "# Nothing." >$config
+start_refused REFUSE_PROGRAM=inode_rename
+reported "it is reported" 'service-files does not work on this kernel'
+allowed "files are not protected" as_service "echo job >/etc/cron.d/evil"
+denied "tools are still blocked" as_service "curl --version"
+"$torju" check 2>$work/check >/dev/null
+allowed "torju check says so" grep -q 'service-files does not work on this kernel' $work/check
+stop
+start
+"$torju" check 2>$work/check >/dev/null
+denied "not any more on another kernel" grep -q 'service-files does not work' $work/check
+stop
 
 fi
 finish

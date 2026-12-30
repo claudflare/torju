@@ -72,6 +72,13 @@ pub fn run(path: &Path) -> Result<()> {
     for (name, rules) in &mut all {
         warnings.extend(review::protect_programs(name, rules, &programs));
     }
+    let writable = all
+        .iter()
+        .flat_map(|(_, rules)| rules.writable.iter().cloned());
+    let refused = machine.files.left_out(&programs, &writable.collect());
+    for (name, rules) in &mut all {
+        warnings.extend(review::refuse_programs(name, rules, &refused));
+    }
     if path == Path::new(DEFAULT_PATH) {
         warnings.extend(review::read_problems(
             &directory.join(review::PROBLEMS_FILE),

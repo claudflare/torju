@@ -2,7 +2,7 @@
 # Checks that a mistake in the configuration never silently weakens the protection: each case
 # in the table of SPEC.md, on a change and at the start.
 #
-# Usage: config.sh TORJU_BINARY [change|writing|unreadable|rejected|missing|systemd|warnings|kills|kills-again|order]
+# Usage: config.sh TORJU_BINARY [change|writing|unreadable|rejected|missing|systemd|warnings|kills|kills-again|order|open|asking]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -386,6 +386,90 @@ sleep 0.3
 calls=$(grep -oE 'sys_(fsync|rename)' $tracing/trace | tr '\n' ' ')
 allowed "it was changed" grep -q 'env-last' $copy
 allowed "fsync of the file, rename, fsync of the directory" [ "$calls" = "sys_fsync sys_rename sys_fsync " ]
+stop
+
+fi
+# Usage: write_first_part. The configuration stays open, and what is in it would be valid.
+write_first_part() { exec 4>$config; printf '[service.web]\nmode = "enforce"\n' >&4; }
+# Allows one more program.
+write_the_rest() {
+    printf 'allow = ["/usr/bin/true", "/usr/bin/id"]\n[service.shop]\nmode = "enforce"\n' >&4
+    exec 4>&-
+}
+not_yet() { enforced && cmp -s $copy $work/copy; }
+if runs open; then
+
+echo "== a file that stays open"
+printf '%s\n' "$valid" | configure
+start
+cp $copy $work/copy
+since=$SECONDS
+write_first_part
+sleep 3
+daemon_reload
+sleep 1
+allowed "systemd has read the unit files again after 3 s" not_yet
+# The agent looks at everything every 60 seconds.
+sleep $((66 - (SECONDS - since)))
+allowed "after more than a minute" not_yet
+reported "the log says so" 'has .*/config.toml open for writing for a long time'
+write_the_rest
+reported "it is closed" 'the configuration was changed'
+allowed "the whole file applies" in_web /usr/bin/id
+allowed "it was read once" [ "$(reactions)" = 1 ]
+# With two programs, the last one counts.
+write_first_part
+exec 5>>$config
+exec 5>&-
+sleep 1
+allowed "one of two writers has closed it" in_web /usr/bin/id
+write_the_rest
+printf '%s\n' "$valid" | configure
+stop
+
+echo "== the agent starts meanwhile"
+write_first_part
+start 4>&- # Or the agent would have it open too.
+allowed "the copy applies" not_yet
+reported "the log says so" 'config.toml is still being written. Using the last valid configuration'
+write_the_rest
+reported "it is closed" 'the configuration was changed'
+allowed "the whole file applies" in_web /usr/bin/id
+printf '%s\n' "$valid" | configure
+stop
+
+echo "== without inotify, the agent looks every two seconds"
+instances=$(cat /proc/sys/fs/inotify/max_user_instances)
+echo 0 >/proc/sys/fs/inotify/max_user_instances
+start
+reported "control: it cannot be used" 'changes are noticed later than usual'
+write_first_part
+sleep 6
+allowed "the first part does not count" not_yet
+write_the_rest
+reported "it is closed" 'the configuration was changed'
+allowed "the whole file applies" in_web /usr/bin/id
+stop
+echo $instances >/proc/sys/fs/inotify/max_user_instances
+
+fi
+if runs asking; then
+
+echo "== systemd does not answer the first question, but a later one about other units"
+printf '[service.www]\nmode = "enforce"\nallow = ["/usr/bin/true"]\n[service.shop]\nmode = "enforce"\n' >$config
+unit other $nginx
+# The agent finds this web server, and asks about its unit.
+in_unit other $nginx -c "until [ -e $work/done ]; do sleep 0.1; done" &
+touch $work/systemd-fails-once
+start
+reported "it is reported" 'names and programs of services could not be checked'
+allowed "it was asked about the other unit" grep -q ' other.service' $work/asked
+denied "there is no copy yet" test -e $copy
+# The agent asks again after 10 seconds.
+for _ in $(seq 150); do [ -e $copy ] && break; sleep 0.1; done
+allowed "the copy has the real name in the end" grep -qF '[service."web.service"]' $copy
+allowed "the rules apply to it" enforced
+touch $work/done
 stop
 
 fi

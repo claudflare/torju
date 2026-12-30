@@ -33,6 +33,7 @@ fake_systemd() {
     cat >/usr/local/sbin/systemctl <<EOF
 #!/bin/bash
 [ ! -e $work/systemd-is-down ] || exit 1
+[ ! -e $work/systemd-fails-once ] || { rm $work/systemd-fails-once; exit 1; }
 echo "\$*" >>$work/asked
 for argument in "\$@"; do
     case \$argument in
@@ -77,6 +78,17 @@ start() {
     exit 1
 }
 stop() { kill $agent; wait $agent; agent=; }
+# Starts the agent on a kernel that seems to refuse some calls, see refuse.c.
+# Usage: start_refused VARIABLE=VALUE...
+start_refused() {
+    local usual=$torju
+    allowed "the refusal can be built" cc -shared -fPIC -O1 -o $work/refuse.so "$here/refuse.c" -ldl
+    torju=$work/refused
+    printf '#!/bin/sh\nexec env LD_PRELOAD=%s %s %s "$@"\n' $work/refuse.so "$*" "$usual" >$torju
+    chmod +x $torju
+    start
+    torju=$usual
+}
 # Runs a service that waits before it runs a command, and reports whether that worked:
 # waiting SERVICE COMMAND, and later `it_ran`.
 waiting() {

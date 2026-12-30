@@ -3,9 +3,8 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
-    fs,
     path::{Path, PathBuf},
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
@@ -17,9 +16,9 @@ use torju_common::{
 
 use crate::{
     allow::Place,
-    config::{Config, Mode},
+    config::Config,
     event::{self, Record},
-    files::FilePolicy,
+    files::{FilePolicy, Writable},
     kernel::Kernel,
     loader,
     marks::AllMarks,
@@ -65,8 +64,24 @@ const FORKS_FOLLOWED: Duration = Duration::from_secs(2);
 /// choose.
 const MAX_REPORTED: usize = 1000;
 
-/// If nobody has written to the configuration for this long, it is complete.
+/// If nobody has written to the configuration for this long, it is complete. This is only for
+/// filesystems that cannot tell whether someone has it open. It is also how long to wait before
+/// trying again to read a file that someone is still writing.
 const SETTLED: Duration = Duration::from_secs(2);
+
+/// After this time, the log says that someone is still writing it.
+const MAX_WRITING: Duration = Duration::from_secs(60);
+
+// The kinds of problems that only the agent can find.
+
+/// Of services that the configuration does not name.
+const PROBLEMS_UNNAMED: usize = 0;
+/// Of processes that were running already.
+const PROBLEMS_RUNNING: usize = 1;
+/// Of programs that are allowed, but cannot be protected.
+const PROBLEMS_PROGRAMS: usize = 2;
+/// Of the kernel.
+const PROBLEMS_KERNEL: usize = 3;
 
 /// What has to be done.
 #[derive(Default)]
@@ -81,6 +96,26 @@ pub struct Work {
 impl Work {
     pub fn is_empty(&self) -> bool {
         self.changes == Changes::default() && self.units.is_empty() && !self.scan
+    }
+}
+
+/// What decides which running processes have to be guarded.
+#[derive(Debug, Default)]
+struct Scope {
+    /// Services that are guarded as a whole.
+    guarded: BTreeSet<String>,
+    /// Services in which not even a web server is guarded.
+    off: BTreeSet<String>,
+    /// The web servers and PHP on this machine.
+    web: BTreeSet<String>,
+}
+
+impl Scope {
+    /// Whether this includes something that was not in `before`.
+    fn exceeds(&self, before: &Self) -> bool {
+        !(self.guarded.is_subset(&before.guarded)
+            && before.off.is_subset(&self.off)
+            && self.web.is_subset(&before.web))
     }
 }
 
@@ -103,6 +138,8 @@ pub struct Guard {
     copy_path: PathBuf,
     /// What the file contained when it was read the last time, or why that failed.
     text: Text,
+    /// Since when someone has been writing it, and when to try again to read it.
+    writing: Option<(Instant, Instant)>,
     /// Whether it was valid, but could not be used.
     has_failed: bool,
     /// The configuration in use.
@@ -113,7 +150,8 @@ pub struct Guard {
     units: Units,
     /// The names of all services, if they were needed since systemd was asked.
     existing: Option<Vec<String>>,
-    /// When to ask systemd again, if it did not answer.
+    /// When to ask systemd again about everything, if it did not answer. Only a full answer clears
+    /// this, because the one to a later question can leave out what is still missing.
     ask_again: Option<Instant>,
     /// When to look again at processes that systemd seemed to be starting.
     scan_again: Option<Instant>,
@@ -128,15 +166,16 @@ pub struct Guard {
     is_incomplete: bool,
     /// The rules in use.
     applied: BTreeMap<String, Rules>,
+    /// What these rules meant for running processes when that was looked at the last time.
+    scope: Scope,
     /// Directories to watch, except for those of the lists and the marks.
     directories: BTreeSet<PathBuf>,
     /// Warnings in the log. What is no problem any more is reported again if it comes back.
     reported: HashSet<String>,
     /// Those from before, while everything is checked again.
     known: HashSet<String>,
-    /// Problems with services that the configuration does not name, and with running
-    /// processes, for `torju check`.
-    problems: [Vec<String>; 2],
+    /// `PROBLEMS_*`, for `torju check`.
+    problems: [Vec<String>; 4],
     /// What was blocked and explained.
     explained: HashSet<String>,
 }
@@ -163,6 +202,7 @@ impl Guard {
             config_path,
             copy_path,
             text: Ok(String::new()),
+            writing: None,
             has_failed: false,
             config: Config::default(),
             source: Source::Defaults,
@@ -174,6 +214,7 @@ impl Guard {
             slow: BTreeSet::new(),
             is_incomplete: false,
             applied: BTreeMap::new(),
+            scope: Scope::default(),
             directories: BTreeSet::new(),
             reported: HashSet::new(),
             known: HashSet::new(),
@@ -191,7 +232,8 @@ impl Guard {
     /// Starts guarding. The rules are complete before the kernel side uses them.
     pub fn start(&mut self, watcher: &mut Option<Watcher>, output: &mut Output) -> Result<()> {
         self.look_up(output);
-        self.text = self.current_text();
+        // If nothing can tell whether it is complete, this must not wait for it.
+        self.text = self.read_file(Duration::ZERO, output);
         let file = state::parse(&self.config_path, &self.text);
         let copy = state::read_copy(&self.copy_path);
         let copied = copy.as_ref().ok().and_then(Option::as_ref);
@@ -211,25 +253,31 @@ impl Guard {
         }
 
         loader::attach_programs(&mut self.kernel.ebpf, loader::HOOKS)?;
+        self.scope = self.current_scope();
         self.add_private_namespaces(output);
         self.add_running(output);
         // The kernel takes a moment to verify these programs, so do this after the above.
         if let Err(error) = loader::protect_files(&mut self.kernel.ebpf) {
-            let text = format!("service-files does not work on this kernel: {error:#}");
-            self.warn(output, text);
+            let text = format!(
+                "service-files does not work on this kernel. So services can change all files that \
+                 their user can, also programs that they may start, and mount filesystems: {error:#}"
+            );
+            self.warn(output, text.clone());
+            self.set_problems(PROBLEMS_KERNEL, vec![text], output);
         }
+        // Another file can be left over from the last time.
+        self.write_problems(output);
         self.write_copy(output);
         Ok(())
     }
 
     /// Does what is due.
     pub fn update(&mut self, work: Work, watcher: &mut Option<Watcher>, output: &mut Output) {
-        let before = self.guarded();
-        let web = self.lists.web.clone();
         if work.changes.config || work.changes.units {
             // systemd can read the unit files again while someone writes this file.
-            if work.changes.config || self.is_file_complete() {
-                self.text = self.current_text();
+            let text = self.read_file(SETTLED, output);
+            if text != Err(state::INCOMPLETE) {
+                self.text = text;
             }
             self.reload(watcher, output);
         } else {
@@ -256,6 +304,10 @@ impl Guard {
             self.look_up(output);
             self.apply_or_warn(output);
         }
+        let scope = self.current_scope();
+        // A web server can start before the agent has seen that it was installed.
+        let has_more = scope.exceeds(&self.scope);
+        self.scope = scope;
         // Some processes could not be recognised without systemd.
         if self.is_incomplete && self.ask_again.is_none() {
             self.is_incomplete = false;
@@ -263,10 +315,11 @@ impl Guard {
             self.add_running(output);
             return;
         }
-        let is_new = |name: &String| !before.contains(name);
-        // A web server can start before the agent has seen that it was installed.
-        let has_new_web = !self.lists.web.is_subset(&web);
-        if work.scan || has_new_web || self.guarded().iter().any(is_new) {
+        if work.scan {
+            // What the kernel side said about new units can be lost too.
+            self.numbers.update();
+        }
+        if work.scan || has_more {
             self.add_running(output);
         }
     }
@@ -284,21 +337,37 @@ impl Guard {
         }
     }
 
-    /// Whether the configuration file differs from the one that was read last.
-    pub fn has_new_file(&self) -> bool {
-        self.has_failed || self.current_text() != self.text
+    /// Whether the configuration file is complete, and differs from the one that was read last.
+    pub fn has_new_file(&mut self, output: &mut Output) -> bool {
+        let text = self.read_file(SETTLED, output);
+        text != Err(state::INCOMPLETE) && (self.has_failed || text != self.text)
     }
 
-    /// Whether nobody seems to be writing the configuration file at the moment.
-    pub fn is_file_complete(&self) -> bool {
-        let modified = fs::metadata(&self.config_path).and_then(|metadata| metadata.modified());
-        let age = modified.map(|time| SystemTime::now().duration_since(time));
-        // It can be missing, or have a time in the future.
-        !matches!(age, Ok(Ok(age)) if age < SETTLED)
+    /// Reads the configuration file, unless someone is still writing it. See
+    /// [`state::complete_text`].
+    fn read_file(&mut self, settled: Duration, output: &mut Output) -> Text {
+        let text = state::complete_text(&self.config_path, settled);
+        if text != Err(state::INCOMPLETE) {
+            self.writing = None;
+            return text;
+        }
+        let now = Instant::now();
+        let since = self.writing.map_or(now, |(since, _)| since);
+        self.writing = Some((since, now + SETTLED));
+        if since.elapsed() >= MAX_WRITING {
+            let shown = self.config_path.display();
+            let text = format!(
+                "a program has {shown} open for writing for a long time. What is in it applies \
+                 once it is closed"
+            );
+            self.warn(output, text);
+        }
+        text
     }
 
-    fn current_text(&self) -> Text {
-        state::text(&self.config_path)
+    /// Whether it is time to try again to read a file that someone was still writing.
+    pub fn must_read_again(&self) -> bool {
+        self.writing.is_some_and(|(_, at)| at <= Instant::now())
     }
 
     /// Removes what is not needed any more. Returns how long to wait before calling this
@@ -329,7 +398,9 @@ impl Guard {
             || has_old
             || self.forks.is_some()
             || self.numbers.is_removing();
-        let again = [self.ask_again, self.scan_again].into_iter().flatten();
+        let read_again = self.writing.map(|(_, at)| at);
+        let again = [self.ask_again, self.scan_again, read_again];
+        let again = again.into_iter().flatten();
         let again = again.map(|at| at.saturating_duration_since(Instant::now()));
         let soon = is_waiting.then_some(Duration::from_secs(1));
         soon.into_iter().chain(again).min()
@@ -489,6 +560,7 @@ impl Guard {
         output: &mut Output,
     ) -> Option<Units> {
         let units = self.ask(&names, output)?;
+        self.ask_again = None;
         if let Some(watcher) = watcher {
             watcher.set_asked();
         }
@@ -499,10 +571,7 @@ impl Guard {
 
     fn ask(&mut self, names: &BTreeSet<String>, output: &mut Output) -> Option<Units> {
         match units::ask(names.iter().map(String::as_str)) {
-            Ok(units) => {
-                self.ask_again = None;
-                Some(units)
-            }
+            Ok(units) => Some(units),
             Err(error) => {
                 self.ask_again = Some(Instant::now() + ASK_AGAIN);
                 self.is_incomplete = true;
@@ -515,13 +584,21 @@ impl Guard {
         }
     }
 
-    /// Services of the configuration that are guarded.
-    fn guarded(&self) -> BTreeSet<String> {
-        let services = self.config.services.iter();
-        services
-            .filter(|(_, service)| service.mode != Mode::Off)
-            .map(|(name, _)| name.clone())
-            .collect()
+    /// What the kernel side uses now. The configuration can say something else, if its rules could
+    /// not be applied.
+    fn current_scope(&self) -> Scope {
+        let with = |is_wanted: fn(u32) -> bool| {
+            let services = self.applied.iter();
+            services
+                .filter(|(_, rules)| is_wanted(rules.mode))
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        Scope {
+            guarded: with(|mode| !matches!(mode, MODE_NONE | MODE_OFF)),
+            off: with(|mode| mode == MODE_OFF),
+            web: self.lists.web.clone(),
+        }
     }
 
     /// Looks up what the built-in lists mean at the moment. If something fails, the rest is
@@ -564,7 +641,6 @@ impl Guard {
 
     /// Finds the rules of all services, and gives them to the kernel side.
     fn apply(&mut self, output: &mut Output) -> Result<()> {
-        let mut wanted = BTreeMap::new();
         for name in self.config.services.keys() {
             self.numbers.get(name)?;
         }
@@ -579,60 +655,68 @@ impl Guard {
         let mut warnings = Vec::new();
         let mut unnamed = Vec::new();
         self.directories.clear();
-        for (name, number) in known {
-            let section = self.config.services.get(&name);
-            let unit = self.units.get(&name);
+        for (name, _) in &known {
+            let section = self.config.services.get(name);
+            let unit = self.units.get(name);
             let Review {
                 rules,
                 warnings: found,
                 directories,
-            } = review::review(&name, section, unit, &mut machine);
+            } = review::review(name, section, unit, &mut machine);
             if section.is_none() {
                 unnamed.extend(found.iter().cloned());
             }
             warnings.extend(found);
             self.directories.extend(directories);
-            applied.insert(name, (number, rules));
+            applied.insert(name.clone(), rules);
         }
-        let programs = applied
-            .values()
-            .flat_map(|(_, rules)| rules.programs.iter().cloned());
+        let programs = applied.values();
+        let programs = programs.flat_map(|rules: &Rules| rules.programs.iter().cloned());
         let programs: BTreeSet<Place> = programs.collect();
-        let applied: BTreeMap<String, Rules> = applied
-            .into_iter()
-            .map(|(name, (number, mut rules))| {
-                warnings.extend(review::protect_programs(&name, &mut rules, &programs));
-                wanted.insert(number, rules.clone());
-                (name, rules)
-            })
-            .collect();
+        for (name, rules) in &mut applied {
+            warnings.extend(review::protect_programs(name, rules, &programs));
+        }
         warnings.extend(review::unknown_services(
             &self.config,
             &self.units,
             &mut self.existing,
         ));
-        self.set_problems(0, unnamed, output);
-        for warning in warnings {
-            self.warn(output, warning);
-        }
+        self.set_problems(PROBLEMS_UNNAMED, unnamed, output);
 
-        // What a service may start must be protected before it may.
-        let all = || applied.values().chain(self.applied.values());
-        let programs = all().flat_map(|rules| rules.programs.iter().cloned());
-        let writable = all().flat_map(|rules| rules.writable.iter().cloned());
-        let (programs, writable) = (programs.collect(), writable.collect());
+        // What a service may start must be protected before it may, and as long as it may.
+        let (mut programs, mut writable) = places(&applied);
+        let (old_programs, old_writable) = places(&self.applied);
+        let has_old = !(old_programs.is_subset(&programs) && old_writable.is_subset(&writable));
+        programs.extend(old_programs);
+        writable.extend(old_writable);
         let files =
             self.marks
                 .refresh_files(&mut self.kernel, &self.files, &programs, &writable, output);
-        if let Err(error) = files {
-            self.warn(
-                output,
-                format!("some files may not be protected: {error:#}"),
-            );
+        let failure = files.err().map(|error| format!("{error:#}"));
+        if let Some(error) = &failure {
+            self.warn(output, format!("some files may not be protected: {error}"));
         }
-        self.policies.set(&mut self.kernel, &wanted)?;
-        self.applied = applied;
-        Ok(())
+        let refused = self.marks.unprotected(&programs, failure.as_deref());
+        let mut problems = Vec::new();
+        for (name, rules) in &mut applied {
+            problems.extend(review::refuse_programs(name, rules, &refused));
+        }
+        let known = known.into_iter();
+        let wanted = known.filter_map(|(name, number)| Some((number, applied.get(&name)?.clone())));
+        let result = self.policies.set(&mut self.kernel, &wanted.collect());
+        if result.is_ok() {
+            self.applied = applied;
+            if has_old && !problems.is_empty() {
+                // There can be room for these programs without those of the old rules.
+                return self.apply(output);
+            }
+        }
+        warnings.extend(problems.iter().cloned());
+        self.set_problems(PROBLEMS_PROGRAMS, problems, output);
+        for warning in warnings {
+            self.warn(output, warning);
+        }
+        result
     }
 
     /// Watches everything that the current rules depend on. Returns whether some of it was
@@ -757,15 +841,18 @@ impl Guard {
         for problem in &problems {
             self.warn(output, problem.clone());
         }
-        self.set_problems(1, problems, output);
+        self.set_problems(PROBLEMS_RUNNING, problems, output);
     }
 
     /// Keeps problems that `torju check` shows too, but cannot find out itself.
     fn set_problems(&mut self, kind: usize, problems: Vec<String>, output: &mut Output) {
-        if self.problems[kind] == problems && kind == 0 {
-            return;
+        if self.problems[kind] != problems {
+            self.problems[kind] = problems;
+            self.write_problems(output);
         }
-        self.problems[kind] = problems;
+    }
+
+    fn write_problems(&mut self, output: &mut Output) {
         let path = self.copy_path.with_file_name(review::PROBLEMS_FILE);
         if let Err(error) = review::write_problems(&path, &self.problems.concat()) {
             self.warn(output, format!("cannot write {}: {error}", path.display()));
@@ -790,6 +877,14 @@ impl Guard {
         }
         self.explained.insert(key)
     }
+}
+
+/// The programs that services may start, and the protected files that they may change.
+fn places(applied: &BTreeMap<String, Rules>) -> (BTreeSet<Place>, BTreeSet<Writable>) {
+    let rules = applied.values();
+    let writable = rules.clone().flat_map(|rules| &rules.writable);
+    let programs = rules.flat_map(|rules| &rules.programs);
+    (programs.cloned().collect(), writable.cloned().collect())
 }
 
 /// What systemd said, with the real names as keys instead of those that were asked for.

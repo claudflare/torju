@@ -2,7 +2,7 @@
 # Checks which programs an enforced service can start: those on its allowlist, as long as
 # nobody but root can change them.
 #
-# Usage: programs.sh TORJU_BINARY [conditions|places|updates|switches]
+# Usage: programs.sh TORJU_BINARY [conditions|places|updates|switches|unprotected]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -300,6 +300,47 @@ reported "that is reported" 'cannot add an allowed program or file.*The rules st
 denied "the first service did not get new rules" app /usr/bin/id
 allowed "it has the old ones" app $tool
 allowed "so has the other one" other $tool
+stop
+
+fi
+if runs unprotected; then
+
+late=/srv/tools/late
+mkdir -p ${late%/*}
+cp /usr/bin/true $late
+ulimit -n 20000 # systemd permits more.
+start
+
+echo "== more programs than can be protected"
+allow $late
+allowed "control: the program" app $late
+denied "changing it" app $nginx -c "echo x >>$late; exit \$?"
+# These come first, and the directories above them count too. There is room for 4096.
+below=$(printf '/d%.0s' $(seq 80))
+for i in $(seq 60); do mkdir -p /opt/many/$i$below; many+=(/opt/many/$i$below/x); done
+for i in $(seq 100); do mkdir /opt/many/last-$i; many+=(/opt/many/last-$i/x); done
+allow "${many[@]}" $late
+denied "one that is not protected" app $late
+why="\"app\" may not start $late, although this is allowed: Torju cannot protect it.*too many files"
+reported "the reason" "warning: $why"
+reported "it is explained" "app was not allowed to start $late .*on the allowlist, but Torju cannot protect it"
+"$torju" check 2>$work/check >/dev/null
+allowed "torju check says why" grep -qE "$why" $work/check
+allow $late
+allowed "it can start again" app $late
+denied "changing it" app $nginx -c "echo x >>$late; exit \$?"
+sleep 0.5
+"$torju" check 2>$work/check >/dev/null
+denied "torju check has nothing to say about it" grep -q "$late" $work/check
+
+echo "== the kernel side has no room left for names"
+allowed "no room is left" python3 $here/fill_map.py PROTECTED_NAMES 0
+allow $late $tool
+denied "a program that is new" app $tool
+reported "the reason" "\"app\" may not start $tool, although this is allowed: Torju cannot protect it.*cannot add a protected file"
+"$torju" check 2>$work/check >/dev/null
+allowed "torju check says why" grep -q "\"app\" may not start $tool, although this is allowed" $work/check
+allowed "one that was protected before" app $late
 stop
 
 fi

@@ -50,6 +50,10 @@ const MAX_PAUSE: Duration = Duration::from_millis(500);
 /// After this time without a change, the next one is handled without a pause after it.
 const QUIET: Duration = Duration::from_secs(1);
 
+/// How long to wait after looking for services because of lost events, before doing it again.
+/// Anyone can cause so many events that some are lost all the time.
+const LOSS_PAUSE: Duration = Duration::from_secs(10);
+
 /// Events handled before housekeeping runs again. Without a limit, a user who
 /// causes a steady stream of events could keep the agent from doing it.
 const MAX_EVENTS_PER_TURN: usize = 1024;
@@ -115,7 +119,10 @@ pub fn run(config: &Path) -> Result<()> {
     }
 
     let mut limiter = Limiter::new();
-    let mut reported_losses = 0;
+    // How many events were lost in the kernel and in the output, as far as the log says so.
+    let mut reported_losses = [0; 2];
+    // The first of these when services were looked for the last time because of that, and when.
+    let mut handled_losses = (0, None::<Instant>);
     let mut work = Work::default();
     // Something can have changed before it was watched.
     if let Some(watcher) = &mut watcher {
@@ -137,6 +144,11 @@ pub fn run(config: &Path) -> Result<()> {
         if !limiter.is_empty() {
             timeout = timeout.min(TICK_WITH_EVENTS);
         }
+        if reported_losses[0] > handled_losses.0
+            && let Some(last) = handled_losses.1
+        {
+            timeout = timeout.min(LOSS_PAUSE.saturating_sub(last.elapsed()));
+        }
         if !work.is_empty() {
             timeout = timeout.min(not_before.saturating_duration_since(Instant::now()));
         }
@@ -150,16 +162,26 @@ pub fn run(config: &Path) -> Result<()> {
             &mut output,
         );
         report_suppressed(&mut limiter, false, &mut output);
-        let losses = lost.get(&0, 0).map_or(0, |cpus| cpus.iter().sum::<u64>());
-        let losses = losses + output.dropped();
-        // Try again later if the message cannot be written either.
-        if losses > reported_losses
-            && output.log(format_args!(
-                "{} events were lost, blocking is not affected",
-                losses - reported_losses
-            ))
-        {
-            reported_losses = losses;
+        let in_kernel = lost.get(&0, 0).map_or(0, |cpus| cpus.iter().sum::<u64>());
+        let effects = [
+            "What is guarded is still blocked. A service that has just started may not be guarded \
+             yet, so Torju looks for them",
+            "Blocking is not affected",
+        ];
+        for (index, losses) in [in_kernel, output.dropped()].into_iter().enumerate() {
+            let new = losses - reported_losses[index];
+            // Try again later if the message cannot be written either.
+            if new > 0 && output.log(format_args!("{new} events were lost. {}", effects[index])) {
+                reported_losses[index] = losses;
+            }
+        }
+        // The kernel side can have asked for this in one of them.
+        if in_kernel > handled_losses.0 {
+            let elapsed = handled_losses.1.map(|last| last.elapsed());
+            if elapsed.is_none_or(|elapsed| elapsed >= LOSS_PAUSE) {
+                handled_losses = (in_kernel, Some(Instant::now()));
+                work.scan = true;
+            }
         }
 
         if let Some(watcher) = &mut watcher {
@@ -170,12 +192,13 @@ pub fn run(config: &Path) -> Result<()> {
             work.changes.add(Changes {
                 files: true,
                 units: watcher.as_ref().is_some_and(Watcher::has_reloaded),
-                // Without an event, someone may still be writing it.
-                config: guard.is_file_complete(),
+                config: true,
             });
         }
-        // Only the time has changed if the text is the same.
-        work.changes.config = work.changes.config && guard.has_new_file();
+        work.changes.config |= guard.must_read_again();
+        // Only the time has changed if the text is the same. It is not used either while someone is
+        // still writing it.
+        work.changes.config = work.changes.config && guard.has_new_file(&mut output);
         work.changes.units |= guard.must_ask_again();
         // Only administrators can cause changes of the configuration.
         if work.changes.config || !work.is_empty() && not_before <= Instant::now() {

@@ -240,6 +240,11 @@ sleep 0.3
 count() { grep -c "\"path\":\"[^\"]*/$1\"" $work/events; }
 allowed "a program that is reported" [ "$(count id)" = 1 ]
 allowed "a program that is blocked, each time" [ "$(count curl)" = 3 ]
+# Names of 63 bytes or more are cut, so these look the same.
+long=$(printf 'n%.0s' $(seq 70))
+for name in a b; do cp /usr/bin/true /opt/$long-$name; web /opt/$long-$name; done
+sleep 0.3
+for name in a b; do allowed "a program with a long name, $name" [ "$(count $long-$name)" = 1 ]; done
 stop
 
 fi
@@ -257,6 +262,21 @@ denied "path longer than PATH_MAX below /tmp as a user" guarded as_user python3 
 logged "event of the rule for /tmp" '"action":"block","rule":"world-writable-dirs",.*"path_truncated":true.*"uid":65534'
 denied "path longer than PATH_MAX below /opt" guarded payload long_path /opt
 logged "event for /opt" '"action":"block","rule":"unresolvable-path",.*"path_truncated":true,.*"comm":"python3".*"uid":0'
+echo "== programs that are too deep for an event"
+# Their whole path is not in it, but they can be allowed.
+deeper=$(printf '/d%.0s' $(seq 40))/deep
+cp /usr/bin/true /opt$deeper
+chmod 755 /opt
+unit=web
+configure <<<"$(printf '[service.web]\nmode = "enforce"')"
+denied "40 directories" web /opt$deeper
+reported "the end of the path" 'web was not allowed to start \[\.\.\.\]/d/.*/deep \(not-allowed\)\. The beginning of this path is missing'
+not_reported "no advice with it" 'add "[^"]*/deep" to allow'
+configure <<<"$(printf '[service.web]\nmode = "enforce"\nallow = ["/opt%s"]' $deeper)"
+allowed "allowed with its whole path" web /opt$deeper
+rm $config
+sleep 0.5
+chmod 1777 /opt
 waiting $nginx /opt/x
 allowed "no room left to resolve paths" payload fill_scratch
 allowed "administrator" /tmp/x

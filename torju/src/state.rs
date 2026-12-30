@@ -6,8 +6,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Write as _},
+    io::{self, Read as _, Write as _},
+    os::fd::AsRawFd as _,
     path::Path,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -53,6 +55,54 @@ pub fn text(path: &Path) -> Text {
     fs::read_to_string(path).map_err(|error| error.kind())
 }
 
+/// The error of [`complete_text`] for a file that someone is still writing.
+pub const INCOMPLETE: io::ErrorKind = io::ErrorKind::ResourceBusy;
+
+/// The same as [`text`], but [`INCOMPLETE`] for as long as someone has the file open for writing.
+/// If the filesystem cannot tell, that is so until nobody has written to it for `settled`.
+pub fn complete_text(path: &Path, settled: Duration) -> Text {
+    let read = || {
+        let mut file = File::open(path)?;
+        // The lease ends with the file. Until then, whoever wants to write to it has to wait.
+        match lease(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                return Err(INCOMPLETE.into());
+            }
+            // Only for files of the own user, and not on each filesystem.
+            Err(_) => {
+                let metadata = file.metadata()?;
+                let age = SystemTime::now().duration_since(metadata.modified()?);
+                // The time can be in the future.
+                if metadata.is_file() && age.is_ok_and(|age| age < settled) {
+                    return Err(INCOMPLETE.into());
+                }
+            }
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text)?;
+        Ok(text)
+    };
+    read().map_err(|error: io::Error| error.kind())
+}
+
+/// Takes a lease for reading. The kernel refuses it with `EAGAIN` if the file is open for writing.
+fn lease(file: &File) -> io::Result<()> {
+    // `fcntl.h` only defines it with `_GNU_SOURCE`, and the libc crate does not.
+    const F_SETSIG: libc::c_int = 10;
+    let set = |command, value: libc::c_int| {
+        // SAFETY: both commands take a number, and the file is open.
+        match unsafe { libc::fcntl(file.as_raw_fd(), command, value) } {
+            -1 => Err(io::Error::last_os_error()),
+            _ => Ok(()),
+        }
+    };
+    // This is how the kernel says that someone wants to write. The usual signal, SIGIO, would end
+    // the agent, and this one is ignored.
+    set(F_SETSIG, libc::SIGURG)?;
+    set(libc::F_SETLEASE, libc::F_RDLCK)
+}
+
 /// Reads a file, which must exist.
 pub fn read(path: &Path) -> Result<Config> {
     parse(path, &text(path))
@@ -64,6 +114,7 @@ pub fn parse(path: &Path, text: &Text) -> Result<Config> {
     match text {
         Ok(text) => Config::parse(text).with_context(|| format!("{shown} is not valid")),
         Err(io::ErrorKind::NotFound) => Err(anyhow!("{shown} is missing")),
+        Err(kind) if *kind == INCOMPLETE => Err(anyhow!("{shown} is still being written")),
         Err(kind) => Err(io::Error::from(*kind)).with_context(|| format!("cannot read {shown}")),
     }
 }
@@ -492,6 +543,61 @@ mod tests {
         assert_eq!(find("corn"), Some("cron"));
         assert_eq!(find("postgresql"), None);
         assert_eq!(find("x"), None);
+    }
+
+    #[test]
+    fn a_file_is_not_read_while_someone_can_write_to_it() {
+        let machine = Machine::new("state-writing");
+        let path = machine.0.join("config.toml");
+        let settled = Duration::from_secs(60);
+        let found = || complete_text(&path, settled);
+        assert_eq!(found(), Err(io::ErrorKind::NotFound));
+        let mut first = File::create(&path).unwrap();
+        first.write_all(b"a").unwrap();
+        let second = File::options().append(true).open(&path).unwrap();
+        for _ in 0..2 {
+            assert_eq!(found(), Err(INCOMPLETE));
+        }
+        drop(first);
+        assert_eq!(found(), Err(INCOMPLETE), "one of two writers is left");
+        drop(second);
+        assert_eq!(found().as_deref(), Ok("a"));
+        // Reading it does not keep others from writing.
+        let _reader = File::open(&path).unwrap();
+        assert_eq!(found().as_deref(), Ok("a"));
+        fs::write(&path, "b").unwrap();
+        assert_eq!(found().as_deref(), Ok("b"));
+        let error = parse(&path, &Err(INCOMPLETE)).unwrap_err();
+        assert!(error.to_string().ends_with("is still being written"));
+        // A directory cannot be read, and nobody writes to it.
+        assert_eq!(
+            complete_text(&machine.0, settled),
+            Err(io::ErrorKind::IsADirectory)
+        );
+    }
+
+    #[test]
+    fn writers_only_wait_while_the_file_is_read() {
+        let machine = Machine::new("state-lease");
+        let path = machine.0.join("config.toml");
+        fs::write(&path, "x").unwrap();
+        let end = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    fs::write(&path, "x").unwrap();
+                }
+                end.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            // A signal for a broken lease would end this process.
+            while !end.load(std::sync::atomic::Ordering::Relaxed) {
+                let text = complete_text(&path, Duration::ZERO);
+                assert!(
+                    matches!(text.as_deref(), Ok("x") | Err(&INCOMPLETE)),
+                    "{text:?}"
+                );
+            }
+        });
     }
 
     #[test]
