@@ -84,15 +84,19 @@ jobs:
             target/vm
             target/systemd/*.img
           key: vm-${{ matrix.kernel }}-${{ matrix.tests }}-${{ steps.image.outputs.version }}-${{ hashFiles('tests/vm/fetch-*.sh', 'tests/vm/run.sh', 'tests/systemd/build.sh') }}
+      # Some tests check how soon the agent notices a change. So the VMs, which have two processors
+      # each, must not have more together than the four of the runner.
       - run: tests/vm/run.sh ${{ matrix.tests }}
         env:
           KERNEL: ${{ matrix.kernel }}
+          JOBS: 2
       - name: Tests with systemd ${{ matrix.systemd }}
         if: matrix.systemd && !cancelled()
         run: tests/systemd/run.sh "$VERSION"
         env:
           KERNEL: ${{ matrix.kernel }}
           VERSION: ${{ matrix.systemd }}
+          JOBS: 2
 
   # The rules for `main` require checks with these names. A job that is skipped would count as
   # passed, so this one always runs.
