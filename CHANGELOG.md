@@ -6,7 +6,10 @@ project follows [Semantic Versioning](https://semver.org).
 
 ## [Unreleased]
 
-## [0.4.0] - 2026-12-30
+## [0.4.0-rc1] - 2026-12-31
+
+**This is a release candidate for 0.4.0.** To try it, download the files from its release page. The links in the README
+lead to the last stable version.
 
 Torju now guards **services that are exposed to the network**, with everything they start, and
 leaves the rest of the machine alone. It can limit any systemd service to the programs that it needs.
@@ -235,8 +238,8 @@ read the [known gaps](https://github.com/clsouto/torju/blob/v0.1.0/docs/threat-m
 - `torju check` to validate a configuration.
 - A hardened systemd service, and a package for Debian and Ubuntu.
 
-[Unreleased]: https://github.com/clsouto/torju/compare/v0.4.0...HEAD
-[0.4.0]: https://github.com/clsouto/torju/compare/v0.3.1...v0.4.0
+[Unreleased]: https://github.com/clsouto/torju/compare/v0.4.0-rc1...HEAD
+[0.4.0-rc1]: https://github.com/clsouto/torju/compare/v0.3.1...v0.4.0-rc1
 [0.3.1]: https://github.com/clsouto/torju/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/clsouto/torju/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/clsouto/torju/compare/v0.1.2...v0.2.0
