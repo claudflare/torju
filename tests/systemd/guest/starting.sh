@@ -57,7 +57,7 @@ systemctl_of_agent() {
 # systemd has answered, and the agent waits for the end of that script.
 is_waiting() { for _ in $(seq 150); do pgrep -f 'sleep 1\.0625' >/dev/null && return; sleep 0.02; done; return 1; }
 app quick
-[ $version -lt 257 ] || app private PrivatePIDs=yes
+[ $version -lt 257 ] || app private PrivatePIDs=yes KillSignal=SIGKILL
 quick=quick
 [ $version -lt 257 ] || quick="quick private"
 systemctl stop torju

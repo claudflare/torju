@@ -32,7 +32,7 @@ const HOOK: &str = "task_getpgid";
 const MAX_ATTEMPTS: usize = 100;
 
 /// How long to wait for commands that systemd is just starting. It prepares each process
-/// first, which takes a few milliseconds.
+/// first, which usually takes a few milliseconds. After that, systemd is asked about them.
 const MAX_LAUNCH: Duration = Duration::from_secs(1);
 const LAUNCH_POLL: Duration = Duration::from_millis(5);
 
@@ -372,7 +372,7 @@ impl Search<'_> {
             let Some((comm, parent)) = parse_stat(&stat) else {
                 continue;
             };
-            let Some(own) = self.mark_for(pid, comm, scanner)? else {
+            let Some(own) = self.mark_for(pid, parent, comm, scanner)? else {
                 self.launching += 1;
                 continue;
             };
@@ -404,9 +404,14 @@ impl Search<'_> {
 
     /// The mark that a process needs because of what it is itself. `None` if systemd is about
     /// to start a command of a named unit with it: that is always allowed, and the kernel side
-    /// guards the process from then on. With a mark, it would check the command. A service can
-    /// also look like this, so it only gets a moment.
-    fn mark_for(&mut self, pid: i32, comm: &[u8], scanner: &mut Scanner) -> Result<Option<Mark>> {
+    /// guards the process from then on. With a mark, it would check the command.
+    fn mark_for(
+        &mut self,
+        pid: i32,
+        parent: i32,
+        comm: &[u8],
+        scanner: &mut Scanner,
+    ) -> Result<Option<Mark>> {
         // Everything descends from PID 1, so its name is not enough.
         if pid == 1 {
             return Ok(Some(Mark::default()));
@@ -423,8 +428,17 @@ impl Search<'_> {
         // The other bits only say that the process is the first one of a namespace, or that it
         // is starting a program.
         let is_guarded = scan.previous.state & MARK_DEFAULT != 0;
-        if self.waits && named.is_some() && scan.is_launching != 0 && !is_guarded {
-            return Ok(None);
+        if let Some(named) = named
+            && scan.is_launching != 0
+            && !is_guarded
+        {
+            if self.waits {
+                return Ok(None);
+            }
+            // A process that a service has left behind can look the same.
+            if is_started_by_systemd(pid, parent, &named.unit) {
+                return Ok(Some(Mark::default()));
+            }
         }
         // A process can change its name, and a file can be replaced by an
         // upgrade. So check both.
@@ -465,6 +479,27 @@ impl Search<'_> {
         }
         mark
     }
+}
+
+/// Whether systemd is about to start a command of `unit` with a process. This can take
+/// seconds, for example with `Type=idle` or if PAM has to ask another machine.
+fn is_started_by_systemd(pid: i32, parent: i32, unit: &str) -> bool {
+    let Ok(answer) = units::ask([unit]) else {
+        // Then nothing shows that it is not so, and what systemd starts must always run.
+        return true;
+    };
+    let mut started = answer
+        .values()
+        .flat_map(|unit| [unit.main_pid, unit.control_pid])
+        .flatten();
+    // With `PrivatePIDs=yes`, systemd starts a process that creates the one for the command,
+    // and knows either of them.
+    started.any(|started| [pid, parent].contains(&started) || parent_of(started) == Some(pid))
+}
+
+fn parent_of(pid: i32) -> Option<i32> {
+    let stat = fs::read(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&stat).map(|(_, parent)| parent)
 }
 
 /// The mark of a process with this one, whose parent has the other one. As in the kernel, a

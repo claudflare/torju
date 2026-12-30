@@ -26,8 +26,8 @@ const MAX_NAMES: usize = 256;
 /// Where systemd looks for a program that is given by its name, unless the unit says so.
 const DEFAULT_SEARCH_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
-const PROPERTIES: &str = "Id,Names,LoadState,ActiveState,MainPID,ControlGroup,RootDirectory,\
-     RootImage,ExecSearchPath,PrivatePIDs,ExecStart,ExecStartPre,ExecStartPost,ExecCondition,\
+const PROPERTIES: &str = "Id,Names,LoadState,ActiveState,MainPID,ControlPID,ControlGroup,\
+     RootDirectory,RootImage,ExecSearchPath,PrivatePIDs,ExecStart,ExecStartPre,ExecStartPost,ExecCondition,\
      ExecReload,ExecStop,ExecStopPost";
 
 /// What systemd knows about a service.
@@ -41,6 +41,8 @@ pub struct Unit {
     /// Whether it runs, or is about to.
     pub is_active: bool,
     pub main_pid: Option<i32>,
+    /// The process of another command, such as one of `ExecStartPre=`.
+    pub control_pid: Option<i32>,
     /// Path of its control group. Empty if it has none.
     pub control_group: String,
     /// The programs that `ExecStart=` starts.
@@ -201,6 +203,7 @@ fn parse_unit(block: &str) -> Unit {
             "LoadState" => unit.is_missing = value == "not-found",
             "ActiveState" => unit.is_active = !matches!(value, "inactive" | "failed"),
             "MainPID" => unit.main_pid = value.parse().ok().filter(|&pid| pid != 0),
+            "ControlPID" => unit.control_pid = value.parse().ok().filter(|&pid| pid != 0),
             "ControlGroup" => value.clone_into(&mut unit.control_group),
             // A `-` at the start means that it does not have to exist.
             "RootDirectory" => value
@@ -254,6 +257,7 @@ mod tests {
     // From systemd 257, shortened. The order of the properties is always the same.
     const ANSWER: &str = "\
 MainPID=812
+ControlPID=0
 ExecStartPre={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -t ; ignore_errors=no ; pid=0 ; status=0/0 }
 ExecStart={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -D $SSHD_OPTS ; ignore_errors=no ; pid=812 ; status=0/0 }
 ExecReload={ path=/usr/sbin/sshd ; argv[]=/usr/sbin/sshd -t ; ignore_errors=no ; pid=0 ; status=0/0 }
@@ -298,7 +302,7 @@ ActiveState=inactive
             ["ssh.service", "sshd.service"].map(str::to_owned).into()
         );
         assert!(!ssh.is_missing && ssh.is_active);
-        assert_eq!(ssh.main_pid, Some(812));
+        assert_eq!((ssh.main_pid, ssh.control_pid), (Some(812), None));
         assert_eq!(ssh.control_group, "/system.slice/ssh.service");
         assert_eq!(ssh.start, ["/usr/sbin/sshd"]);
         assert_eq!(ssh.commands.len(), 4);

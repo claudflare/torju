@@ -16,19 +16,24 @@ systemctl daemon-reload
 
 # systemd as a program of the service, which leaves its parent so that PID 1 adopts it, and
 # starts a unit.
-user_unit() {
-    local manager result
+start_manager() {
     [ ! -e $work/runtime/systemd/private ] || unlink $work/runtime/systemd/private
     ask abuse orphan "$systemd" --user
     for _ in $(seq 100); do [ -S $work/runtime/systemd/private ] && break; sleep 0.1; done
     [ -S $work/runtime/systemd/private ] || { echo "systemd --user does not run"; return 124; }
     manager=$(pgrep -f "^$systemd --user" | head -1)
+    # PID 1 adopts it.
     [ "$(awk '/^PPid/ { print $2 }' /proc/$manager/status)" = 1 ] || { echo "it was not adopted"; return 124; }
+}
+# Usage: unit_of_manager     (also ends the manager)
+unit_of_manager() {
+    local result
     XDG_RUNTIME_DIR=$work/runtime timeout 10 systemctl --user start x.service
     result=$?
     kill -9 $manager
     [ $result = 0 ] && [ -e $work/user-unit-ran ]
 }
+user_unit() { start_manager && unit_of_manager; }
 
 echo "== control: it works without the agent"
 allowed "start" ready abuse start
@@ -54,6 +59,15 @@ else
 fi
 ask abuse orphan /usr/bin/who
 logged "another program, detached" '"action":"block",.*"service":"abuse",.*"path":"/usr/bin/who"'
+
+echo "== left over from before the agent started"
+systemctl stop abuse
+stop
+allowed "start" ready abuse start
+allowed "systemd --user" start_manager
+start
+denied "unit of systemd --user" unit_of_manager
+allowed "nothing ran" [ ! -e $work/user-unit-ran ]
 
 echo "== not allowed"
 section abuse enforce | configure
