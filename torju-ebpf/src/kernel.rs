@@ -498,8 +498,10 @@ pub fn inode_and_parent(dentry: *const u8) -> (InodeAddress, *const u8) {
 
 /// Writes the name of a dentry to `name`, cut to its size and with a final NUL.
 /// The rest of `name` does not change. If `dentry` is null, all of it is cleared.
+///
+/// Returns the length with the NUL, or less than 1 if it cannot be read. See [`is_exact`].
 #[inline(always)]
-pub fn read_name(dentry: *const u8, name: &mut [u8; FILE_NAME_LEN]) -> bool {
+pub fn read_name(dentry: *const u8, name: &mut [u8; FILE_NAME_LEN]) -> i64 {
     let source = name_of(dentry);
     // SAFETY: `name` has this size, and the helper fails cleanly on a bad source.
     unsafe {
@@ -507,8 +509,15 @@ pub fn read_name(dentry: *const u8, name: &mut [u8; FILE_NAME_LEN]) -> bool {
             name.as_mut_ptr().cast(),
             FILE_NAME_LEN as u32,
             source.cast(),
-        ) > 0
+        )
     }
+}
+
+/// Whether a name with this length, as read into `FILE_NAME_LEN` bytes, is there and was not cut. A
+/// name that was cut could stand for several files.
+#[inline(always)]
+pub fn is_exact(len: i64) -> bool {
+    len > 1 && len < FILE_NAME_LEN as i64
 }
 
 /// Device of the filesystem of a dentry.

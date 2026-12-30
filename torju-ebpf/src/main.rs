@@ -304,7 +304,7 @@ fn can_be_web(file: *const u8) -> bool {
         return true;
     }
     let mut key = Key::new((FILE_NAME_LEN * 8) as u32, [0; FILE_NAME_LEN]);
-    kernel::read_name(dentry, &mut key.data) && NAMES.get(&key).is_some()
+    kernel::read_name(dentry, &mut key.data) > 0 && NAMES.get(&key).is_some()
 }
 
 /// Whether `task` is in a PID namespace that systemd did not make for a unit.
@@ -628,8 +628,7 @@ unsafe fn judge(file: *const u8, dentry: *const u8, scratch: *mut Scratch) {
         (*program).service = service;
         (*program).policy = load(&raw const (*found).policy);
         (*program).directory = directory;
-        // A longer name was cut, and so could stand for several files.
-        let is_exact = len > 1 && len < FILE_NAME_LEN as i64;
+        let is_exact = kernel::is_exact(len);
         if directory != 0 && is_exact && ALLOWED_PROGRAMS.get(&*program).is_some() {
             if load(&raw const (*found).others) != 0 {
                 (*found).flags = EVENT_IS_UNSAFE;
@@ -649,6 +648,10 @@ unsafe fn judge(file: *const u8, dentry: *const u8, scratch: *mut Scratch) {
         );
         (*found).action = action;
         if action == ACTION_BLOCK {
+            (*found).report = REPORT_ALWAYS;
+            return;
+        }
+        if !is_exact {
             (*found).report = REPORT_ALWAYS;
             return;
         }
@@ -1125,8 +1128,7 @@ fn deny_or_report(dentry: *const u8, kind: u32) -> i32 {
     seen.directory = directory;
     seen.inode = inode;
     seen.generation = generation;
-    // Without the name, this could stand for several files.
-    let is_exact = kernel::read_name(dentry, &mut seen.name);
+    let is_exact = kernel::is_exact(kernel::read_name(dentry, &mut seen.name));
     let is_once = guard.action != ACTION_BLOCK && is_exact;
     // SAFETY: the value is not used.
     if is_once && unsafe { SEEN.get(&*seen) }.is_some() {
