@@ -160,6 +160,15 @@ mkdir /srv/new && mount -t tmpfs tmpfs /srv/new
 as_service "echo key >/srv/new/authorized_keys" 2>/dev/null
 logged "event on a filesystem that was just mounted" '"event":"write","action":"block","rule":"service-files",.*"path":"/srv/new/authorized_keys"'
 umount /srv/new
+# The agent has just read what is mounted each time.
+for i in $(seq 10); do
+    mkdir /srv/new$i && mount -t tmpfs tmpfs /srv/new$i
+    as_service "echo key >/srv/new$i/authorized_keys" 2>/dev/null
+done
+sleep 0.5
+found=$(grep -oE '"path":"/srv/new[0-9]+/authorized_keys"' $work/events | sort -u | wc -l)
+if [ $found = 10 ]; then pass "the same, 10 times in a row"; else fail "the same, 10 times in a row (only $found)"; fi
+for i in $(seq 10); do umount /srv/new$i; done
 deep=$home; for i in $(seq 30); do deep=$deep/$(printf 'd%.0s' $(seq 100)); done
 mkdir -p "$deep"
 denied "key file in a very long path" as_service "cd $home && for i in \$(seq 30); do cd dd*; done; echo key >authorized_keys"

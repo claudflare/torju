@@ -284,7 +284,8 @@ daemon_reload
 waiting() { rm -f $work/result; in_unit app $node -c "until [ -e $work/go ]; do sleep 0.1; done; /usr/bin/id && touch $work/result" >/dev/null 2>&1 & waiting=$!; }
 rm -f $work/go
 waiting
-printf '[service.app]\nmode = "enforce"\n' | configure
+# Without `sleep`, it would cause too many events for the log.
+printf '[service.app]\nmode = "enforce"\nallow = ["/usr/bin/sleep"]\n' | configure
 sleep 0.5
 ln -sfn $sshd /srv/venv/python
 daemon_reload

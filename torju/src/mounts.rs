@@ -1,20 +1,18 @@
 //! The mounted filesystems, to find the path of a file from its place in one of them, and
 //! who has mounted it.
 
-use std::time::{Duration, Instant};
+use std::fs::{self, File};
 
-/// How long the list of mounted filesystems is used before it is read again.
-const MAX_AGE: Duration = Duration::from_secs(2);
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-/// The same if a filesystem is not in the list, because it may be new. Those of other
-/// namespaces never are.
-const MAX_AGE_IF_MISSING: Duration = Duration::from_millis(100);
+const PATH: &str = "/proc/self/mountinfo";
 
 /// The mounted filesystems.
 #[derive(Default)]
 pub struct Mounts {
     list: Vec<Mount>,
-    read_at: Option<Instant>,
+    /// Tells whether something was mounted or unmounted, see `proc_pid_mounts(5)`.
+    changes: Option<File>,
 }
 
 struct Mount {
@@ -31,26 +29,22 @@ impl Mounts {
     /// Path of the file at `path` in the filesystem on `device`. If it is not
     /// mounted where the agent can see it, that is `path` itself.
     pub fn locate(&mut self, device: u32, path: &[u8]) -> Vec<u8> {
-        self.update(MAX_AGE);
-        let found = self.find(device, path).or_else(|| {
-            self.update(MAX_AGE_IF_MISSING);
-            self.find(device, path)
-        });
-        let path = found.unwrap_or_else(|| path.to_vec());
+        self.update();
+        let path = self.find(device, path).unwrap_or_else(|| path.to_vec());
         // The root directory has no name.
         if path.is_empty() { b"/".to_vec() } else { path }
     }
 
     /// Whether the agent can see this filesystem.
     pub fn is_visible(&mut self, device: u32) -> bool {
-        self.update(MAX_AGE);
+        self.update();
         self.list.iter().any(|mount| mount.device == device)
     }
 
     /// The first FUSE filesystem on the way to a path that does not belong to root: where it
     /// is mounted, and the user.
     pub fn fuse_of_others(&mut self, path: &str) -> Option<(String, u32)> {
-        self.update(MAX_AGE);
+        self.update();
         self.list
             .iter()
             .filter(|mount| below(path.as_bytes(), &mount.point).is_some())
@@ -60,11 +54,14 @@ impl Mounts {
             })
     }
 
-    fn update(&mut self, max_age: Duration) {
-        if self.read_at.is_none_or(|at| at.elapsed() >= max_age) {
-            let text = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-            self.list = parse(&text);
-            self.read_at = Some(Instant::now());
+    /// Reads the list again if it has changed.
+    fn update(&mut self) {
+        if self.changes.as_ref().is_none_or(has_changed) {
+            // A change after this is noticed the next time.
+            if self.changes.is_none() {
+                self.changes = File::open(PATH).ok();
+            }
+            self.list = parse(&fs::read(PATH).unwrap_or_default());
         }
     }
 
@@ -81,6 +78,14 @@ impl Mounts {
                 [point, rest].concat()
             })
     }
+}
+
+/// Whether something was mounted or unmounted since the last call, or since the file was
+/// opened.
+fn has_changed(mounts: &File) -> bool {
+    let mut fds = [PollFd::new(mounts, PollFlags::PRI)];
+    // If this cannot be known, the list may be old.
+    poll(&mut fds, Some(&Timespec::default())) != Ok(0)
 }
 
 /// The rest of `path` below the directory `root`, starting with `/`.
@@ -162,7 +167,7 @@ mod tests {
 ";
         let mut mounts = Mounts {
             list: parse(text),
-            read_at: Some(Instant::now()),
+            changes: Some(File::open(PATH).unwrap()),
         };
         let find = |major: u32, minor, path: &str| {
             let path = mounts.find(major << 20 | minor, path.as_bytes());
@@ -195,7 +200,7 @@ mod tests {
 ";
         let mut mounts = Mounts {
             list: parse(text),
-            read_at: Some(Instant::now()),
+            changes: Some(File::open(PATH).unwrap()),
         };
         let user = |mounts: &mut Mounts, path| mounts.fuse_of_others(path).map(|(_, user)| user);
         assert_eq!(user(&mut mounts, "/home/u/m/bin/x"), Some(1000));
@@ -205,22 +210,23 @@ mod tests {
     }
 
     #[test]
-    fn new_mounts_are_found() {
-        let text = std::fs::read("/proc/self/mountinfo").unwrap();
-        let root = parse(&text).into_iter().find(|mount| mount.point == b"/");
-        let device = root.unwrap().device;
-        let mut mounts = Mounts {
-            list: Vec::new(),
-            read_at: Instant::now().checked_sub(MAX_AGE_IF_MISSING),
-        };
-        mounts.locate(device, b"/x");
+    fn the_list_is_only_read_again_after_a_change() {
+        let mut mounts = Mounts::default();
+        mounts.update();
         assert!(!mounts.list.is_empty());
+        // Other programs could mount something in between, but not each time.
+        let is_kept = (0..100).any(|_| {
+            mounts.list.clear();
+            mounts.update();
+            mounts.list.is_empty()
+        });
+        assert!(is_kept);
     }
 
     #[test]
     fn this_machine_can_be_read() {
         assert_eq!(Mounts::default().locate(u32::MAX, b"/x"), b"/x");
-        let text = std::fs::read("/proc/self/mountinfo").unwrap();
+        let text = fs::read(PATH).unwrap();
         assert!(!parse(&text).is_empty());
     }
 }
