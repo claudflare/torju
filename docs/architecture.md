@@ -276,7 +276,7 @@ full, it is not allowed either: a service that runs as root could replace it.
 Someone can still be writing the file when the agent reads it, and its first part can be valid. So the agent
 asks for a read lease (`F_SETLEASE`), which the kernel only grants if nobody has the file open for writing.
 If the filesystem has no leases, the file counts as complete after two seconds without a change. At the
-start, the last valid copy is used until the file is closed.
+start, the last valid copy is used until the file is complete.
 
 ### Events
 
@@ -286,6 +286,7 @@ The kernel side remembers this in `SEEN`, and only if the event could be sent.
 A separate thread writes the output, so that a stalled log reader cannot block
 the agent. The agent handles events and asks systemd in the same thread. If more than about 900 events arrive
 during such a question, the others are lost, counted and logged. One of them can have said that a process
-could not be guarded, so the agent then looks at all running processes again, at most every 10 seconds. Anyone can cause events, so
+could not be guarded, so the agent then looks at all running processes again, at most every 10 seconds. If
+that search fails, it is repeated. Anyone can cause events, so
 there is also a limit for each rule and user, and the
 agent logs how many it has left out.

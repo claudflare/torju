@@ -67,8 +67,11 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   it, run `sudo systemctl edit torju` and add that group, so that updates keep it:
   `[Service]`, then `SupplementaryGroups=` with its name on the next line.
 - A web server in an unusual directory is not recognised when it starts. `torju check` shows those that were
-  found. If Torju starts later, it also goes by the name of the process, so it can guard such a web server
-  from then on, until that restarts. Naming its unit guards it in both cases.
+  found. When Torju looks for running processes, it also goes by the name of the process. It does so when it
+  starts, when the configuration or the installed web servers change, and after events were lost. So it can guard such a web
+  server from then on, until that restarts. Naming its unit guards it in both cases.
+- For the same reason, any other program whose process has the name of a web server or PHP, such as `nginx` or
+  `php-fpm`, can be guarded then, with everything it starts. The name alone decides, and a process can choose it.
 - Instances of a template, such as `app@NAME.service`, have to be named one by one. If their names are
   not known in advance, as with `Accept=yes` in a socket, they cannot be guarded.
 - An attacker can have replaced the main process of a named service with systemd before Torju starts.
@@ -138,7 +141,7 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
 
 - Programs with a path longer than 4096 bytes, or more than 128 directories deep, count as
   programs whose place is unknown.
-- An event has room for about 1000 bytes of a path and 32 names. If the path is longer, `path` contains only its
+- An event has room for 32 names and at least 768 bytes of a path. If the path is longer, `path` contains only its
   end, and `path_truncated` is `true`. The log then does not say how to allow the program, because
   that needs the whole path.
 - If the kernel has no memory left to follow a new thread or process of a guarded service, or the table for

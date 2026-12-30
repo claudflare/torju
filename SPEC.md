@@ -97,7 +97,7 @@ the same modes and commands.
 
 | Mode | Used for | Effect |
 | --- | --- | --- |
-| `learn` | Default for units found by their port | Nothing is blocked. Reports what `enforce` would block |
+| `learn` | Default for units found by their port | Nothing is blocked, with [one exception](#what-learn-can-refuse). Reports what `enforce` would block |
 | `basic` | Default for web servers and PHP | Blocks the obvious, reports the rest |
 | `enforce` | Chosen by the admin | Blocks everything that is not allowed |
 | `off` | Chosen by the admin; default for `sshd` and container runtimes | Not guarded |
@@ -137,9 +137,9 @@ the same modes and commands.
   log. Blocks are always reported.
 - Every block is explained, with the exact command that allows it where one exists. There is none for
   programs in memory and for mounts: only `learn` or `off` lift those, and the message says so. There is none either
-  if the path is too long for the event (more than 32 names, or about 1000 bytes): only its end is known then, and
+  if the path is too long for the event (more than 32 names, or 768 bytes, sometimes up to 1000): only its end is known then, and
   advice with that would be wrong.
-- **In every mode, also in `learn`, a guarded service cannot create a thread or process that Torju cannot follow**, for
+- <a id="what-learn-can-refuse"></a>**In every mode, also in `learn`, a guarded service cannot create a thread or process that Torju cannot follow**, for
   example without memory for its mark. This fails with `EAGAIN`, as with any other limit on processes. Otherwise, the new
   one would not be guarded.
 - **Everything that is blocked fails with `EACCES`** ("Permission denied"): programs, changes to files, and mounts.
@@ -184,8 +184,9 @@ A guarded process stays guarded for as long as it runs, with everything it start
   guarded, with everything below it: a hacked PHP gains nothing from an `sshd` of its own.
 - **A web server in an unusual directory is not recognised when it starts**, because its path is not in the built-in
   list. When Torju starts, it also goes by the name of the process: the path of one with another root directory cannot be
-  compared. So a web server in an unusual directory can be guarded after a restart of Torju, until it is
-  restarted itself. Naming the unit guards it in both cases.
+  compared. It does the same when it looks for running processes later, for example after events were lost. So a web
+  server in an unusual directory can be guarded from then on, until it is restarted itself, and so can any other program
+  that has the name of a web server. Naming the unit guards it in both cases.
 - PID 1 and processes in a container are never guarded, also if systemd runs in the container. A unit with
   `PrivatePIDs=yes` is not a container, see [Containers](#tell-containers-from-units).
 - For 3 and 4: listeners in a user session or below `user@.service` are not guarded, only counted in
@@ -227,6 +228,8 @@ torju: not allowed: user "app" can change /srv/app/node_modules
 - **A program that Torju cannot protect in this way is not allowed**, for example if there are too many directories
   above all allowed programs. The log and `torju check` say why. The exception is a kernel that
   [refuses the programs for files](#persistence-files).
+- **If there is not enough room, programs that are in use come first.** While a policy changes, those of the old and the
+  new one are protected together. What both allow keeps its protection and can always start.
 
 ### Persistence files
 
@@ -491,7 +494,8 @@ The agent asks at these moments, and not regularly:
   covered, except below FUSE, which it recognises by the name of the filesystem type: `fuse` or `fuseblk`.
 - **A change applies as a whole.** The agent prepares the rules of all services under new policy numbers, and only
   then switches each service, with one update of a map. If preparing fails for one, none is switched. If a switch fails,
-  those before it are switched back. The old rules are removed when no check can still use them.
+  those before it are switched back. The old rules are removed when no check can still use them. This is about programs:
+  for a change of a file, the mode is read again at the end, see [Persistence files](#persistence-files).
 - Links and directories on the way can change, as with `update-alternatives` or a `current` link to a new release.
   The agent notices this with inotify. Until then, the program is blocked, which must take well under the
   current two seconds.
@@ -508,7 +512,11 @@ The configuration and the copy are written to a temporary file in the same direc
 `fsync` of the directory. The agent reads them once they are closed or renamed into place, not while they are written.
 A read lease shows whether someone has the file open for writing. Without leases, as on some network filesystems, it is
 complete after two seconds without a change. If someone is writing it while Torju starts, the copy applies until they are
-done.
+done. The same goes for a file without a lease that was changed less than two seconds before.
+
+### Search for running processes
+
+If this search fails, the log and `torju check` say so, and the agent repeats it every 10 seconds until it works.
 
 ### Lost events
 
@@ -522,7 +530,8 @@ be guarded when it started. So if events are lost, the agent looks at all runnin
   generation of its inode) and the file name. The number and generation tell a new directory from an old one
   at the same address. This belongs to 0.4, because reports are sent once from then on.
 - An entry is only added if its event could be sent. If there is no room, every start is reported, within
-  the limit for events.
+  the limit for events. That limit also applies to names of 63 bytes or more, which cannot be remembered. It does not hold
+  back any report that is only sent once.
 - 0.5 adds how often each was seen, and the agent keeps the results in `/var/lib/torju`. The map has a fixed size and
   nothing is pushed out. If it is full or events were lost, the list of that service is incomplete: `status` and
   `enforce` say so, and `--yes` refuses.
@@ -607,10 +616,12 @@ shell must now **run**.
 | The configuration is written slowly and stays open for more than a minute, during `daemon-reload` and at the start | The old policy stays until it is closed | 0.4 |
 | systemd does not answer once, and then only a question about other units | It is asked again about everything. The alias is resolved and the copy written | 0.4 |
 | Allowed program that cannot be protected: too many directories; no room in the kernel | Denied, with a reason. Works once there is room | 0.4 |
-| The event about a process that could not be guarded is lost | Guarded after a scan | 0.4 |
+| Two configurations that fit, but not together, while a service starts and changes a program that both allow | Each start works, no change does | 0.4 |
+| The event about a process that could not be guarded is lost; the search for running processes fails | Guarded after a scan; it is repeated | 0.4 |
+| The configuration was written less than two seconds ago, on a filesystem without leases, when Torju starts | The copy applies first, then the file | 0.4 |
 | The kernel refuses the programs for files | The rest works. The log and `check` say so | 0.4 |
-| Two programs whose names differ only after 63 bytes | Both are reported | 0.4 |
-| Blocked program more than 32 directories deep | Explained, without advice | 0.4 |
+| Two programs whose names differ only after 63 bytes; thousands of reports about such names | Both are reported; other reports still come | 0.4 |
+| Path of 32 names, and of 33; blocked program with a longer one | Whole, and cut; explained, without advice | 0.4 |
 | Agent killed at random moments during a change | File and copy are complete. After the restart, every process of an enforced unit is guarded again, detached children included | 0.4 |
 | `UNITS` or `SEEN` is full; units come and go, with a detached process left over | Guarded and reported; no number is used twice | 0.4 |
 | Listener on TCP, UDP, loopback, with socket activation, with many threads | Guarded | 0.5 |
@@ -676,7 +687,9 @@ same run.
 ### Correct
 
 - [ ] All scenarios pass on all supported kernels and versions of systemd.
-- [ ] WordPress and one Node.js application run for a week, enforced, without a false positive.
+- [ ] WordPress and one Node.js application run enforced for a week. 0.4.0 is released on day 3 if nothing was blocked
+      unexpectedly by then and every kind of planned work has run at least once: reloads, restarts, updates and a reboot.
+      What the rest of the week finds goes into 0.4.1.
 
 ## Documentation
 
@@ -744,7 +757,9 @@ Not tried: RHEL 10, Podman on RHEL, and loading the eBPF programs in the sandbox
   before it was read. A chain of processes that only start the next one can still be missed each time, without a
   warning, because processes end all the time on a busy machine. In a named unit, the kernel side could mark each new
   process while the agent looks.
-- **What the agent could not find completely** is reported, but not looked for again until something else causes a scan.
+- **What the agent could not find completely** is reported, but not looked for again until something else causes a scan. This
+  is different from a search that fails, which is repeated: here, the search has reached a limit, because new processes
+  kept appearing or the table of threads is full. Whoever causes that could make the agent search all the time.
 
 RHEL 9 and 10 are installed from the archive today. An RPM would fit "simple" better, but
 is not planned here.
