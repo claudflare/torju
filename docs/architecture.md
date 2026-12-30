@@ -225,7 +225,8 @@ deploy with git, and would not stop an attacker from renaming a directory to `.s
 `file_open` runs for every file that any program opens. It first checks whether the
 file is new or opened for writing, then whether a service does it, and only then looks at
 the names. If a
-kernel refuses them, the agent reports this and the other protections still work.
+kernel refuses them, the agent reports this, also in `torju check`, and the limits on programs still apply. No
+program can be protected from changes then, but allowing none would stop every enforced service.
 
 Most of these hooks do not receive a path. The program sends the names it finds up
 to the root of the filesystem, and the agent looks up where that is mounted.
@@ -269,7 +270,13 @@ the section of an enforced service is gone and an unknown name is new, that is p
 and the file is rejected.
 
 A program that cannot be allowed, or a protected file that cannot be looked up, is reported,
-and everything else applies.
+and everything else applies. If a program cannot be protected, for example because the table for that is
+full, it is not allowed either: a service that runs as root could replace it.
+
+Someone can still be writing the file when the agent reads it, and its first part can be valid. So the agent
+asks for a read lease (`F_SETLEASE`), which the kernel only grants if nobody has the file open for writing.
+If the filesystem has no leases, the file counts as complete after two seconds without a change. At the
+start, the last valid copy is used until the file is closed.
 
 ### Events
 
@@ -278,6 +285,7 @@ The kernel side remembers this in `SEEN`, and only if the event could be sent.
 
 A separate thread writes the output, so that a stalled log reader cannot block
 the agent. The agent handles events and asks systemd in the same thread. If more than about 900 events arrive
-during such a question, the others are lost, counted and logged. Anyone can cause events, so
+during such a question, the others are lost, counted and logged. One of them can have said that a process
+could not be guarded, so the agent then looks at all running processes again, at most every 10 seconds. Anyone can cause events, so
 there is also a limit for each rule and user, and the
 agent logs how many it has left out.

@@ -136,7 +136,12 @@ the same modes and commands.
 - **Reports are sent once** for each service and program, so that a busy site does not fill the
   log. Blocks are always reported.
 - Every block is explained, with the exact command that allows it where one exists. There is none for
-  programs in memory and for mounts: only `learn` or `off` lift those, and the message says so.
+  programs in memory and for mounts: only `learn` or `off` lift those, and the message says so. There is none either
+  if the path is too long for the event (more than 32 names, or about 1000 bytes): only its end is known then, and
+  advice with that would be wrong.
+- **In every mode, also in `learn`, a guarded service cannot create a thread or process that Torju cannot follow**, for
+  example without memory for its mark. This fails with `EAGAIN`, as with any other limit on processes. Otherwise, the new
+  one would not be guarded.
 - **Everything that is blocked fails with `EACCES`** ("Permission denied"): programs, changes to files, and mounts.
   Until 0.3.1 it was `EPERM` ("Operation not permitted"). Node.js throws that as an exception where no application
   expects one, when it starts a program, but reports `EACCES` as a normal error. SELinux and AppArmor use `EACCES`
@@ -177,6 +182,10 @@ A guarded process stays guarded for as long as it runs, with everything it start
     without one like `Type=oneshot`, can get there.
 - `sshd` and container runtimes are recognised by their program. If a guarded process starts one, it stays
   guarded, with everything below it: a hacked PHP gains nothing from an `sshd` of its own.
+- **A web server in an unusual directory is not recognised when it starts**, because its path is not in the built-in
+  list. When Torju starts, it also goes by the name of the process: the path of one with another root directory cannot be
+  compared. So a web server in an unusual directory can be guarded after a restart of Torju, until it is
+  restarted itself. Naming the unit guards it in both cases.
 - PID 1 and processes in a container are never guarded, also if systemd runs in the container. A unit with
   `PrivatePIDs=yes` is not a container, see [Containers](#tell-containers-from-units).
 - For 3 and 4: listeners in a user session or below `user@.service` are not guarded, only counted in
@@ -215,11 +224,20 @@ torju: not allowed: user "app" can change /srv/app/node_modules
 - `torju allow` refuses a file name of 63 bytes or more, which could not be matched exactly, and says why.
 - Guarded services cannot change, truncate or replace allowed programs, or change their owner or mode, even
   as root. They can delete them, but not put something else in their place.
+- **A program that Torju cannot protect in this way is not allowed**, for example if there are too many directories
+  above all allowed programs. The log and `torju check` say why. The exception is a kernel that
+  [refuses the programs for files](#persistence-files).
 
 ### Persistence files
 
 - Today's `files` list, unchanged, built in, plus `/var/lib/torju`.
 - `allow-write` lets a service change some of them. **It never allows mounting.**
+- **Removing something from `allow-write` does not affect files that the service has open.** It must be restarted.
+- **While a policy is changed, one check can use the old rules with the new mode**, and refuse a write that both
+  the old and the new policy allow. It never allows what both refuse.
+- **If the kernel refuses the eBPF programs for files, Torju runs without the protection of files and against mounts.**
+  Allowed programs can then be replaced too, but still start: refusing all of them would stop every enforced service.
+  The log, `torju check` and `torju status` say so.
 - In `/etc/torju` and `/var/lib/torju`, guarded services cannot delete or truncate anything either. Without
   this, an enforced service that runs as root could lift its own restrictions.
 
@@ -316,7 +334,7 @@ The file is the only source of truth. What happens if something is wrong with it
 | Any other section of an enforced service is gone, also while Torju was stopped | Applies it, and warns clearly |
 | The file is rejected, cannot be read or is missing, on a change or at the start | Uses the last valid copy, or the built-in defaults if there is none. Warns, and says which of the two |
 | Unknown service | Accepts the file, warns, and suggests a close name: "ngnix": did you mean "nginx"? |
-| Missing or unsafe allowed program | Goes on enforcing, refuses that program, and says why |
+| Missing or unsafe allowed program, or one that cannot be protected | Goes on enforcing, refuses that program, and says why |
 
 - The last valid copy is in `/var/lib/torju`. It is written after the kernel uses the file, and contains the
   real names of the units. It never wins over a valid file.
@@ -342,6 +360,9 @@ They appear in the log, once for each reason, and in `check`, `status` and `enfo
   systemd, nginx, Apache and PHP-FPM run as root, and only their own processes change to another user.
 - **An alias can be missing.** On Ubuntu 24.04, `sshd.service` only exists once `ssh.service` is enabled. Until then,
   it is an unknown service, with the warning for that. The agent resolves it once it appears.
+- **The kernel refuses the eBPF programs for files**, so files are not protected and mounts are not refused.
+- **A program keeps the configuration open for writing** for more than a minute, so what is in it does not apply yet.
+  Only in the log.
 - Everything that the table above warns about.
 
 ### Events
@@ -485,6 +506,15 @@ The agent asks at these moments, and not regularly:
 
 The configuration and the copy are written to a temporary file in the same directory, then `fsync`, `rename`, and
 `fsync` of the directory. The agent reads them once they are closed or renamed into place, not while they are written.
+A read lease shows whether someone has the file open for writing. Without leases, as on some network filesystems, it is
+complete after two seconds without a change. If someone is writing it while Torju starts, the copy applies until they are
+done.
+
+### Lost events
+
+What the kernel side decides does not depend on events. But an event also tells the agent about a process that could not
+be guarded when it started. So if events are lost, the agent looks at all running processes again, at most every
+10 seconds, and the log says so.
 
 ### Learning
 
@@ -573,6 +603,14 @@ shell must now **run**.
 | `ExecStart=` changes, then `daemon-reload`; units start and stop; nothing happens | systemd is asked once, with the new answer; only for new and named units; never | 0.4 |
 | Blocked program, file change and mount | Each fails with `EACCES`. In Node.js, the error reaches the callback | 0.4 |
 | Policy switched hundreds of times while programs start; preparing fails for the last of several services | No wrong answer; none is switched | 0.4 |
+| A web server with `off` is running, and its section is removed; a named service is running, and its rules can only be applied later | Guarded at once | 0.4 |
+| The configuration is written slowly and stays open for more than a minute, during `daemon-reload` and at the start | The old policy stays until it is closed | 0.4 |
+| systemd does not answer once, and then only a question about other units | It is asked again about everything. The alias is resolved and the copy written | 0.4 |
+| Allowed program that cannot be protected: too many directories; no room in the kernel | Denied, with a reason. Works once there is room | 0.4 |
+| The event about a process that could not be guarded is lost | Guarded after a scan | 0.4 |
+| The kernel refuses the programs for files | The rest works. The log and `check` say so | 0.4 |
+| Two programs whose names differ only after 63 bytes | Both are reported | 0.4 |
+| Blocked program more than 32 directories deep | Explained, without advice | 0.4 |
 | Agent killed at random moments during a change | File and copy are complete. After the restart, every process of an enforced unit is guarded again, detached children included | 0.4 |
 | `UNITS` or `SEEN` is full; units come and go, with a detached process left over | Guarded and reported; no number is used twice | 0.4 |
 | Listener on TCP, UDP, loopback, with socket activation, with many threads | Guarded | 0.5 |

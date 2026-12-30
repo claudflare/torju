@@ -66,8 +66,9 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   running are not guarded until they restart. The agent logs this. To avoid
   it, run `sudo systemctl edit torju` and add that group, so that updates keep it:
   `[Service]`, then `SupplementaryGroups=` with its name on the next line.
-- A web server in an unusual directory is not recognised. `torju check` shows those that were
-  found. Naming its unit guards it.
+- A web server in an unusual directory is not recognised when it starts. `torju check` shows those that were
+  found. If Torju starts later, it also goes by the name of the process, so it can guard such a web server
+  from then on, until that restarts. Naming its unit guards it in both cases.
 - Instances of a template, such as `app@NAME.service`, have to be named one by one. If their names are
   not known in advance, as with `Accept=yes` in a socket, they cannot be guarded.
 - An attacker can have replaced the main process of a named service with systemd before Torju starts.
@@ -114,6 +115,14 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
 
 ### Protected files
 
+- **If the kernel refuses the eBPF programs for files, services can change protected files, replace the programs
+  that they may start, and mount filesystems.** What they may start is still limited, so `allow` applies as before.
+  The log and `torju check` say so. No supported kernel is known to refuse them.
+- What a service has already opened for writing stays open. So after something was removed from `allow-write`,
+  or a file became protected in another way, restart the service.
+- While a change of the configuration is applied, a check that has just begun can use the old rules with the
+  new mode. It can then refuse a change to a file that both the old and the new configuration allow. This
+  only concerns that one check, and never allows what both refuse.
 - A service that has the permission can still delete or empty protected files, or change who
   may write to them. It cannot delete or empty the files of Torju, or change their owner or mode. It can
   delete an allowed program, but not put something else in its place.
@@ -128,18 +137,25 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
 ### Everything else
 
 - Programs with a path longer than 4096 bytes, or more than 128 directories deep, count as
-  programs whose place is unknown. For paths that are too long, `path` is empty in the event.
+  programs whose place is unknown.
+- An event has room for about 1000 bytes of a path and 32 names. If the path is longer, `path` contains only its
+  end, and `path_truncated` is `true`. The log then does not say how to allow the program, because
+  that needs the whole path.
+- If the kernel has no memory left to follow a new thread or process of a guarded service, or the table for
+  them is full, creating it fails with `EAGAIN`, also in `learn`. Otherwise it would not be guarded.
 - Before version 6.2, the kernel allows an operation without a check if the same check is
   interrupted on the same processor. This only happens if the kernel is fully
   preemptible: `linux-lowlatency`, real-time kernels, or `preempt=full`. Under heavy
   load, some blocked programs then run. Version 6.1.54 also has the fix. Torju logs a
   warning at the start, and cannot prevent this.
 - What is only reported is reported once for each service and program, until the agent starts
-  again. After 1000 events with the same rule and user within 30 seconds, the others are only
+  again. Programs and files with a name of 63 bytes or more are reported every time. After 1000 events with the same rule and user within 30 seconds, the others are only
   counted. An attacker can hide which program they started among many events of the
   same rule, but not that something happened.
 - Events can be lost if very many arrive while the agent is busy, for example while it asks
-  systemd. The log says how many. Blocking does not depend on them.
+  systemd. The log says how many. What is guarded stays guarded, and is still blocked. But an event can also say that a
+  process could not be guarded when it started. So Torju looks for such processes after a loss, at most every 10
+  seconds, and until then they are not guarded.
 - If a service changes a file on a filesystem that the host cannot see, `path` in
   the event starts at the root of that filesystem. It can look like a path of the host,
   such as `/etc/passwd`.
