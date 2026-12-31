@@ -54,14 +54,13 @@ service, you [choose the mode](#configuration):
 | Change a file that would let an attacker come back: SSH keys, cron jobs, systemd units, accounts, `sudo` rules and [others](torju/src/files.rs). Mount a filesystem, which could contain such files | `service-files` | **blocked** | **blocked** |
 
 So in `basic`, a reverse shell or a downloaded script is only reported: many sites need a
-shell, for `mail()` in PHP or for `exec()` in PHP and Node.js. [`enforce`](#configuration) blocks
-them.
+shell to send mail or to run a command. [`enforce`](#configuration) blocks them.
 
-The [tests](tests/vm/php.sh) run commands like those reported after PHP2Shell
-(CVE-2026-109618 and CVE-2026-109619) from PHP pages, with PHP-FPM and with
-Apache. They do not run the exploit. Torju limits what an attacker can start and change, but
-code that runs inside the service itself, such as a web shell in PHP, can still read files and
-change those of the site. Install the updates too.
+The [tests](tests/vm/php.sh) run commands like those reported after a real attack, but not the
+exploit itself.
+
+Torju limits what an attacker can start and change, but code that runs inside the service itself,
+such as a web shell, can still read files and change those of the site. Install the updates too.
 
 ## Requirements
 
@@ -141,16 +140,17 @@ a [configuration](#configuration) of your own. The old one is not used any more.
 
 ### Check that it works
 
-This copy of `bash` has a name that counts as PHP. Without Torju, it can start `curl`:
+This copy of `bash` has the name of a web server, Caddy. Without Torju, it can start `curl`. If you
+have a real `/usr/local/sbin/caddy`, do not run this, because it would be replaced:
 
 ```console
-$ sudo cp /bin/bash /usr/local/sbin/php-fpm-test
-$ /usr/local/sbin/php-fpm-test -c 'curl --version'
-/usr/local/sbin/php-fpm-test: line 1: /usr/bin/curl: Permission denied
+$ sudo cp /bin/bash /usr/local/sbin/caddy
+$ /usr/local/sbin/caddy -c 'curl --version'
+/usr/local/sbin/caddy: line 1: /usr/bin/curl: Permission denied
 $ sudo journalctl -u torju -o cat -n 2
 torju: a web server or PHP was not allowed to start /usr/bin/curl (service-tools). It is in no unit, so nothing can be allowed for it
-{"time":"2026-12-30T09:30:00.000Z","event":"exec","action":"block","rule":"service-tools","service":null,"mode":"basic","path":"/usr/bin/curl","path_truncated":false,"pid":4242,"comm":"php-fpm-test","ppid":4200,"parent_comm":"bash","uid":1000,"gid":1000}
-$ sudo rm /usr/local/sbin/php-fpm-test
+{"time":"2026-12-31T20:07:27.067Z","event":"exec","action":"block","rule":"service-tools","service":null,"mode":"basic","path":"/usr/bin/curl","path_truncated":false,"pid":307,"comm":"caddy","ppid":306,"parent_comm":"bash","uid":1000,"gid":1000}
+$ sudo rm /usr/local/sbin/caddy
 ```
 
 `sudo torju check` shows which web servers and PHP versions Torju has found.
