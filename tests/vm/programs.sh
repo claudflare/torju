@@ -23,6 +23,22 @@ allow() {
     configure <<<"$(printf '[service.app]\nmode = "enforce"\nallow = [%s]\n[service.other]\nmode = "enforce"' "$list")"
     sleep 0.3
 }
+# Waits until something works after a change, which the agent has to notice first. Even replacing one
+# link is several changes, and the agent makes a pause between them, of up to 0.5 s. In this VM, it
+# takes much longer than on a disk to look up the built-in lists.
+# Usage: soon_allowed NAME COMMAND...
+soon_allowed() {
+    local name=$1 since took
+    shift
+    since=$(date +%s%N)
+    until "$@" >/dev/null 2>&1; do
+        [ $(($(date +%s%N) - since)) -lt 5000000000 ] || break
+        sleep 0.01
+    done
+    took=$((($(date +%s%N) - since) / 1000000))
+    echo "      blocked for $took ms"
+    allowed "$name" [ $took -lt 1000 ]
+}
 tool=/opt/tools/bin/convert
 mkdir -p ${tool%/*}
 new_tool() { cp /usr/bin/true $tool.new && mv $tool.new $tool; }
@@ -227,21 +243,11 @@ allow /opt/current/run
 allowed "allowed program behind a link" app /opt/current/run
 sleep 1.5 # What came before is over.
 ln -sfn release-2 /opt/current
-sleep 0.2
-allowed "after 0.2 s with another target" app /opt/current/run
+soon_allowed "another target, within a second" app /opt/current/run
 denied "its old target" app /opt/release-1/run
 # The same as root does it with a directory.
 mv /opt/release-2 /opt/release-3; mkdir /opt/release-2; cp /usr/bin/true /opt/release-2/run
-# These are several changes, and the agent makes a pause between them. In this VM, it takes
-# much longer than on a disk to look up the built-in lists.
-since=$(date +%s%N)
-until app /opt/current/run 2>/dev/null; do
-    [ $(($(date +%s%N) - since)) -lt 5000000000 ] || break
-    sleep 0.01
-done
-took=$((($(date +%s%N) - since) / 1000000))
-echo "      blocked for $took ms"
-allowed "directory that was replaced, within a second" [ $took -lt 1000 ]
+soon_allowed "directory that was replaced, within a second" app /opt/current/run
 
 echo "== replaced all the time, while a service starts it"
 allow $tool
