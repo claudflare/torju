@@ -81,8 +81,11 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   round, if systemd really takes that long to start a service, its command is checked like any
   other. The log says so if it is blocked.
 - A service that was running before Torju can hide from it with a chain of processes that only start the
-  next one, or in a control group with a path of more than 4096 bytes. Torju warns about the second, and if new
-  threads keep appearing, but not always about the first. Restarting the service after Torju has started closes this.
+  next one, if they are faster than Torju can read them. In a test on Linux 5.15 with systemd 249, Torju found
+  the chains with `fork` in all 111 starts. It missed at least one in 14 of 105 starts when they used `clone` with shared
+  memory, and warned in only 2 of these 14.
+- Such a service can also hide in a control group with a path of more than 4096 bytes. Torju warns about that, and
+  if new threads keep appearing. Restarting the service after Torju has started closes this and the one above.
 - Whoever can create processes very quickly can keep systemd so busy that it starts Torju late, or not
   at all until that ends. With many threads that come and go, they can also delay the start of Torju itself by some
   seconds. Without Torju, nothing is guarded.
@@ -105,7 +108,8 @@ Only in `basic`, the default for web servers and PHP. `enforce` closes these:
   it belonged to them, before `chown root`, can still change it. Install programs as root
   instead.
 - After a link or directory on the way to an allowed program has changed, the new program is blocked
-  until the agent has noticed. This usually takes a few milliseconds, and longer while many files
+  until the agent has noticed. This usually takes a few milliseconds, up to about half a second if there are
+  several changes in a row, as when a link is replaced, and longer while many files
   change, for example during an upgrade of the system.
 - A program is allowed by its place on the host. If a service has another root directory
   (`RootDirectory=`) and its own program comes from elsewhere through `BindPaths=`, the
