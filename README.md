@@ -5,19 +5,22 @@
   </picture>
 </h1>
 
-Torju stops what an attacker does **after** breaking into a service of your Linux server. It
-is written in Rust with [aya](https://aya-rs.dev) and eBPF. *Torju* is Finnish for "repel!"
-and is pronounced "TOR-yoo".
+Torju stops what an attacker does **after** breaking into a service of your Linux server, such
+as a website on PHP or Node.js. It is written in Rust with [aya](https://aya-rs.dev) and eBPF.
+*Torju* is Finnish for "repel!" and is pronounced "TOR-yoo".
 
 ![An attacker downloads and runs a bot through a vulnerable PHP page. With Torju, both wget and the bot are blocked.](docs/demo/demo.gif)
 
-Someone gets in through a PHP page, and wants to download their bot and run it. With Torju,
-they can do neither. The kernel refuses before the program starts, rather than killing it
-afterwards. The [recording](docs/demo/guest.sh) runs in a disposable VM. The page stands in
-for an exploit such as PHP2Shell, and the bot is harmless.
+Someone gets in through a website, and wants to download their bot and run it. If Torju guards
+the service behind it, they can do neither. The kernel refuses before the program starts, rather
+than killing it afterwards. The [recording](docs/demo/guest.sh) runs in a disposable VM. Its
+website is a PHP page that stands in for an exploit such as PHP2Shell, and the bot is harmless.
 
-- **Web servers and PHP are guarded at once**, without any configuration.
-- **Any other systemd service** can be guarded too, and limited to the programs that it needs.
+- **Web servers, such as nginx and Apache, and PHP are guarded at once**, without any
+  configuration.
+- **Node.js, Java, Python, Ruby, Go and others**: any application that runs as a systemd service,
+  such as an Express or Next.js server, is guarded once you
+  [name its service](#a-nodejs-application). You can also limit it to the programs that it needs.
 - **Everything else is left alone**: your shell, installers, builds, cron jobs.
 - **Containers are not guarded**, and neither is a web server inside one.
 
@@ -26,11 +29,19 @@ for an exploit such as PHP2Shell, and the bot is harmless.
 > [known ways around it](docs/threat-model.md). Do not rely on it as your only
 > protection, and try it on a test machine first.
 
+## Which sites
+
+A PHP site is guarded as soon as Torju is installed. A static site, such as a built React app, is
+only files that nginx or Apache serves, and both are guarded. A site with a server of its own,
+such as Express or Next.js, is a separate service, even if nginx passes the requests on to it: nginx
+is guarded at once, but the application only once you name it. Finding services by their open port
+is planned for version 0.5.
+
 ## What it does
 
 Torju follows a service with everything it starts, directly or not, even if that detaches
-itself. This is what happens to web servers and PHP after the installation, in the mode
-`basic`, and to a service for which you choose `enforce`:
+itself. Web servers and PHP are in the mode `basic` after the installation. For any other
+service, you [choose the mode](#configuration):
 
 | What the service, or anything it started, tries | Rule | `basic` | `enforce` |
 | --- | --- | --- | --- |
@@ -42,14 +53,14 @@ itself. This is what happens to web servers and PHP after the installation, in t
 | Start any other program that you have not allowed | `not-allowed` | reported | **blocked** |
 | Change a file that would let an attacker come back: SSH keys, cron jobs, systemd units, accounts, `sudo` rules and [others](torju/src/files.rs). Mount a filesystem, which could contain such files | `service-files` | **blocked** | **blocked** |
 
-So by default, a reverse shell or a downloaded script is only reported: many sites need a
-shell for `mail()` or `exec()`. [`enforce`](#configuration) blocks them.
+So in `basic`, a reverse shell or a downloaded script is only reported: many sites need a
+shell to send mail or to run a command. [`enforce`](#configuration) blocks them.
 
-The [tests](tests/vm/php.sh) run commands like those reported after PHP2Shell
-(CVE-2026-109618 and CVE-2026-109619) from PHP pages, with PHP-FPM and with
-Apache. They do not run the exploit. Torju limits what an attacker can start and change, but
-code that runs inside PHP, such as a web shell, can still read files and change those of the
-site. Install the updates too.
+The [tests](tests/vm/php.sh) run commands like those reported after a real attack, but not the
+exploit itself.
+
+Torju limits what an attacker can start and change, but code that runs inside the service itself,
+such as a web shell, can still read files and change those of the site. Install the updates too.
 
 ## Requirements
 
@@ -129,16 +140,17 @@ a [configuration](#configuration) of your own. The old one is not used any more.
 
 ### Check that it works
 
-This copy of `bash` has a name that counts as PHP. Without Torju, it can start `curl`:
+This copy of `bash` has the name of a web server, Caddy. Without Torju, it can start `curl`. If you
+have a real `/usr/local/sbin/caddy`, do not run this, because it would be replaced:
 
 ```console
-$ sudo cp /bin/bash /usr/local/sbin/php-fpm-test
-$ /usr/local/sbin/php-fpm-test -c 'curl --version'
-/usr/local/sbin/php-fpm-test: line 1: /usr/bin/curl: Permission denied
+$ sudo cp /bin/bash /usr/local/sbin/caddy
+$ /usr/local/sbin/caddy -c 'curl --version'
+/usr/local/sbin/caddy: line 1: /usr/bin/curl: Permission denied
 $ sudo journalctl -u torju -o cat -n 2
 torju: a web server or PHP was not allowed to start /usr/bin/curl (service-tools). It is in no unit, so nothing can be allowed for it
-{"time":"2026-12-30T09:30:00.000Z","event":"exec","action":"block","rule":"service-tools","service":null,"mode":"basic","path":"/usr/bin/curl","path_truncated":false,"pid":4242,"comm":"php-fpm-test","ppid":4200,"parent_comm":"bash","uid":1000,"gid":1000}
-$ sudo rm /usr/local/sbin/php-fpm-test
+{"time":"2026-12-31T20:07:27.067Z","event":"exec","action":"block","rule":"service-tools","service":null,"mode":"basic","path":"/usr/bin/curl","path_truncated":false,"pid":307,"comm":"caddy","ppid":306,"parent_comm":"bash","uid":1000,"gid":1000}
+$ sudo rm /usr/local/sbin/caddy
 ```
 
 `sudo torju check` shows which web servers and PHP versions Torju has found.
@@ -174,8 +186,9 @@ sudo systemctl enable --now torju
 
 ## Configuration
 
-Torju needs none for web servers and PHP. To guard more, or to allow something, name the
-systemd service in `/etc/torju/config.toml`:
+Torju needs none for web servers and PHP. To guard another service, such as
+[an application on Node.js](#a-nodejs-application), Java, Python, Ruby or Go, or to allow something,
+name the systemd service in `/etc/torju/config.toml`:
 
 ```toml
 [service."php8.4-fpm"]
@@ -195,13 +208,51 @@ allow-write = ["/etc/cron.d/"]
 
 There is nothing else to set. A named service is guarded from its start. What systemd itself
 starts for it always runs, and the program in `ExecStart=` may start itself again, unless it is a
-shell or a download tool.
+shell or a download tool. SSH, user sessions and container runtimes are never guarded, even if you
+name them.
 
 Changes apply at once, and the log says if something is wrong. A file with an error is not used:
 the last valid configuration stays. `sudo torju check FILE` checks a file before you
 install it.
 
-**To limit a service to what it needs:**
+### A Node.js application
+
+This is the same for Express, Next.js and any other server on Node.js. Here, systemd runs it as
+`myapp.service`:
+
+```ini
+[Service]
+User=myapp
+WorkingDirectory=/srv/myapp
+ExecStart=/usr/bin/node server.js
+```
+
+Start with `basic`. It blocks download tools and programs in `/tmp`, for example, and reports what
+else the application starts:
+
+```toml
+[service.myapp]
+mode = "basic"
+```
+
+Once you know [what it needs](#limit-a-service-to-what-it-needs), change the section to `enforce`.
+This application converts videos, so it may start `ffmpeg`, and no other program. If yours starts
+none, leave `allow` out:
+
+```toml
+[service.myapp]
+mode = "enforce"
+allow = ["/usr/bin/ffmpeg"]
+```
+
+- `node` itself needs no entry, so the application can still use several processors. But an attacker
+  can start `node` too, [with any code](docs/threat-model.md#known-gaps).
+- Name `node` directly in `ExecStart=`, as above. With `npm start` there, `enforce` blocks `node`
+  until you allow it, and the shell that `npm` uses.
+
+For Java, Python, Ruby and Go, name the service in the same way.
+
+### Limit a service to what it needs
 
 1. Give it `mode = "basic"`, then restart and reload the service. Some programs only run then.
 2. Use it for some days. This shows what `enforce` would block, once for each program:
