@@ -13,8 +13,9 @@ source "$(dirname "$0")/lib.sh"
 php=$2
 server_kind=$3
 marks=/run/torju-marks
+fake_systemd
 
-for dir in /srv /usr/local/sbin /usr/local/bin $marks; do
+for dir in /srv /usr/local/bin $marks; do
     mkdir -p $dir
     mount -t tmpfs -o mode=755 tmpfs $dir
 done
@@ -39,7 +40,8 @@ EOF
 chown -R www-data /srv/www
 cat >/usr/local/sbin/fake-sendmail <<EOF
 #!/bin/sh
-cat >$marks/mail
+read -r line
+echo "\$line" >$marks/mail
 EOF
 chmod +x /usr/local/sbin/fake-sendmail
 # A static program that has the name of a network tool.
@@ -92,19 +94,22 @@ else
     request() { python3 "$here/fastcgi.py" "/srv/www/$1" "$2"; }
 fi
 cp "$program" /usr/local/sbin/
+unit php "${server[0]}"
 libraries=$(find "$php" -name '*.so*' -printf '%h\n' | sort -u | paste -sd:)
 in_shell() { request vulnerable.php "shell=$1"; }
 in_php() { request vulnerable.php "php=$1"; }
 
 start_php() {
     # Apache stops its whole process group, which must not include this script.
-    LD_LIBRARY_PATH=$libraries setsid "${server[@]}" >$work/server.log 2>&1 &
-    server_pid=$!
+    LD_LIBRARY_PATH=$libraries in_unit php setsid "${server[@]}" >$work/server.log 2>&1 &
     for _ in $(seq 100); do in_php 'echo "ready";' 2>/dev/null | grep -q ready && return; sleep 0.1; done
     echo "PHP did not start:"; cat $work/*.log
     exit 1
 }
-stop_php() { kill $server_pid; wait $server_pid; }
+stop_php() {
+    kill $(cat $groups/php.service/cgroup.procs)
+    for _ in $(seq 100); do [ -s $groups/php.service/cgroup.procs ] || return; sleep 0.1; done
+}
 
 # Whether an action creates the file `mark`. Without KVM, attacks can be slow. If one
 # succeeds after its check, `late_effects` notices it.
@@ -201,16 +206,16 @@ denied "SSH key" creates key ssh_key
 allowed "mail" creates mail send_mail
 allowed "administrators can use the same tools" wget -q $url/s -O /dev/null
 denied "late effects" late_effects
-logged "event for a tool" '"action":"block","rule":"service-tools","path":"[^"]*/wget".*"uid":33'
-logged "event for the SSH key" '"event":"write","action":"block","rule":"service-files","path":"/srv/www/.ssh/authorized_keys".*"uid":33'
+logged "event for a tool" '"action":"block","rule":"service-tools",.*"path":"[^"]*/wget".*"uid":33'
+logged "event for the SSH key" '"event":"write","action":"block","rule":"service-files",.*"path":"/srv/www/.ssh/authorized_keys".*"uid":33'
 logged "event for a shell" '"action":"alert","rule":"service-shells".*"comm":"(php-fpm|apache2)'
 stop
 stop_php
 reset
 
-echo "== shells blocked, PHP starts after the agent"
-printf '[builtin]\nservice-shells = "block"\n' >$work/config.toml
-start --config $work/config.toml
+echo "== enforced, PHP starts after the agent"
+configure <<<"$(printf '[service.php]\nmode = "enforce"')"
+start
 start_php
 check_tools denied
 denied "backdoor" creates backdoor backdoor
@@ -219,9 +224,24 @@ denied "reverse shell" creates reverse reverse_shell
 known_gap "web shell" creates webshell web_shell
 denied "command in the web shell" creates webshell-command true
 denied "late effects" late_effects
-logged "event for a tool" '"action":"block","rule":"service-tools","path":"/usr/bin/wget"'
+logged "event for a tool" '"action":"block","rule":"service-tools","service":"php","mode":"enforce","path":"/usr/bin/wget"'
+denied "mail, without its programs" creates mail send_mail
+copy_of_a_tool() { in_php "copy('/usr/bin/wget', '/srv/www/convert'); chmod('/srv/www/convert', 0755); proc_close(proc_open(['/srv/www/convert', '-q', '$url/nfs', '-O', '$marks/copy'], [], \$pipes));"; }
+denied "copy of a tool under another name" creates copy copy_of_a_tool
+own_program() { in_php "proc_close(proc_open(['${server[0]}', '-v'], [['file', '/dev/null', 'r'], ['file', '$marks/version', 'w'], ['file', '$marks/error', 'w']], \$pipes, null, ['LD_LIBRARY_PATH' => '$libraries']));"; }
+# PHP cannot read the libraries of that program here, and then it says so.
+started() { own_program >/dev/null 2>&1; [ -s $marks/version ] || grep -q 'shared libraries' $marks/error; }
+allowed "PHP starts its own program" started
 allowed "PHP still answers" creates page in_php "touch('$marks/page');"
 allowed "administrators can use shells" sh -c 'bash -c true'
+
+echo "== enforced, with a shell and sendmail"
+configure <<<"$(printf '[service.php]\nmode = "enforce"\nallow = ["/bin/sh", "/usr/local/sbin/fake-sendmail"]')"
+rm -f $marks/*
+allowed "mail" creates mail send_mail
+check_tools denied
+allowed "a shell does what it can do itself" creates builtin in_shell "echo >$marks/builtin"
+denied "program that it starts" creates touched in_shell "touch $marks/touched"
 stop
 stop_php
 

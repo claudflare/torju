@@ -5,75 +5,64 @@
   </picture>
 </h1>
 
-A light eBPF-based EDR for Linux servers that **blocks by default**, written in
-Rust with [aya](https://aya-rs.dev). *Torju* is Finnish for "repel!" and is
-pronounced "TOR-yoo".
-
-Many attacks on a server end the same way: the attacker exploits a service,
-drops a program in a temporary directory or in memory, and runs it. Torju
-refuses to run it. The decision is made inside the kernel, before the program
-starts, rather than by killing it afterwards.
+Torju stops what an attacker does **after** breaking into a service of your Linux server. It
+is written in Rust with [aya](https://aya-rs.dev) and eBPF. *Torju* is Finnish for "repel!"
+and is pronounced "TOR-yoo".
 
 ![An attacker downloads and runs a bot through a vulnerable PHP page. With Torju, both wget and the bot are blocked.](docs/demo/demo.gif)
 
-The [recording](docs/demo/guest.sh) runs in a disposable VM. The page stands in
+Someone gets in through a PHP page, and wants to download their bot and run it. With Torju,
+they can do neither. The kernel refuses before the program starts, rather than killing it
+afterwards. The [recording](docs/demo/guest.sh) runs in a disposable VM. The page stands in
 for an exploit such as PHP2Shell, and the bot is harmless.
+
+- **Web servers and PHP are guarded at once**, without any configuration.
+- **Any other systemd service** can be guarded too, and limited to the programs that it needs.
+- **Everything else is left alone**: your shell, installers, builds, cron jobs.
+- **Containers are not guarded**, and neither is a web server inside one.
 
 > [!WARNING]
 > Torju is at an early stage. It raises the cost of an attack, but there are
 > [known ways around it](docs/threat-model.md). Do not rely on it as your only
 > protection, and try it on a test machine first.
 
-## What it does today
+## What it does
 
-Without any configuration, Torju blocks and reports the programs and changes to
-sensitive files in this table:
+Torju follows a service with everything it starts, directly or not, even if that detaches
+itself. This is what happens to web servers and PHP after the installation, in the mode
+`basic`, and to a service for which you choose `enforce`:
 
-| Protection | Applies to |
-| --- | --- |
-| `world-writable-dirs` | Programs, and scripts started directly, in `/tmp`, `/var/tmp` and `/dev/shm` |
-| `memfd` | Programs that only exist in memory, except when started by root with one of the container runtimes in [`trusted-runtimes`](dist/config.toml) |
-| `unresolvable-path` | Programs whose location cannot be determined, such as paths over 4096 bytes |
-| `service-tools` | Download and network tools, such as `wget`, `curl` and `nc`, started by a web server or PHP |
-| `service-shells` | Shells and interpreters, such as `sh` and `python3`, started by a web server or PHP. **Only reported by default** |
-| `service-files` | Changes by a web server or PHP to files that would let an attacker come back: `authorized_keys`, cron jobs, systemd units, accounts, `sudo` rules and [others](dist/config.toml). Also mounting filesystems, which could contain such files |
+| What the service, or anything it started, tries | Rule | `basic` | `enforce` |
+| --- | --- | --- | --- |
+| Start a program in `/tmp`, `/var/tmp` or `/dev/shm` | `world-writable-dirs` | **blocked** | **blocked** |
+| Start a program that only exists in memory | `memfd` | **blocked** | **blocked** |
+| Start a program whose place cannot be determined | `unresolvable-path` | **blocked** | **blocked** |
+| Start a download or network tool, such as `wget`, `curl` or `nc`, or the dynamic loader | `service-tools` | **blocked** | **blocked** |
+| Start a shell or interpreter, such as `sh` or `python3` | `service-shells` | reported | **blocked** |
+| Start any other program that you have not allowed | `not-allowed` | reported | **blocked** |
+| Change a file that would let an attacker come back: SSH keys, cron jobs, systemd units, accounts, `sudo` rules and [others](torju/src/files.rs). Mount a filesystem, which could contain such files | `service-files` | **blocked** | **blocked** |
 
-The last three cover everything the service starts, directly or not, and leave
-administrators alone. By default, a reverse shell or a downloaded script is
-therefore only reported. Set `service-shells = "block"` to stop them, unless your
-sites use CGI scripts or the PHP functions `mail()`, `exec()`, `system()`,
-`shell_exec()`, `popen()` or `proc_open()`, which need a shell.
+So by default, a reverse shell or a downloaded script is only reported: many sites need a
+shell for `mail()` or `exec()`. [`enforce`](#configuration) blocks them.
 
 The [tests](tests/vm/php.sh) run commands like those reported after PHP2Shell
 (CVE-2026-109618 and CVE-2026-109619) from PHP pages, with PHP-FPM and with
-Apache. They do not run the exploit. Torju limits what an attacker can do next,
-but code that runs inside PHP, such as a web shell, can still read files and
-change those of the site. Install the updates too.
-
-Applications that run on **Node.js or Java** are followed in the same way, but
-what they start or change is only reported by default, unless a web server
-started them: many use such tools on purpose, and
-so do `npm` and other development tools. Set `service-apps = "block"` to treat
-them like web servers. Apart from changes to these files, code that runs inside the
-application itself is not affected.
-
-You can add rules for your own paths, and switch each protection to alert-only
-or off.
-
-Mounting `/tmp` with `noexec` is a good idea too. Torju adds coverage for
-programs in memory, exceptions for specific directories, protection of
-directories that are not separate filesystems, and a record of the attempts.
+Apache. They do not run the exploit. Torju limits what an attacker can start and change, but
+code that runs inside PHP, such as a web shell, can still read files and change those of the
+site. Install the updates too.
 
 ## Requirements
 
-- Linux with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The end-to-end
-  tests have passed on 6.1, 6.12, 6.18 and 7.4, on x86-64. Blocking was also checked
-  on the kernels of Ubuntu 22.04 (5.15) and AlmaLinux 9 (5.14). A kernel that is
-  older than 6.1.54 and fully preemptible, such as `linux-lowlatency`, can
-  [skip checks under load](docs/threat-model.md#limitations). Torju warns about it.
+- Debian 12 or 13, Ubuntu 22.04 or 24.04, or RHEL, AlmaLinux or Rocky Linux 9 or 10, on
+  x86-64. Others can work too, if they have systemd 249 or newer, glibc 2.34 or newer, and a
+  kernel with `CONFIG_BPF_LSM=y` and `CONFIG_DEBUG_INFO_BTF=y`. The tests run on Linux 5.14 (the
+  kernel of AlmaLinux 9), 5.15, 6.1, 6.8, 6.12, 6.18 and 7.4.
 - `bpf` listed in `/sys/kernel/security/lsm`. If it is missing, add it to the
   `lsm=` kernel parameter and reboot. Torju prints the exact value to use.
   Debian 13, and RHEL 9 and 10, need no change.
+
+A kernel that is older than 6.1.54 and fully preemptible, such as `linux-lowlatency`, can
+[skip checks under load](docs/threat-model.md#limitations). Torju warns about it.
 
 ## Install
 
@@ -99,6 +88,9 @@ can answer, and the update would stop half-way. Use this command there:
 ```sh
 sudo apt-get install -y -o Dpkg::Options::=--force-confold ./torju_amd64.deb
 ```
+
+**From 0.3 or older:** a configuration of that version is not used any more, see the
+[changelog](CHANGELOG.md). The defaults apply until you replace it.
 
 To remove it: `sudo apt remove torju`. With `purge` instead of `remove`, this also
 deletes `/etc/torju/config.toml`, even if a Torju installed by hand uses it.
@@ -132,27 +124,27 @@ sudo systemctl daemon-reload
 sudo systemctl restart torju
 ```
 
+**From 0.3 or older**, also replace `/etc/torju/config.toml` with the new `config.toml`, or with
+a [configuration](#configuration) of your own. The old one is not used any more.
+
 ### Check that it works
 
+This copy of `bash` has a name that counts as PHP. Without Torju, it can start `curl`:
+
 ```console
-$ cp /usr/bin/true /tmp/dropped && /tmp/dropped
-bash: /tmp/dropped: Operation not permitted
-$ sudo journalctl -u torju -o cat -n 1
-{"time":"2026-12-25T09:30:00.000Z","event":"exec","action":"block","rule":"world-writable-dirs","path":"/tmp/dropped","path_truncated":false,"pid":4242,"comm":"bash","ppid":4200,"parent_comm":"bash","uid":1000,"gid":1000}
+$ sudo cp /bin/bash /usr/local/sbin/php-fpm-test
+$ /usr/local/sbin/php-fpm-test -c 'curl --version'
+/usr/local/sbin/php-fpm-test: line 1: /usr/bin/curl: Permission denied
+$ sudo journalctl -u torju -o cat -n 2
+torju: a web server or PHP was not allowed to start /usr/bin/curl (service-tools). It is in no unit, so nothing can be allowed for it
+{"time":"2026-12-30T09:30:00.000Z","event":"exec","action":"block","rule":"service-tools","service":null,"mode":"basic","path":"/usr/bin/curl","path_truncated":false,"pid":4242,"comm":"php-fpm-test","ppid":4200,"parent_comm":"bash","uid":1000,"gid":1000}
+$ sudo rm /usr/local/sbin/php-fpm-test
 ```
 
-Blocking `/tmp` can also stop legitimate programs: some installers, `go run`,
-container builds that run scripts from their own `/tmp`, and containers whose
-volumes are stored in the host's `/tmp`. To see what would
-be affected on your server, start with `world-writable-dirs = "alert"`.
-Likewise, start with `service-tools = "alert"` if your sites may run tools such
-as `curl`, and add a rule that allows each one they need. If your
-sites manage cron jobs or accounts, use `crontab` or `at`, or store files named
-`authorized_keys`, as a backup of a home directory in Nextcloud can, set
-`service-files = "alert"` or shorten the `files` list. If they mount filesystems, for
-example with `sshfs` or `rclone mount`, only `service-files = "alert"` or `"off"`
-helps. If something you need is blocked, `sudo systemctl stop torju` lifts every
-restriction immediately.
+`sudo torju check` shows which web servers and PHP versions Torju has found.
+
+**If something you need is blocked**, the log says so, and what to add to the configuration to
+allow it. `sudo systemctl stop torju` lifts every restriction immediately.
 
 ### Check the download
 
@@ -161,7 +153,7 @@ GitHub built the files from this repository. With the
 [GitHub CLI](https://cli.github.com) 2.67 or newer (`gh --version`):
 
 ```sh
-gh attestation verify torju_amd64.deb --repo claudflare/torju
+gh attestation verify torju_amd64.deb --repo clsouto/torju
 ```
 
 ### Build from source
@@ -182,27 +174,47 @@ sudo systemctl enable --now torju
 
 ## Configuration
 
-[`dist/config.toml`](dist/config.toml) documents every option. For example, to
-protect an upload directory, except for one that holds trusted tools:
+Torju needs none for web servers and PHP. To guard more, or to allow something, name the
+systemd service in `/etc/torju/config.toml`:
 
 ```toml
-[[rule]]
-name = "no-exec-from-uploads"
-path = "/var/www/uploads/"
-action = "block"
+[service."php8.4-fpm"]
+mode = "enforce"
+allow = ["/usr/bin/sh", "/usr/sbin/sendmail"]
 
-[[rule]]
-name = "upload-converters"
-path = "/var/www/uploads/bin/"
-action = "allow"
+[service.control-panel]
+mode = "learn"
+allow-write = ["/etc/cron.d/"]
 ```
 
-The longest matching path wins. A rule that allows a single program, such as
-`/usr/bin/curl`, also lets web servers and PHP start it. `sudo torju check`
-validates the file and prints the resulting rules, with the web servers, PHP
-versions and applications it found. Torju ignores rules that would block essential
-programs such as the shell or the init system. Restart the service to apply
-changes.
+| Key | Meaning |
+| --- | --- |
+| `mode` | `"learn"` only reports. `"basic"` blocks what attackers do first, and reports the rest. `"enforce"` blocks everything that is not allowed. `"off"` does nothing |
+| `allow` | Programs that the service and everything it starts may start. A script needs its interpreter too |
+| `allow-write` | Protected files or directories that the service may change |
+
+There is nothing else to set. A named service is guarded from its start. What systemd itself
+starts for it always runs, and the program in `ExecStart=` may start itself again, unless it is a
+shell or a download tool.
+
+Changes apply at once, and the log says if something is wrong. A file with an error is not used:
+the last valid configuration stays. `sudo torju check FILE` checks a file before you
+install it.
+
+**To limit a service to what it needs:**
+
+1. Give it `mode = "basic"`, then restart and reload the service. Some programs only run then.
+2. Use it for some days. This shows what `enforce` would block, once for each program:
+   `sudo journalctl -u torju -o cat | grep '"action":"alert"'`
+3. Add what it needs to `allow`, and change the mode to `"enforce"`.
+4. Look at the log again after the next updates, reboots and crashes.
+
+The last step matters because `learn` and `basic` only report what runs during that time. Some
+programs only run in rare cases: MariaDB, for example, starts `/usr/bin/mariadb-admin` only after a
+crash. Under `enforce`, they are blocked, and the log says what to add.
+
+A program can only be allowed if root owns it and all directories above it, and nobody else can
+write to them. Otherwise, an attacker could replace it. `torju check` says what to change.
 
 ## Documentation
 
@@ -211,14 +223,9 @@ changes.
 - [Contributing](CONTRIBUTING.md): project rules and development setup
 - [Security policy](SECURITY.md): how to report a vulnerability
 
-## Roadmap
-
-1. **Program execution**: path rules, memfd *(done)*
-2. **Process ancestry**: restrict what web servers, PHP, Node.js and Java can start *(done)*
-3. **Close the known gaps**: the dynamic loader, libraries, interpreters
-4. **Sensitive files**: changes to SSH keys, accounts, cron and systemd units by
-   services *(done)*, and reading private keys and `/etc/shadow`
-5. **Outbound connections**: reverse shells and command-and-control traffic
+Ideas for later are in [docs/ideas](docs/ideas), and [SPEC.md](SPEC.md) says what comes next:
+finding every service that listens on a port, and commands to see what a service does and to
+allow it.
 
 ## Related projects
 
@@ -227,7 +234,7 @@ focus on detection, [Tetragon](https://tetragon.io) on observability and
 enforcement with a Kubernetes focus, and [Kunai](https://github.com/kunai-project/kunai)
 on threat-hunting telemetry. [Shirudo](https://github.com/shirudo-dev/shirudo)
 deploys shields written for specific vulnerabilities until a patch is installed.
-Torju aims to be a small tool that protects a
+Torju aims to be a small tool that protects the services of a
 single server as soon as it is installed.
 
 ## License

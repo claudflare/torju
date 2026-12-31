@@ -3,9 +3,9 @@
 # tests in them. The host is never modified and never runs the agent.
 #
 # Usage: tests/vm/run.sh [NAME]...      (all tests, or those that start with a NAME:
-#                                        "scenarios", "files-own", ...)
+#                                        "scenarios", "files-allowed", ...)
 #        tests/vm/run.sh -NAME...      (leaves out those that start with a NAME)
-#        KERNEL=v6.1 tests/vm/run.sh   (downloads that version)
+#        KERNEL=v6.1 tests/vm/run.sh   (downloads that version, see fetch-kernel.sh)
 #        SKIP_PHP=1 tests/vm/run.sh    (on distributions without apt)
 #        JOBS=4 tests/vm/run.sh        (how many VMs run at the same time)
 set -euo pipefail
@@ -21,23 +21,49 @@ btrfs=
 if command -v apt-get >/dev/null; then btrfs=$PWD/target/vm/btrfs; fi
 deb=$PWD/target/release-files/torju_amd64.deb
 old=$PWD/target/vm/torju-0.1.0.deb
+previous=$PWD/target/vm/torju-0.3.1.deb
 all=(
+    "config-change config.sh change"
     "package-masked package.sh $deb $old masked"
     "scenarios-limits scenarios.sh limits"
-    "package-journal package.sh $deb $old journal"
     "files-default files.sh default"
+    "scenarios-default scenarios.sh default"
+    "package-journal package.sh $deb $old journal"
     "package-ready package.sh $deb $old ready"
     "php-apache php.sh $php/root apache"
     "php-fpm php.sh $php/root fpm"
-    "files-own files.sh own"
-    "files-unchanged files.sh unchanged $btrfs"
-    "scenarios-rules scenarios.sh rules"
+    "config-rejected config.sh rejected"
+    "config-unreadable config.sh unreadable"
+    "config-writing config.sh writing"
+    "config-missing config.sh missing"
+    "config-systemd config.sh systemd"
+    "config-warnings config.sh warnings"
+    "config-kills config.sh kills"
+    "config-kills-again config.sh kills-again"
+    "config-order config.sh order"
+    "config-open config.sh open"
+    "config-leases config.sh leases"
+    "config-asking config.sh asking"
+    "services-full services.sh full"
+    "services-builtin services.sh builtin"
     "services-running services.sh running"
+    "services-threads services.sh threads"
+    "services-default services.sh default"
+    "services-later services.sh later"
+    "files-allowed files.sh allowed"
+    "files-unchanged files.sh unchanged $btrfs"
+    "files-unsupported files.sh unsupported"
+    "programs-conditions programs.sh conditions"
+    "programs-places programs.sh places"
+    "programs-updates programs.sh updates"
+    "programs-switches programs.sh switches"
+    "programs-unprotected programs.sh unprotected"
+    "scenarios-modes scenarios.sh modes"
+    "verifier verifier.sh"
     "package-by-hand package.sh $deb $old by-hand"
     "package-update package.sh $deb $old update"
     "package-old package.sh $deb $old old"
-    "services-config services.sh config"
-    "services-default services.sh default"
+    "package-previous package.sh $deb $previous previous"
 )
 # A misspelled name must not leave out tests, or run others than expected.
 for argument in "$@"; do
@@ -68,6 +94,15 @@ selected() { [[ " ${tests[*]%% *}" == *" $1-"* ]]; }
 cargo build --release
 torju=${CARGO_TARGET_DIR:-$PWD/target}/release/torju
 kernel=${KERNEL:-/boot/vmlinuz-$(uname -r)}
+if [[ $kernel == v* ]]; then kernel=$(tests/vm/fetch-kernel.sh "$kernel"); fi
+lsm=landlock,lockdown,yama,integrity,apparmor,bpf
+options=()
+if [[ $kernel == *.el9* ]]; then
+    # This kernel ignores the whole list if it does not know one of them.
+    lsm=${lsm/apparmor,/}
+    # It does not have the drivers for the small machine that virtme-ng uses otherwise.
+    options=(--disable-microvm)
+fi
 logs=$(mktemp -d)
 cleanup() {
     # The VMs of an interrupted run would go on without this.
@@ -96,11 +131,10 @@ run_vm() {
     local name=$1 script=$2 result=FAILED
     shift 2
     local guest="bash $PWD/tests/vm/$script $torju $*"
-    local vm=(vng --run "$kernel" --user root --cpus 2 --memory 1G
-        --append "lsm=landlock,lockdown,yama,integrity,apparmor,bpf" -- "$guest")
+    local vm=(vng --run "$kernel" "${options[@]}" --user root --cpus 2 --memory 1G
+        --append "lsm=$lsm" -- "$guest")
     SECONDS=0
-    # The time limit includes downloading a kernel. vng insists on a terminal,
-    # which CI and editors do not provide: `script` creates one.
+    # vng insists on a terminal, which CI and editors do not provide: `script` creates one.
     timeout 900 script -qec "$(printf '%q ' "${vm[@]}")" /dev/null </dev/null 2>&1 |
         tr -d '\r' >"$logs/$name" || true
     # The exit status of vng is not that of the guest, so look for a marker.
@@ -111,19 +145,6 @@ run_vm() {
     echo "$name $result after $SECONDS s" >&2
 }
 
-# The first VM downloads the kernel, so that the others find it.
-if [[ $kernel == v* ]] && ! compgen -G "$HOME/.cache/virtme-ng/$kernel/*/boot/vmlinuz*" >/dev/null; then
-    SECONDS=0
-    timeout 600 script -qec "vng --run $kernel -- true" /dev/null </dev/null >/dev/null 2>&1 || true
-    echo "downloading $kernel took $SECONDS s" >&2
-fi
-# Since 7.0, the packages have the modules in usr/lib. virtme-ng 1.35, the version of
-# Debian 13, only looks for them in lib.
-if [[ $kernel == v* ]]; then
-    for dir in "$HOME/.cache/virtme-ng/$kernel"/*/; do
-        if [ -d "$dir/usr/lib/modules" ] && ! [ -e "$dir/lib" ]; then ln -s usr/lib "$dir/lib"; fi
-    done
-fi
 if selected files && [ -n "$btrfs" ]; then tests/vm/fetch-btrfs.sh "$btrfs"; fi
 if selected php && ! tests/vm/fetch-php.sh "$php"; then
     echo "cannot get PHP, set SKIP_PHP=1 to leave out its tests" >&2
@@ -131,11 +152,15 @@ fi
 if selected package; then
     .github/package.sh
     mkdir -p target/vm
-    sum=aa8914198dfa6a81e66a6f6daccabf836de96bf91100f377bc34d2907e3285aa
-    if ! sha256sum --quiet -c <<<"$sum  $old" 2>/dev/null; then
-        curl -fsSL -o "$old" https://github.com/clsouto/torju/releases/download/v0.1.0/torju_amd64.deb
-        sha256sum --quiet -c <<<"$sum  $old"
-    fi
+    while read -r version sum file; do
+        if ! sha256sum --quiet -c <<<"$sum  $file" 2>/dev/null; then
+            curl -fsSL -o "$file" "https://github.com/clsouto/torju/releases/download/v$version/torju_amd64.deb"
+            sha256sum --quiet -c <<<"$sum  $file"
+        fi
+    done <<EOF
+0.1.0 aa8914198dfa6a81e66a6f6daccabf836de96bf91100f377bc34d2907e3285aa $old
+0.3.1 2b889f9f11c2cec5e800439bc5b6b86caab682c961df09dba46c71f26daa8d0c $previous
+EOF
     # dpkg reads thousands of small files each time, which takes seconds in a VM. Only root
     # can read the locks, and dpkg creates new ones.
     tar -cf target/vm/dpkg.tar -C /var/lib \
@@ -162,4 +187,11 @@ for test in "${tests[@]}"; do
     cat "$logs/$name" || true
     [ -e "$logs/$name.passed" ] || { echo "=== $name FAILED"; status=1; }
 done
+# What was left out must not go unnoticed.
+skipped=$(grep -h '^skip' "$logs"/* | sort -u || true)
+if [ -n "$skipped" ]; then
+    printf '=== not tested with %s\n%s\n' "${kernel##*/vmlinuz-}" "$skipped"
+    [ -z "${GITHUB_STEP_SUMMARY:-}" ] ||
+        printf '**Not tested with %s**\n\n%s\n' "${kernel##*/vmlinuz-}" "$skipped" >>"$GITHUB_STEP_SUMMARY"
+fi
 exit $status

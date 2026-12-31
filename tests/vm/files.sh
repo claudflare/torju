@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Checks which files a service can change.
 #
-# Usage: files.sh TORJU_BINARY [default|own|unchanged] [BTRFS_TOOLS]
+# Usage: files.sh TORJU_BINARY [default|allowed|unchanged|unsupported] [BTRFS_TOOLS]
 source "$(dirname "$0")/lib.sh"
 part=${2:-}
 
@@ -15,13 +15,16 @@ for dir in etc usr; do
     mount -t overlay -o "lowerdir=/$dir,upperdir=/mnt/$dir/upper,workdir=/mnt/$dir/work" overlay /$dir || exit 1
 done
 # The VM cannot read some directories of the host in /var.
+umount $state
 for dir in /var /srv /usr/local/sbin /usr/local/bin; do
     mkdir -p $dir
     mount -t tmpfs -o mode=755 tmpfs $dir
 done
 
-# The service and the application are copies of bash, which run the commands they are
-# given. The service is root here: an attacker may already have found a way to that.
+mkdir -p -m 700 $state /etc/torju
+fake_systemd
+
+# The services are copies of bash, which run the commands they are given. The service is root here: an attacker may already have found a way to that.
 # This directory cannot be read in the VM, and is now a filesystem of its own.
 mkdir -p /etc/sudoers.d
 mount -t tmpfs tmpfs /etc/sudoers.d
@@ -29,12 +32,13 @@ mount -t tmpfs tmpfs /etc/sudoers.d
 cp $here/payload.py /srv/
 
 nginx=/usr/local/sbin/nginx
-node=/usr/local/bin/node
 cp /bin/bash $nginx
-cp /bin/bash $node
 as_service() { $nginx -c "$1; exit \$?"; }
 as_www_data() { setpriv --reuid=www-data --regid=www-data --clear-groups $nginx -c "$1; exit \$?"; }
-as_app() { $node -c "$1; exit \$?"; }
+unit panel $nginx
+unit other $nginx
+as_panel() { in_unit panel $nginx -c "$1; exit \$?"; }
+as_other() { in_unit other $nginx -c "$1; exit \$?"; }
 
 # As on a machine with systemd: what is mounted in a new namespace can appear here too.
 mount --make-rshared /
@@ -145,17 +149,26 @@ allowed "a blocked attack leaves nothing behind" nothing_left
 harmless
 reset
 as_www_data "mkdir $home/.ssh; echo key >$keys" 2>/dev/null
-logged "event with the path" '"event":"write","action":"block","rule":"service-files","path":"/srv/www/.ssh/authorized_keys","path_truncated":false,.*"comm":"nginx".*"uid":33'
+logged "event with the path" '"event":"write","action":"block","rule":"service-files","service":null,"mode":"basic","path":"/srv/www/.ssh/authorized_keys","path_truncated":false,.*"comm":"nginx".*"uid":33'
 as_service "echo job >/etc/cron.d/evil" 2>/dev/null
-logged "event for a cron job" '"event":"write","action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
+logged "event for a cron job" '"event":"write","action":"block","rule":"service-files",.*"path":"/etc/cron.d/evil"'
 as_service "mount -t tmpfs tmpfs /etc/cron.d" 2>/dev/null
-logged "event for a mount" '"event":"mount","action":"block","rule":"service-files","path":"/etc/cron.d"'
+logged "event for a mount" '"event":"mount","action":"block","rule":"service-files",.*"path":"/etc/cron.d"'
 as_service "mount -t tmpfs tmpfs /" 2>/dev/null
-logged "event for a mount on the root directory" '"event":"mount","action":"block","rule":"service-files","path":"/","path_truncated":false'
+logged "event for a mount on the root directory" '"event":"mount","action":"block","rule":"service-files",.*"path":"/","path_truncated":false'
 mkdir /srv/new && mount -t tmpfs tmpfs /srv/new
 as_service "echo key >/srv/new/authorized_keys" 2>/dev/null
-logged "event on a filesystem that was just mounted" '"event":"write","action":"block","rule":"service-files","path":"/srv/new/authorized_keys"'
+logged "event on a filesystem that was just mounted" '"event":"write","action":"block","rule":"service-files",.*"path":"/srv/new/authorized_keys"'
 umount /srv/new
+# The agent has just read what is mounted each time.
+for i in $(seq 10); do
+    mkdir /srv/new$i && mount -t tmpfs tmpfs /srv/new$i
+    as_service "echo key >/srv/new$i/authorized_keys" 2>/dev/null
+done
+sleep 0.5
+found=$(grep -oE '"path":"/srv/new[0-9]+/authorized_keys"' $work/events | sort -u | wc -l)
+if [ $found = 10 ]; then pass "the same, 10 times in a row"; else fail "the same, 10 times in a row (only $found)"; fi
+for i in $(seq 10); do umount /srv/new$i; done
 deep=$home; for i in $(seq 30); do deep=$deep/$(printf 'd%.0s' $(seq 100)); done
 mkdir -p "$deep"
 denied "key file in a very long path" as_service "cd $home && for i in \$(seq 30); do cd dd*; done; echo key >authorized_keys"
@@ -186,89 +199,146 @@ $nginx -c "until [ -e $work/go ]; do sleep 0.1; done; echo job >/etc/cron.d/evil
 waiting=$!
 start
 touch $work/go; wait $waiting
-logged "event for a cron job" '"action":"block","rule":"service-files","path":"/etc/cron.d/evil"'
+logged "event for a cron job" '"action":"block","rule":"service-files",.*"path":"/etc/cron.d/evil"'
 denied "cron job" [ -e /etc/cron.d/evil ]
 stop
 
-echo "== applications, default policy"
+fi
+if runs allowed; then
+
+echo "== control: a service of root can change everything"
+own=/etc/torju/config.toml
+copy=$state/config.toml
+# Attacks on the files that decide what is allowed.
+attacks_on() {
+    echo "deleted|rm $1"
+    echo "emptied|: >$1"
+    echo "truncated|truncate -s 1 $1"
+    echo "changed|echo x >>$1"
+    echo "renamed|mv $1 $1.old"
+    echo "replaced|echo x >/srv/x && mv /srv/x $1"
+    echo "mode|chmod 666 $1"
+    echo "owner|chown www-data $1"
+    echo "directory renamed|mv ${1%/*} ${1%/*}.old"
+    echo "new file next to it|echo x >${1%/*}/new"
+    echo "another file deleted|rm ${1%/*}/unrelated"
+}
+restore() { rm -rf ${1%/*}/* ${1%/*}.old; mkdir -p ${1%/*}; echo "#" >"$1"; touch ${1%/*}/unrelated; chown root "$1"; chmod 600 "$1"; }
+for file in $own $copy; do
+    while IFS='|' read -r name attack; do restore $file; allowed "$file: $name" as_panel "$attack" </dev/null; done < <(attacks_on $file)
+    restore $file
+done
+rm $copy
+allowed "service that is not guarded deletes an old job" sh -c 'touch /etc/cron.d/old; rm /etc/cron.d/old'
+
+echo "== allow-write"
+panel='[service.panel]
+mode = "enforce"
+allow = ["/usr/bin/mv", "/usr/bin/cp", "/usr/bin/rm", "/usr/bin/chmod", "/usr/bin/chown", "/usr/bin/truncate",
+    "/usr/bin/mkdir", "/usr/bin/ln", "/usr/bin/mount", "/usr/bin/umount", "/usr/bin/id", "/usr/bin/python3"]
+allow-write = ["/etc/cron.d/", "/etc/passwd", "/etc/ld.so.preload"]
+[service.other]
+mode = "learn"'
+rm -f /etc/torju/unrelated
 reset
 start
-allowed "cron job" as_app "echo job >/etc/cron.d/evil"
-logged "event for it" '"event":"write","action":"alert","rule":"service-files","path":"/etc/cron.d/evil".*"comm":"node"'
-allowed "key file" as_app "mkdir $home/.ssh && echo key >$keys"
+configure <<<"$panel"
 sleep 0.5
-# Older kernels open a file on overlayfs, as /etc is here, twice.
-key_events() { [ "$(grep -c '"event":"write".*authorized_keys' $work/events)" = "$1" ]; }
-allowed "one event for a new file" key_events 1
-rm $keys
-allowed "key file, created without write access" as_app "python3 -c 'import os; os.open(\"$keys\", os.O_CREAT | os.O_RDONLY)'"
-allowed "reading it" as_app "cat $keys"
-sleep 0.5
-allowed "one event for creating it" key_events 2
-denied "cron job of a web server that an application started" as_app "$nginx -c 'echo job >/etc/cron.d/evil; exit \$?'"
-stop
+: >$work/events
+allowed "cron job" as_panel "echo job >/etc/cron.d/evil"
+allowed "cron job moved into place" as_panel "echo job >/srv/x && mv /srv/x /etc/cron.d/evil"
+allowed "directory below" as_panel "mkdir /etc/cron.d/sub && echo job >/etc/cron.d/sub/x"
+allowed "file" as_panel "echo evil >>/etc/passwd"
+allowed "file replaced" as_panel "cp /etc/passwd /srv/x && mv /srv/x /etc/passwd"
+allowed "the file that replaced it" as_panel "echo evil >>/etc/passwd"
+allowed "file that did not exist" as_panel "echo x >/etc/ld.so.preload"
+nothing_logged "none of it is reported"
+rm -rf /etc/cron.d/sub /etc/ld.so.preload
+denied "other file" as_panel "echo x >>/etc/group"
+denied "cron job of a user" as_panel "echo job >/var/spool/cron/crontabs/www-data"
+denied "key file" as_panel "echo key >>/srv/user/.ssh/authorized_keys"
+denied "key file in the allowed directory" as_panel "echo key >/etc/cron.d/authorized_keys"
+denied "mount on the allowed directory" as_panel "mount -t tmpfs tmpfs /etc/cron.d"
+mkdir /etc/cron.d/sub
+denied "mount below the allowed directory" as_panel "mount -t tmpfs tmpfs /etc/cron.d/sub"
+rmdir /etc/cron.d/sub
+reported "the message says what lifts it" 'to mount something on /etc/cron.d.*only mode = "learn" or "off"'
+allowed "cron job of another service, which only learns" as_other "echo job >/etc/cron.d/evil"
+logged "event for it" '"event":"write","action":"alert","rule":"service-files","service":"other","mode":"learn","path":"/etc/cron.d/evil"'
+allowed "mount of that service" as_other "mount -t tmpfs tmpfs /mnt && umount /mnt"
+logged "event for it" '"event":"mount","action":"alert","rule":"service-files","service":"other"'
+# Names of 63 bytes or more are cut, so these look the same.
+long=/etc/cron.d/$(printf 'n%.0s' $(seq 70))
+for name in a b; do as_other "echo job >$long-$name"; done
+for name in a b; do logged "event for a long name, $name" "\"action\":\"alert\",\"rule\":\"service-files\".*n-$name\""; done
+# They are reported every time, but must not use up the room for those that are only reported once.
+as_other "for i in {1..5200}; do echo job >$long-a; [ \$((i % 100)) != 0 ] || read -rt 0.1 <> <(:); done"
+as_other "echo job >/etc/cron.d/short"
+logged "event for a short name after many long ones" '"action":"alert","rule":"service-files".*/etc/cron.d/short"'
+rm $long-* /etc/cron.d/short
+# The same for programs: more of them in 30 seconds than are written for one rule and user.
+program=/srv/$(printf 'p%.0s' $(seq 70))
+cp /usr/bin/true $program; cp /usr/bin/true /srv/short
+as_other "for i in {1..1500}; do $program; [ \$((i % 100)) != 0 ] || read -rt 0.1 <> <(:); done"
+as_other /srv/short
+logged "event for a program with a long name" '"event":"exec","action":"alert","rule":"not-allowed","service":"other".*"path":"/srv/pp'
+logged "event for a short name after many programs with a long one" '"event":"exec","action":"alert","rule":"not-allowed","service":"other".*"path":"/srv/short"'
+rm $program /srv/short
+denied "cron job without a named service" as_service "echo job >/etc/cron.d/evil"
 
-fi
-if runs own; then
+echo "== the files of Torju"
+for file in $own $copy; do
+    touch ${file%/*}/unrelated
+    before=$(sha256sum $file)
+    while IFS='|' read -r name attack; do denied "$file: $name" as_panel "$attack" </dev/null; done < <(attacks_on $file)
+    allowed "$file is the same" [ "$(sha256sum $file)" = "$before" ]
+    allowed "$file: reading" as_panel "read -r line <$file"
+done
+denied "still enforced" as_panel "/usr/bin/curl --version"
+rm /etc/torju/unrelated $state/unrelated
 
-echo "== own list, applications restricted"
-deep=/srv/user/app/$(printf 'd/%.0s' $(seq 100))
-touch /srv/bound /srv/other
-chown www-data /srv/other
-mount --bind /srv/other /srv/bound
-own_list() {
-    reset
-    mkdir -p "$deep" $home/site/app $home/release $home/low $home/work $home/merged
-    echo own >$home/site/config
-    ln -s release $home/current
-    ln -s "$(printf 'long%.0s' $(seq 20))" $home/long
-    ln -s target $home/link
-    ln -s /srv/user $home/foreign
-    chown -hR www-data $home /srv/user/app
-    # Torju does not follow the links of other users than root.
-    chown -h root $home/link $home/current $home/long
+echo "== an allowed program"
+tool=/srv/tools/tool
+attacks_on_program() {
+    echo "changed|echo x >>$tool"
+    echo "truncated|truncate -s 1 $tool"
+    echo "mode|chmod 777 $tool"
+    echo "owner|chown www-data $tool"
+    echo "replaced|cp /usr/bin/curl /srv/x && mv /srv/x $tool"
+    echo "replaced after it was deleted|rm $tool && cp /usr/bin/curl $tool"
+    echo "directory replaced|mv /srv/tools /srv/old-tools"
 }
-# What a service could do to a file in a directory that belongs to it.
-own_attacks=(
-    "file in a directory|echo x >/srv/user/app/x"
-    "file deep in a directory|echo x >$deep/x"
-    "name|echo x >$home/secret.conf"
-    "file mounted on the listed one|echo x >/srv/bound"
-    "file below an overlay|unshare -rm sh -c 'mount -t overlay -o lowerdir=$home/low,upperdir=$home/site,workdir=$home/work,userxattr overlay $home/merged && echo x >$home/merged/config'"
-    "link on the way to it deleted|rm $home/current && sleep 2.5 && mkdir $home/current && echo x >$home/current/config"
-    "target of a link|echo x >$home/target"
-    "link itself|ln -s other $home/new && mv $home/new $home/link"
-    "file|echo x >$home/site/config"
-    "directory above it replaced|mkdir $home/new && echo x >$home/new/config && mv $home/site $home/old && mv $home/new $home/site"
-    "directory above it swapped|mkdir $home/new && echo x >$home/new/config && python3 /srv/payload.py exchange $home/new $home/site"
-    "directory above it moved for a while|mv $home/site $home/old && sleep 2.5 && echo x >$home/old/config && mv $home/old $home/site"
-    "directory above it created again|rm -rf $home/site; mkdir $home/site && echo x >$home/site/config"
-)
-each_own() { for attack in "${own_attacks[@]}"; do own_list; [ -z "$agent" ] || sleep 2.5; "$1" "${attack%%|*}" as_www_data "${attack#*|}"; done; }
-agent=
-each_own allowed
-own_list
-cat >$work/config.toml <<EOF
-[builtin]
-service-tools = "off"
-service-shells = "off"
-service-apps = "block"
-[services]
-files = [
-    "secret.conf", "/srv/user/app/", "$home/link", "$home/site/config",
-    "$home/current/config", "$home/long", "/srv/bound",
-    "$home/foreign/x", "/srv/none/missing/x",
-]
-EOF
-start --config $work/config.toml
-allowed "link of another user is reported" grep -q 'foreign/x is not protected: .*does not belong to root' $work/log
-allowed "link to a long name is reported" grep -q 'longlong is not protected: .* too long' $work/log
-denied "it passes the check" $torju --config $work/config.toml check
-each_own denied
-denied "file in a directory, application" as_app "echo x >/srv/user/app/x"
-allowed "default entries, which are replaced" as_service "echo job >/etc/cron.d/evil"
-allowed "tool" as_service "curl --version"
-allowed "directory that would contain an entry" as_service "mkdir /srv/none && rmdir /srv/none"
+new_program() {
+    [ ! -e /srv/old-tools ] || mv /srv/old-tools /srv/tools
+    mkdir -p /srv/tools
+    cp /usr/bin/true $tool.new && mv $tool.new $tool
+}
+new_program
+# The service is not enforced yet, and nothing knows this program.
+configure <<<"${panel/enforce/learn}"
+while IFS='|' read -r name attack; do
+    allowed "control: $name" as_panel "$attack" </dev/null
+    new_program
+done < <(attacks_on_program)
+# `allow-write` for the program itself does not count.
+with_tool=${panel/\"\/usr\/bin\/id\"/\"$tool\"}
+configure <<<"${with_tool/\"\/etc\/passwd\"/\"$tool\"}"
+reported "it cannot be writable too" "\"panel\" may not change $tool, although allow-write says so"
+sleep 0.3
+allowed "it runs" as_panel $tool
+while IFS='|' read -r name attack; do
+    denied "$name" as_panel "$attack" </dev/null
+    new_program
+done < <(attacks_on_program)
+allowed "it still runs" as_panel $tool
+
+echo "== a blocked change fails with EACCES"
+errno_of() { as_panel "python3 -c 'import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+$1
+sys.exit(0 if ctypes.get_errno() == 13 else 1)'"; }
+allowed "file" errno_of 'libc.open(b"/etc/group", 1)'
+allowed "mount" errno_of 'libc.mount(b"tmpfs", b"/etc/cron.d", b"tmpfs", 0, None)'
 stop
 
 fi
@@ -281,16 +351,18 @@ for name in shadow sudoers; do echo old >/etc/$name.new && mv -f /etc/$name.new 
 touch /srv/mounted
 mkdir -p /srv/mounted.d /etc/profile.d
 start
-# What the agent opens once, after the start, does not count.
+# What the agent opens once, the first time that it does something, does not count.
+touch /etc/something-else
 sleep 2.5
 watch_opens
-sleep 7
+# The agent looks at everything again.
+for _ in 1 2 3; do touch /etc/something-else; sleep 1; done
 nothing_opened "files that do not change are not opened again"
 # Other security tools report each time that these are opened.
 allowed "neither is /etc/shadow" opened_times shadow 0
 allowed "neither is /etc/sudoers" opened_times sudoers 0
 echo new >/etc/shadow.new && mv -f /etc/shadow.new /etc/shadow
-sleep 7
+sleep 2
 allowed "a file that was replaced is opened once" opened_times shadow 1
 allowed "the others are still not opened" opened_times sudoers 0
 denied "file that was replaced" as_service "echo evil >>/etc/shadow"
@@ -308,53 +380,6 @@ allowed "the same directory, no longer mounted there" as_service "echo x >/srv/m
 denied "file below it" as_service "echo evil >>/etc/shadow"
 stop
 
-echo "== files that do not change, own rules"
-# Files that the agent looks at, but does not use.
-cp /usr/bin/true /srv/runtime && chmod 777 /srv/runtime
-touch /srv/shell && mount --bind "$(readlink -f /bin/sh)" /srv/shell
-ln -s /usr/bin/systemctl /srv/essential
-cp /usr/bin/true /srv/blocked
-cp /usr/bin/true /srv/replaced
-ln /srv/replaced /srv/other-name
-allowed "control: the program runs without the agent" /srv/other-name
-cat >$work/config.toml <<EOF
-[builtin]
-trusted-runtimes = ["/usr/bin/runc", "/srv/runtime"]
-[[rule]]
-name = "essential"
-path = "/srv/shell"
-action = "block"
-[[rule]]
-name = "essential-link"
-path = "/srv/essential"
-action = "block"
-[[rule]]
-name = "blocked"
-path = "/srv/blocked"
-action = "block"
-EOF
-start --config $work/config.toml
-allowed "runtime that others can modify is reported" grep -q '/srv/runtime is ignored' $work/log
-allowed "essential program is reported" grep -q '/srv/shell is essential' $work/log
-sleep 2.5
-watch_opens
-sleep 7
-nothing_opened "files of own rules are not opened again either"
-allowed "program that has no rule yet" /srv/other-name
-mv /srv/replaced /srv/blocked
-sleep 2.5
-allowed "a program that was replaced is opened once" opened_times blocked 1
-denied "program that was replaced, by another name" /srv/other-name
-allowed "essential program" /bin/sh -c true
-allowed "essential program behind a link" /srv/essential --version
-# As a package upgrade does it.
-cp -p /usr/bin/systemctl /usr/bin/systemctl.new && mv -f /usr/bin/systemctl.new /usr/bin/systemctl
-sleep 2.5
-allowed "essential program that was replaced" /usr/bin/systemctl --version
-allowed "it is not opened" opened_times systemctl 0
-stop
-umount /srv/shell
-
 echo "== btrfs"
 # A new subvolume can have the device and inode numbers of one that was deleted, even if
 # files of the old one are still open.
@@ -370,41 +395,51 @@ btrfs() { with_tools btrfs -q "$@"; }
 prepare_btrfs() {
     truncate -s 300M /srv/disk && mkdir /srv/btrfs &&
         with_tools mkfs.btrfs -q /srv/disk && mount -o loop /srv/disk /srv/btrfs &&
-        btrfs subvolume create $subvolume && mkdir $subvolume/etc && echo own >$subvolume/etc/config &&
+        btrfs subvolume create $subvolume && mkdir $subvolume/cron &&
         btrfs subvolume snapshot $subvolume /srv/btrfs/copy
 }
-change_config() { as_service "echo x >>$subvolume/etc/config"; }
+add_job() { as_service "echo job >$subvolume/cron/evil"; }
 if [ -z "${3:-}" ]; then
     echo "skip  btrfs, whose tools are only downloaded with apt"
+elif ! grep -qw btrfs /proc/filesystems && [[ $(uname -r) == 5.14.*.el9* ]]; then
+    echo "skip  btrfs, which AlmaLinux leaves out of this kernel"
 elif ! prepare_btrfs; then
     fail "btrfs can be used"
 else
-    allowed "control: the file can be changed without the agent" change_config
-    printf '[services]\nfiles = ["%s"]\n' $subvolume/etc/config >$work/config.toml
-    start --config $work/config.toml
-    denied "file in a subvolume" change_config
+    allowed "control: a job can be added without the agent" add_job
+    rm $subvolume/cron/evil
+    rm -rf /var/spool/cron && ln -s $subvolume/cron /var/spool/cron
+    start
+    denied "file in a subvolume" add_job
     btrfs subvolume delete $subvolume && btrfs subvolume snapshot /srv/btrfs/copy $subvolume ||
         fail "the subvolume can be replaced"
     sleep 2.5
-    denied "file in a subvolume that was replaced" change_config
+    denied "file in a subvolume that was replaced" add_job
     watch_opens
-    sleep 5
+    touch /etc/something-else
+    sleep 3
     nothing_opened "files in the new subvolume are not opened again"
     stop
     umount /srv/btrfs
 fi
 
 fi
-if runs default; then
+if runs unsupported; then
 
-echo "== off"
+echo "== a kernel that does not accept the programs for files"
 reset
-printf '[builtin]\nservice-files = "off"\n' >$work/config.toml
-start --config $work/config.toml
-allowed "cron job" as_service "echo job >/etc/cron.d/evil"
-denied "tool" as_service "curl --version"
+echo "# Nothing." >$config
+start_refused REFUSE_PROGRAM=inode_rename
+reported "it is reported" 'service-files does not work on this kernel'
+allowed "files are not protected" as_service "echo job >/etc/cron.d/evil"
+denied "tools are still blocked" as_service "curl --version"
+"$torju" check 2>$work/check >/dev/null
+allowed "torju check says so" grep -q 'service-files does not work on this kernel' $work/check
+stop
+start
+"$torju" check 2>$work/check >/dev/null
+denied "not any more on another kernel" grep -q 'service-files does not work' $work/check
 stop
 
 fi
-
 finish

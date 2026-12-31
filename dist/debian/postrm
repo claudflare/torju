@@ -10,6 +10,8 @@ if [ "$1" = purge ]; then
         rm -f $state/torju.service.dsh-also $state/multi-user.target.wants/torju.service
     else
         deb-systemd-helper purge torju.service >/dev/null || true
+        # The last valid configuration.
+        rm -rf /var/lib/torju
     fi
 fi
 if [ -d /run/systemd/system ]; then

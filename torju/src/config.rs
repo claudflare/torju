@@ -1,294 +1,330 @@
 //! The configuration file format.
 
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
+use torju_common::{MODE_BASIC, MODE_ENFORCE, MODE_LEARN, MODE_OFF};
 
+use crate::{
+    paths::validate,
+    units::{full_name, short_name},
+};
+
+pub const DIRECTORY: &str = "/etc/torju";
 pub const DEFAULT_PATH: &str = "/etc/torju/config.toml";
 
-/// What to do when a rule matches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    /// Let the program run without reporting it.
-    Allow,
-    /// Let the program run and report it.
-    Alert,
-    /// Prevent the program from running and report it.
-    Block,
-}
+/// Where Torju keeps its own files.
+pub const STATE_DIRECTORY: &str = "/var/lib/torju";
 
-/// How a built-in protection behaves.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+/// Name of the last valid configuration in there.
+pub const COPY_NAME: &str = "config.toml";
+
+/// The unit of the agent. If it were guarded, the agent could not run `systemctl` or write
+/// its files.
+const OWN_UNIT: &str = "torju.service";
+
+/// Longest name of a unit.
+const MAX_NAME: usize = 255;
+
+/// Services with a section. Half of what the kernel's `UNITS` has room for.
+const MAX_SERVICES: usize = 512;
+
+/// Programs and files that are allowed, for all services. The kernel's `ALLOWED_PROGRAMS` and
+/// `ALLOWED_FILES` have room for more than twice as many, because a change needs it twice, and
+/// for the own programs. Each program is protected too, with the directories above it, which
+/// takes several entries of `PROTECTED_INODES`.
+const MAX_PROGRAMS: usize = 1000;
+const MAX_FILES: usize = 250;
+
+/// The top level of files for version 0.3 and older.
+const OLD_KEYS: &[&str] = &["builtin", "services", "rule"];
+
+/// How a service is guarded, ordered by strictness.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
+    /// Not at all.
     Off,
-    Alert,
-    Block,
+    /// Everything is allowed, but reported.
+    Learn,
+    /// Blocks what is almost always an attack, and reports the rest.
+    Basic,
+    /// Blocks everything that is not on the allowlist.
+    Enforce,
 }
 
 impl Mode {
-    pub fn action(self) -> Option<Action> {
+    /// One of the `MODE_*` constants.
+    pub fn for_kernel(self) -> u32 {
         match self {
-            Self::Off => None,
-            Self::Alert => Some(Action::Alert),
-            Self::Block => Some(Action::Block),
+            Self::Off => MODE_OFF,
+            Self::Learn => MODE_LEARN,
+            Self::Basic => MODE_BASIC,
+            Self::Enforce => MODE_ENFORCE,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Learn => "learn",
+            Self::Basic => "basic",
+            Self::Enforce => "enforce",
         }
     }
 }
 
-// Unknown fields are errors everywhere: a typo must not silently disable a rule.
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// The section of a service.
+// Unknown fields are errors everywhere: a typo must not silently weaken the protection.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Service {
+    pub mode: Mode,
+    /// Programs that it may start.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allow: BTreeSet<String>,
+    /// Protected files and directories that it may change.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub allow_write: BTreeSet<String>,
+}
+
+/// Everything that is in the file. The names of the services have their suffix.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Config {
-    pub builtin: Builtin,
-    pub services: Services,
-    #[serde(rename = "rule")]
-    pub rules: Vec<Rule>,
+    pub services: BTreeMap<String, Service>,
 }
 
-/// Protections that are active without any configuration.
-#[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
-pub struct Builtin {
-    /// Programs in `/tmp`, `/var/tmp` and `/dev/shm`.
-    pub world_writable_dirs: Mode,
-    /// Programs that only exist in memory, created with `memfd_create(2)`.
-    pub memfd: Mode,
-    /// Programs whose location cannot be determined, for example because the
-    /// path is longer than `PATH_MAX`.
-    pub unresolvable_path: Mode,
-    /// Download and network tools, when started by a service.
-    pub service_tools: Mode,
-    /// Shells and interpreters, when started by a service.
-    pub service_shells: Mode,
-    /// Changes by a service to files that let an attacker come back.
-    pub service_files: Mode,
-    /// How strictly the three above apply to applications: at most this action.
-    pub service_apps: Mode,
-    /// Executables that may run programs from memory or from a filesystem that
-    /// is not mounted, when started by root. Container runtimes do this to
-    /// protect themselves (CVE-2019-5736).
-    pub trusted_runtimes: Vec<PathBuf>,
-}
-
-impl Default for Builtin {
-    fn default() -> Self {
-        Self {
-            world_writable_dirs: Mode::Block,
-            memfd: Mode::Block,
-            unresolvable_path: Mode::Block,
-            service_tools: Mode::Block,
-            // PHP's mail() and many applications need a shell.
-            service_shells: Mode::Alert,
-            service_files: Mode::Block,
-            // Unlike web servers, many applications start tools on purpose, and
-            // administrators and developers use the same runtimes.
-            service_apps: Mode::Alert,
-            trusted_runtimes: [
-                "/usr/bin/runc",
-                "/usr/sbin/runc",
-                "/usr/local/bin/runc",
-                "/usr/local/sbin/runc",
-                "/usr/bin/crun",
-                // Those that come with K3s, RKE2, and the Docker and MicroK8s snaps.
-                "/var/lib/rancher/k3s/data/current/bin/runc",
-                "/var/lib/rancher/k3s/data/previous/bin/runc",
-                "/var/lib/rancher/rke2/bin/runc",
-                "/snap/docker/current/bin/runc",
-                "/snap/microk8s/current/bin/runc",
-            ]
-            .map(PathBuf::from)
-            .to_vec(),
-        }
-    }
-}
-
-/// What the `service_*` protections apply to.
-///
-/// Entries are names, which are looked up in the standard directories, or
-/// absolute paths. Both can end with `*`, and in a path, `*` can also stand for
-/// a directory.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Services {
-    /// Services to restrict, with everything they start.
-    pub programs: Vec<String>,
-    /// Applications, to which `service_apps` applies.
-    pub apps: Vec<String>,
-    pub tools: Vec<String>,
-    pub shells: Vec<String>,
-    /// Files and directories that `service_files` protects. Unlike in the other
-    /// lists, a name stands for a file in any directory, and `*` is not supported.
-    pub files: Vec<String>,
-}
-
-impl Default for Services {
-    fn default() -> Self {
-        let list = |entries: &[&str]| entries.iter().map(|&entry| entry.to_owned()).collect();
-        Self {
-            programs: list(&[
-                "nginx",
-                "apache2",
-                "httpd",
-                "lighttpd",
-                "caddy",
-                "frankenphp",
-                "litespeed",
-                "lshttpd",
-                "php-fpm*",
-                "php-cgi*",
-                "lsphp*",
-                "/usr/local/apache2/bin/httpd",
-                "/usr/local/nginx/sbin/nginx",
-                "/usr/local/openresty/nginx/sbin/nginx",
-                "/usr/local/lsws/bin/lshttpd*",
-                "/usr/local/lsws/bin/litespeed*",
-                "/usr/local/lsws/*/bin/lsphp*",
-                "/opt/remi/*/root/usr/sbin/php-fpm",
-                "/opt/cpanel/*/root/usr/sbin/php-fpm",
-                "/opt/cpanel/*/root/usr/bin/lsphp",
-                "/opt/plesk/php/*/sbin/php-fpm",
-            ]),
-            apps: list(&[
-                "node",
-                "nodejs",
-                "/root/.nvm/versions/node/*/bin/node",
-                "/opt/bitnami/node/bin/node",
-                "java",
-                "/usr/lib/jvm/*/bin/java",
-                "/usr/lib/jvm/*/jre/bin/java",
-                "/usr/java/*/bin/java",
-                "/opt/java/openjdk/bin/java",
-                "/opt/bitnami/java/bin/java",
-            ]),
-            tools: list(&[
-                "wget",
-                "wget2",
-                "curl",
-                "aria2c",
-                "axel",
-                "lftp",
-                "ftp",
-                "tftp",
-                "nc",
-                "nc.openbsd",
-                "nc.traditional",
-                "ncat",
-                "netcat",
-                "socat",
-                "telnet",
-                "/lib/ld-*",
-                "/lib64/ld-*",
-                "/usr/lib/ld-*",
-                "/usr/lib64/ld-*",
-                "/usr/lib/x86_64-linux-gnu/ld-*",
-                "/usr/lib/aarch64-linux-gnu/ld-*",
-            ]),
-            shells: list(&[
-                "sh", "bash", "dash", "ash", "zsh", "ksh*", "mksh", "fish", "tcsh", "busybox",
-                "python*", "perl*", "ruby*", "lua*", "node", "nodejs", "php", "php5*", "php7*",
-                "php8*",
-            ]),
-            files: list(&[
-                "authorized_keys",
-                "authorized_keys2",
-                "/etc/ssh/",
-                "/etc/crontab",
-                "/etc/anacrontab",
-                "/etc/cron.d/",
-                "/etc/cron.hourly/",
-                "/etc/cron.daily/",
-                "/etc/cron.weekly/",
-                "/etc/cron.monthly/",
-                "/var/spool/cron/",
-                "/var/spool/at/",
-                "/etc/systemd/",
-                "/run/systemd/system/",
-                "/usr/lib/systemd/",
-                "/usr/local/lib/systemd/",
-                "/lib/systemd/",
-                "/etc/init.d/",
-                "/etc/rc.d/",
-                "/etc/rc.local",
-                "/etc/passwd",
-                "/etc/shadow",
-                "/etc/group",
-                "/etc/gshadow",
-                "/etc/sudoers",
-                "/etc/sudoers.d/",
-                "/etc/pam.d/",
-                "/etc/ld.so.preload",
-                "/etc/ld.so.conf",
-                "/etc/ld.so.conf.d/",
-                "/etc/environment",
-                "/etc/profile",
-                "/etc/profile.d/",
-                "/etc/bash.bashrc",
-                "/etc/bashrc",
-                "/etc/torju/",
-            ]),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Rule {
-    pub name: String,
-    /// Absolute path of a program or, with a trailing `/`, of a directory and
-    /// everything below it.
-    pub path: String,
-    pub action: Action,
+struct File {
+    service: BTreeMap<String, Service>,
 }
 
 impl Config {
-    /// Loads `path`, or the default file when `None`. Only the default file
-    /// may be missing, in which case the built-in protections apply.
-    pub fn load(path: Option<&Path>) -> Result<Self> {
-        let file = path.unwrap_or(Path::new(DEFAULT_PATH));
-        match std::fs::read_to_string(file) {
-            Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("invalid config {}", file.display()))
-            }
-            Err(error) if path.is_none() && error.kind() == std::io::ErrorKind::NotFound => {
-                eprintln!("torju: {DEFAULT_PATH} does not exist, using the defaults");
-                Ok(Self::default())
-            }
-            Err(error) => {
-                Err(error).with_context(|| format!("cannot read config {}", file.display()))
+    pub fn parse(text: &str) -> Result<Self> {
+        ensure!(
+            !text.is_empty(),
+            "the file is empty. If that is intended, put a comment in it"
+        );
+        let table: toml::Table = toml::from_str(text).map_err(|error| in_one_line(&error, text))?;
+        if let Some(key) = OLD_KEYS.iter().find(|&&key| table.contains_key(key)) {
+            bail!(
+                "\"{key}\" belongs to a file for Torju 0.3, which later versions cannot use. They \
+                 guard services instead of the whole machine: \
+                 https://github.com/clsouto/torju#configuration"
+            );
+        }
+        let file: File = toml::from_str(text).map_err(|error| in_one_line(&error, text))?;
+        let mut services = BTreeMap::new();
+        for (name, service) in file.service {
+            let full = full_name(&name);
+            check_name(&full)?;
+            service
+                .check()
+                .with_context(|| format!("[service.{name:?}]"))?;
+            ensure!(
+                services.insert(full, service).is_none(),
+                "two sections are for the service {:?}",
+                short_name(&name)
+            );
+        }
+        let config = Self { services };
+        config.check_size()?;
+        Ok(config)
+    }
+
+    /// The same as a file, with full names.
+    pub fn to_text(&self) -> Result<String> {
+        let file = File {
+            service: self.services.clone(),
+        };
+        toml::to_string(&file).context("cannot write the configuration")
+    }
+
+    fn check_size(&self) -> Result<()> {
+        let count = |list: fn(&Service) -> usize| self.services.values().map(list).sum::<usize>();
+        for (count, max, what) in [
+            (self.services.len(), MAX_SERVICES, "services"),
+            (count(|s| s.allow.len()), MAX_PROGRAMS, "allowed programs"),
+            (
+                count(|s| s.allow_write.len()),
+                MAX_FILES,
+                "entries in allow-write",
+            ),
+        ] {
+            ensure!(count <= max, "there are {count} {what}, at most {max} fit");
+        }
+        Ok(())
+    }
+}
+
+impl Service {
+    fn check(&self) -> Result<()> {
+        for path in &self.allow {
+            validate(path)?;
+            ensure!(
+                !path.ends_with('/'),
+                "allow: {path:?} is a directory, only programs can be allowed"
+            );
+        }
+        for path in &self.allow_write {
+            validate(path)?;
+            let path = path.trim_end_matches('/');
+            ensure!(!path.is_empty(), "allow-write: \"/\" cannot be allowed");
+            for own in [DIRECTORY, STATE_DIRECTORY] {
+                ensure!(
+                    !is_in(path, own),
+                    "allow-write: a service that can change {path} could lift its own restrictions"
+                );
             }
         }
+        Ok(())
     }
+}
+
+/// The errors of this library have several lines, which are hard to read in a log.
+fn in_one_line(error: &toml::de::Error, text: &str) -> anyhow::Error {
+    let message = error.message().trim().replace('\n', ", ");
+    let start = error.span().and_then(|span| text.get(..span.start));
+    match start {
+        Some(before) => anyhow!("line {}: {message}", before.matches('\n').count() + 1),
+        None => anyhow!(message),
+    }
+}
+
+/// Whether `path` is `directory`, or something in it.
+pub fn is_in(path: &str, directory: &str) -> bool {
+    path.strip_prefix(directory)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// Refuses names that are not possible, and the one of the agent.
+pub fn check_name(name: &str) -> Result<()> {
+    let short = short_name(name);
+    ensure!(!short.is_empty(), "a service has no name");
+    ensure!(
+        name.len() <= MAX_NAME,
+        "{short:?} is too long for the name of a service"
+    );
+    let is_valid = |c: char| c.is_ascii_alphanumeric() || ":-_.\\@".contains(c);
+    ensure!(
+        short.chars().all(is_valid) && !short.starts_with('@'),
+        "{short:?} is not a valid name for a service"
+    );
+    ensure!(
+        name != OWN_UNIT,
+        "Torju cannot guard its own service: it could not work any more"
+    );
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn empty_config_blocks_by_default() {
-        let config: Config = toml::from_str("").unwrap();
-        assert_eq!(config.builtin.world_writable_dirs, Mode::Block);
-        assert_eq!(config.builtin.memfd, Mode::Block);
-        assert_eq!(config.builtin.unresolvable_path, Mode::Block);
+    fn error(text: &str) -> String {
+        format!("{:#}", Config::parse(text).unwrap_err())
     }
 
     #[test]
-    fn typos_are_rejected() {
-        assert!(toml::from_str::<Config>("[builtin]\nmemdf = \"off\"").is_err());
-        assert!(toml::from_str::<Config>("[[rules]]\nname = \"x\"").is_err());
-        assert!(toml::from_str::<Config>("[builtin]\nmemfd = \"blok\"").is_err());
+    fn a_file_with_only_a_comment_means_the_defaults() {
+        assert_eq!(Config::parse("# x\n").unwrap(), Config::default());
+        let shipped = include_str!("../../dist/config.toml");
+        assert_eq!(Config::parse(shipped).unwrap(), Config::default());
     }
 
     #[test]
-    fn shipped_config_matches_the_defaults() {
-        let shipped: Config = toml::from_str(include_str!("../../dist/config.toml")).unwrap();
-        assert_eq!(
-            format!("{shipped:?}"),
-            format!("{:?}", Config::default()),
-            "dist/config.toml must document the built-in defaults"
-        );
+    fn a_service_is_read() {
+        let config = Config::parse(
+            r#"
+            [service."php8.4-fpm"]
+            mode = "enforce"
+            allow = ["/usr/bin/sh", "/usr/sbin/sendmail"]
+
+            [service.control-panel]
+            mode = "learn"
+            allow-write = ["/etc/cron.d/"]
+            "#,
+        )
+        .unwrap();
+        let php = &config.services["php8.4-fpm.service"];
+        assert_eq!((php.mode, php.allow.len()), (Mode::Enforce, 2));
+        let panel = &config.services["control-panel.service"];
+        assert_eq!(panel.allow_write, ["/etc/cron.d/".to_owned()].into());
+        // What is written can be read again.
+        let text = config.to_text().unwrap();
+        assert_eq!(Config::parse(&text).unwrap(), config);
+        let empty = Config::default().to_text().unwrap();
+        assert!(Config::parse(&format!("#\n{empty}")).is_ok());
+    }
+
+    #[test]
+    fn mistakes_reject_the_whole_file() {
+        let mode = "mode = \"basic\"\n";
+        for (text, expected) in [
+            ("", "is empty"),
+            ("[service.x]\n", "missing field `mode`"),
+            ("[service.x]\nmode = \"blok\"", "unknown variant"),
+            ("[service.x]\nmode = \"basic\"\nallwo = []", "unknown field"),
+            ("[srevice.x]\nmode = \"basic\"", "unknown field"),
+            ("# x\nx = ", "line 2: "),
+        ] {
+            assert!(error(text).contains(expected), "{text}: {}", error(text));
+        }
+        for (list, expected) in [
+            ("allow = [\"bin/sh\"]", "not an absolute path"),
+            ("allow = [\"/usr/bin/*\"]", "wildcard"),
+            ("allow = [\"/usr/bin/\"]", "is a directory"),
+            ("allow-write = [\"/etc/../etc/cron.d\"]", "must not contain"),
+            ("allow-write = [\"/\"]", "cannot be allowed"),
+            ("allow-write = [\"/etc/torju/\"]", "its own restrictions"),
+            (
+                "allow-write = [\"/var/lib/torju/x\"]",
+                "its own restrictions",
+            ),
+        ] {
+            let text = format!("[service.x]\n{mode}{list}");
+            assert!(error(&text).contains(expected), "{text}: {}", error(&text));
+        }
+        let allowed = format!("[service.x]\n{mode}allow-write = [\"/etc/torju-other\"]");
+        assert!(Config::parse(&allowed).is_ok());
+    }
+
+    #[test]
+    fn names_are_checked() {
+        let section = |name: &str| format!("[service.{name:?}]\nmode = \"off\"\n");
+        let long = "a".repeat(MAX_NAME - ".service".len());
+        for name in ["getty@tty1", "a\\x2db", &long] {
+            assert!(Config::parse(&section(name)).is_ok(), "{name}");
+        }
+        for name in ["", ".service", "a/b", "a b", "ä", &(long + "a")] {
+            assert!(Config::parse(&section(name)).is_err(), "{name}");
+        }
+        for name in ["torju", "torju.service"] {
+            assert!(error(&section(name)).contains("its own service"), "{name}");
+        }
+        let twice = section("nginx") + &section("nginx.service");
+        assert!(error(&twice).contains("two sections"));
+    }
+
+    #[test]
+    fn files_of_older_versions_get_a_message_of_their_own() {
+        for text in [
+            "[builtin]\nmemfd = \"off\"",
+            "[services]\nprograms = []",
+            "[[rule]]\nname = \"x\"",
+            // A mix of both.
+            "[builtin]\n[service.x]\nmode = \"basic\"",
+        ] {
+            assert!(error(text).contains("Torju 0.3"), "{text}");
+        }
+    }
+
+    #[test]
+    fn there_is_a_limit_that_fits_into_the_kernel_side() {
+        let list: Vec<String> = (0..=MAX_PROGRAMS).map(|i| format!("/bin/{i}")).collect();
+        let text = format!("[service.x]\nmode = \"basic\"\nallow = {list:?}");
+        assert!(error(&text).contains("allowed programs"));
     }
 }

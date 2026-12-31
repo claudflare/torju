@@ -64,10 +64,11 @@ Depends: libc6 (>= 2.34), libgcc-s1
 Section: admin
 Priority: optional
 Homepage: https://github.com/clsouto/torju
-Description: light eBPF-based EDR for servers that blocks by default
- Refuses to run programs from temporary directories and from memory, and
- restricts what web servers, PHP and applications can start. The decision is
- made inside the kernel, before the program starts.
+Description: guards the exposed services of a server with eBPF
+ Web servers and PHP cannot start download tools or programs from temporary
+ directories, or change files that would let an attacker come back. Other
+ services can be limited to the programs that they need. The decision is made
+ inside the kernel, before the program starts.
 EOF
 chmod -R u=rwX,go=rX "$root"
 dpkg-deb --root-owner-group -Zxz --build "$root" "$out/torju_amd64.deb" >/dev/null

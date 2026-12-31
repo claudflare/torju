@@ -1,19 +1,18 @@
-//! Finds the path of a file from its place in a filesystem.
+//! The mounted filesystems, to find the path of a file from its place in one of them, and
+//! who has mounted it.
 
-use std::time::{Duration, Instant};
+use std::fs::{self, File};
 
-/// How long the list of mounted filesystems is used before it is read again.
-const MAX_AGE: Duration = Duration::from_secs(2);
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
-/// The same if a filesystem is not in the list, because it may be new. Those of other
-/// namespaces never are.
-const MAX_AGE_IF_MISSING: Duration = Duration::from_millis(100);
+const PATH: &str = "/proc/self/mountinfo";
 
-/// The mounted filesystems. This is only used for messages.
+/// The mounted filesystems.
 #[derive(Default)]
 pub struct Mounts {
     list: Vec<Mount>,
-    read_at: Option<Instant>,
+    /// Tells whether something was mounted or unmounted, see `proc_pid_mounts(5)`.
+    changes: Option<File>,
 }
 
 struct Mount {
@@ -22,27 +21,51 @@ struct Mount {
     root: Vec<u8>,
     /// Where it is mounted.
     point: Vec<u8>,
+    /// The user who controls its content, if that is a program of theirs, with FUSE.
+    fuse_user: Option<u32>,
 }
 
 impl Mounts {
     /// Path of the file at `path` in the filesystem on `device`. If it is not
     /// mounted where the agent can see it, that is `path` itself.
     pub fn locate(&mut self, device: u32, path: &[u8]) -> Vec<u8> {
-        self.update(MAX_AGE);
-        let found = self.find(device, path).or_else(|| {
-            self.update(MAX_AGE_IF_MISSING);
-            self.find(device, path)
-        });
-        let path = found.unwrap_or_else(|| path.to_vec());
+        self.update();
+        let path = self.find(device, path).unwrap_or_else(|| path.to_vec());
         // The root directory has no name.
         if path.is_empty() { b"/".to_vec() } else { path }
     }
 
-    fn update(&mut self, max_age: Duration) {
-        if self.read_at.is_none_or(|at| at.elapsed() >= max_age) {
-            let text = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-            self.list = parse(&text);
-            self.read_at = Some(Instant::now());
+    /// Whether the agent can see this filesystem.
+    pub fn is_visible(&mut self, device: u32) -> bool {
+        self.update();
+        self.list.iter().any(|mount| mount.device == device)
+    }
+
+    /// The first FUSE filesystem on the way to a path that does not belong to root: where it
+    /// is mounted, and the user.
+    pub fn fuse_of_others(&mut self, path: &str) -> Option<(String, u32)> {
+        self.update();
+        self.list
+            .iter()
+            .filter(|mount| below(path.as_bytes(), &mount.point).is_some())
+            .find_map(|mount| {
+                let user = mount.fuse_user.filter(|&user| user != 0)?;
+                Some((String::from_utf8_lossy(&mount.point).into_owned(), user))
+            })
+    }
+
+    /// Reads the list again if it has changed.
+    fn update(&mut self) {
+        if self.changes.as_ref().is_none_or(has_changed) {
+            // A change after this is noticed the next time.
+            if self.changes.is_none() {
+                self.changes = File::open(PATH).ok();
+            }
+            match fs::read(PATH) {
+                Ok(text) => self.list = parse(&text),
+                // Try again the next time, and use the old list until then.
+                Err(_) => self.changes = None,
+            }
         }
     }
 
@@ -61,6 +84,14 @@ impl Mounts {
     }
 }
 
+/// Whether something was mounted or unmounted since the last call, or since the file was
+/// opened.
+fn has_changed(mounts: &File) -> bool {
+    let mut fds = [PollFd::new(mounts, PollFlags::PRI)];
+    // If this cannot be known, the list may be old.
+    poll(&mut fds, Some(&Timespec::default())) != Ok(0)
+}
+
 /// The rest of `path` below the directory `root`, starting with `/`.
 fn below<'a>(path: &'a [u8], root: &[u8]) -> Option<&'a [u8]> {
     let root = root.strip_suffix(b"/").unwrap_or(root);
@@ -75,7 +106,12 @@ fn parse(text: &[u8]) -> Vec<Mount> {
             let mut fields = line.split(|&byte| byte == b' ').skip(2);
             let device = std::str::from_utf8(fields.next()?).ok()?;
             let (major, minor) = device.split_once(':')?;
+            // After optional fields, there is the type, the source, and its options.
+            let mut others = line.split(|&byte| byte == b' ').skip_while(|&f| f != b"-");
+            let kind = others.nth(1).unwrap_or_default();
+            let options = others.nth(1).unwrap_or_default();
             Some(Mount {
+                fuse_user: fuse_user(kind, options),
                 // As the kernel stores it internally.
                 device: major.parse::<u32>().ok()? << 20 | minor.parse::<u32>().ok()?,
                 root: unescape(fields.next()?),
@@ -83,6 +119,17 @@ fn parse(text: &[u8]) -> Vec<Mount> {
             })
         })
         .collect()
+}
+
+/// The user in the options of a filesystem, if it is FUSE. Without one, it cannot be root.
+fn fuse_user(kind: &[u8], options: &[u8]) -> Option<u32> {
+    if kind != b"fuseblk" && kind != b"fuse" && !kind.starts_with(b"fuse.") {
+        return None;
+    }
+    let mut options = options.split(|&byte| byte == b',');
+    let user = options.find_map(|option| option.strip_prefix(b"user_id="));
+    let user = user.and_then(|user| std::str::from_utf8(user).ok()?.parse().ok());
+    Some(user.unwrap_or(u32::MAX))
 }
 
 /// Replaces octal codes such as `\040`, which stands for a space.
@@ -124,7 +171,7 @@ mod tests {
 ";
         let mut mounts = Mounts {
             list: parse(text),
-            read_at: Some(Instant::now()),
+            changes: Some(File::open(PATH).unwrap()),
         };
         let find = |major: u32, minor, path: &str| {
             let path = mounts.find(major << 20 | minor, path.as_bytes());
@@ -150,22 +197,40 @@ mod tests {
     }
 
     #[test]
-    fn new_mounts_are_found() {
-        let text = std::fs::read("/proc/self/mountinfo").unwrap();
-        let root = parse(&text).into_iter().find(|mount| mount.point == b"/");
-        let device = root.unwrap().device;
+    fn filesystems_that_a_user_controls_are_found() {
+        let text = br"22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw
+40 22 0:50 / /home/u/m rw,nosuid shared:9 - fuse.sshfs u@host:/ rw,user_id=1000,group_id=1000
+41 22 0:51 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw,user_id=0,group_id=0
+";
         let mut mounts = Mounts {
-            list: Vec::new(),
-            read_at: Instant::now().checked_sub(MAX_AGE_IF_MISSING),
+            list: parse(text),
+            changes: Some(File::open(PATH).unwrap()),
         };
-        mounts.locate(device, b"/x");
+        let user = |mounts: &mut Mounts, path| mounts.fuse_of_others(path).map(|(_, user)| user);
+        assert_eq!(user(&mut mounts, "/home/u/m/bin/x"), Some(1000));
+        assert_eq!(user(&mut mounts, "/home/u/mm/x"), None);
+        assert_eq!(user(&mut mounts, "/mnt/ntfs/x"), None);
+        assert_eq!(user(&mut mounts, "/usr/bin/x"), None);
+    }
+
+    #[test]
+    fn the_list_is_only_read_again_after_a_change() {
+        let mut mounts = Mounts::default();
+        mounts.update();
         assert!(!mounts.list.is_empty());
+        // Other programs could mount something in between, but not each time.
+        let is_kept = (0..100).any(|_| {
+            mounts.list.clear();
+            mounts.update();
+            mounts.list.is_empty()
+        });
+        assert!(is_kept);
     }
 
     #[test]
     fn this_machine_can_be_read() {
         assert_eq!(Mounts::default().locate(u32::MAX, b"/x"), b"/x");
-        let text = std::fs::read("/proc/self/mountinfo").unwrap();
+        let text = fs::read(PATH).unwrap();
         assert!(!parse(&text).is_empty());
     }
 }

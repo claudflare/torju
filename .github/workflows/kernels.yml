@@ -47,7 +47,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            qemu-system-x86 virtiofsd busybox-static runc python3-pip
+            qemu-system-x86 virtiofsd busybox-static runc python3-pip libarchive-tools
           pipx install virtme-ng==1.35
           sudo chmod 666 /dev/kvm
       - run: tests/vm/run.sh

@@ -1,6 +1,6 @@
 [package]
 name = "torju"
-description = "A light eBPF-based EDR for Linux that blocks by default"
+description = "Guards the exposed services of a Linux server with eBPF"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

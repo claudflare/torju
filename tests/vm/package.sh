@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Installs, updates and removes the Debian package.
 #
-# Usage: package.sh TORJU_BINARY PACKAGE PACKAGE_OF_0.1.0
-#            [ready|masked|by-hand|old|journal|update]
+# Usage: package.sh TORJU_BINARY PACKAGE OLD_PACKAGE [ready|masked|by-hand|old|journal|update|previous]
+#            (the old package is 0.3.1 for "previous", and 0.1.0 for the others)
 source "$(dirname "$0")/lib.sh"
 
 exec 3>&1
@@ -75,9 +75,10 @@ dropped() { cp /bin/true /tmp/x || exit 1; /tmp/x; }
 mkdir -p /etc/cron.d
 cp /bin/bash /usr/local/sbin/nginx
 cron_job() { rm -f /etc/cron.d/evil; $1 -c 'echo job >/etc/cron.d/evil; exit $?'; }
+web_program() { cp /bin/true /tmp/x || exit 124; /usr/local/sbin/nginx -c '/tmp/x; exit $?'; }
 event_for_cron_job() {
     for _ in $(seq 30); do
-        in_systemd journalctl -u torju -o cat | grep -q '"action":"block","rule":"service-files","path":"/etc/cron.d/evil"' && return
+        in_systemd journalctl -u torju -o cat | grep -q '"action":"block","rule":"service-files",.*"path":"/etc/cron.d/evil"' && return
         sleep 0.5
     done
     in_systemd journalctl -u torju -o cat -n 5 >&3
@@ -95,6 +96,7 @@ with_bpf() { in_systemd umount /sys/kernel/security/lsm; }
 
 allowed "control: /tmp is not blocked" dropped
 allowed "control: a web server can add a cron job" cron_job /usr/local/sbin/nginx
+allowed "control: a web server can start programs in /tmp" web_program
 
 if runs ready; then
 
@@ -114,6 +116,7 @@ allowed "event for it" event_for_cron_job
 allowed "cron job of an administrator" cron_job bash
 allowed "removal" purged
 denied "configuration after a purge" in_systemd test -e /etc/torju
+denied "last valid configuration after a purge" in_systemd test -e /var/lib/torju
 
 echo "== list of LSMs that cannot be read"
 lsm_list ""
@@ -290,14 +293,16 @@ echo "== installation"
 allowed "installation" installed
 allowed "service" is_active
 allowed "service after a reboot" is_enabled
-denied "/tmp" dropped
+denied "program in /tmp, web server" web_program
+allowed "program in /tmp, administrator" dropped
 allowed "configuration is valid" in_systemd /usr/sbin/torju check
+allowed "the last valid configuration is kept" in_systemd test -s /var/lib/torju/config.toml
 
 echo "== update"
 in_systemd sh -c 'echo "# mine" >>/etc/torju/config.toml'
 allowed "update" installed
 allowed "service" is_active
-denied "/tmp" dropped
+denied "program in /tmp, web server" web_program
 allowed "own configuration is kept" in_systemd grep -q '^# mine' /etc/torju/config.toml
 main_pid() { in_systemd systemctl show -P MainPID torju; }
 pid=$(main_pid)
@@ -330,10 +335,49 @@ allowed "it says so" grep -q 'service is disabled' $work/dpkg
 echo "== removal"
 in_systemd systemctl enable --now torju 2>/dev/null
 allowed "removal" run_dpkg -r torju
-allowed "/tmp is not blocked any more" dropped
+allowed "nothing is blocked any more" web_program
 allowed "installation after a removal" installed
 allowed "service" is_active
 allowed "own configuration is still there" in_systemd grep -q '^# mine' /etc/torju/config.toml
+
+fi
+if runs previous; then
+
+old_message() { grep -q 'IS NOT USED ANY MORE' $work/dpkg; }
+log() { in_systemd journalctl -u torju -o cat; }
+echo "== update from 0.3.1 with its configuration"
+allowed "installation of 0.3.1" old_installed
+denied "control: 0.3.1 blocks /tmp for everyone" dropped
+allowed "update" installed
+allowed "service" is_active
+denied "the file of 0.3 is still there" in_systemd grep -q builtin /etc/torju/config.toml
+denied "it warns about it" old_message
+denied "program in /tmp, web server" web_program
+allowed "program in /tmp, administrator" dropped
+allowed "torju check" in_systemd /usr/sbin/torju check
+allowed "removal" purged
+
+echo "== update from 0.3.1 with a changed configuration"
+allowed "installation of 0.3.1" old_installed
+in_systemd sed -i 's/^service-shells = .*/service-shells = "block"/' /etc/torju/config.toml
+in_systemd systemctl restart torju
+denied "control: 0.3.1 blocks shells" /usr/local/sbin/nginx -c '/bin/sh -c true; exit $?'
+# What dpkg does if someone presses Enter at its question.
+allowed "update that keeps the file" run_dpkg --force-confold -i "$package"
+allowed "it says that this file is not used" old_message
+allowed "service" is_active
+denied "torju check" in_systemd /usr/sbin/torju check
+log >$work/journal
+allowed "the log says why" grep -q 'belongs to a file for Torju 0.3.*Using the built-in defaults' $work/journal
+denied "program in /tmp, web server" web_program
+denied "cron job of a web server" cron_job /usr/local/sbin/nginx
+in_systemd sh -c 'printf "[service.holder]\nmode = \"basic\"\n" >/etc/torju/config.toml'
+allowed "a new file is valid" in_systemd /usr/sbin/torju check
+allowed "another update" installed
+denied "it says something about the file" old_message
+allowed "service" is_active
+allowed "own configuration is kept" in_systemd grep -q 'service.holder' /etc/torju/config.toml
+allowed "removal" purged
 
 fi
 
